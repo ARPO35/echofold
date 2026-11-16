@@ -42,6 +42,7 @@ class _AmplitudeStripState extends State<AmplitudeStrip>
   bool _reduceMotion = false;
   bool _tickerModeEnabled = true;
   bool _appResumed = true;
+  bool _needsCursorAlignment = false;
   double _targetCursorMs = 0;
   Duration _lastTickElapsed = Duration.zero;
   int? _firstCapturedMs;
@@ -99,6 +100,7 @@ class _AmplitudeStripState extends State<AmplitudeStrip>
       _firstCapturedMs = null;
       _latestCapturedMs = null;
       _targetCursorMs = 0;
+      _needsCursorAlignment = false;
       _cursorMs.value = 0;
       _syncTicker();
       return;
@@ -106,6 +108,8 @@ class _AmplitudeStripState extends State<AmplitudeStrip>
 
     final int first = points.first.capturedEndMs;
     final int latest = points.last.capturedEndMs;
+    final bool samplesAdvanced =
+        _latestCapturedMs == null || latest > _latestCapturedMs!;
     reset = reset ||
         _latestCapturedMs == null ||
         first < _firstCapturedMs! ||
@@ -115,10 +119,18 @@ class _AmplitudeStripState extends State<AmplitudeStrip>
     _targetCursorMs = latest.toDouble();
     if (reset) {
       // 保留一批真实采样余量；后续按帧推进，断流后最多追到最后真实样本。
+      _needsCursorAlignment = false;
       _ticker.stop();
       _cursorMs.value = (latest - _displayLagMs).clamp(first, latest).toDouble();
     }
     _syncTicker();
+    if (samplesAdvanced &&
+        !widget.frozen &&
+        _tickerModeEnabled &&
+        _appResumed) {
+      // 恢复回调可能先于积压样本重建；收到可见时的新采样才消费对齐请求。
+      _needsCursorAlignment = false;
+    }
   }
 
   void _onTick(Duration elapsed) {
@@ -132,6 +144,20 @@ class _AmplitudeStripState extends State<AmplitudeStrip>
 
   void _syncTicker() {
     if (!mounted) return;
+    if (!_tickerModeEnabled || !_appResumed) {
+      _needsCursorAlignment = true;
+    } else if (!widget.frozen &&
+        _needsCursorAlignment &&
+        _latestCapturedMs != null) {
+      // 只补真实音频进度，不补后台墙钟；没有积压时也不能向右回跳。
+      final double aligned = (_latestCapturedMs! - _displayLagMs)
+          .clamp(_firstCapturedMs!, _latestCapturedMs!)
+          .toDouble();
+      if (_cursorMs.value < aligned) {
+        _ticker.stop();
+        _cursorMs.value = aligned;
+      }
+    }
     if (_reduceMotion && !widget.frozen && _tickerModeEnabled && _appResumed) {
       _cursorMs.value = _targetCursorMs;
     }
