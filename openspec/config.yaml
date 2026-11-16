@@ -5,7 +5,8 @@ context: |
   All artifacts must be written in zh-CN.
   Keep OpenSpec structural headings and SHALL/MUST keywords in English.
   Project: 声叠（EchoFold），Flutter + Android 原生音频链路的本地实时转写与三级语义折叠。
-  ASR 仅本地运行，首选并待验证 X-ASR 480ms 单模型；精确工件、INT8 来源和哈希须固定，模型不得打入 APK。
+  ASR 仅手机本地运行，首选待验证 SenseVoiceSmall INT8 + sherpa-onnx，停顿加最长切段，5–10 秒出字为目标非实测；双语 Zipformer 仅评测对照，不运行双 ASR。精确工件、许可和哈希须固定，权重不进 APK。
+  会话内逐人实时分离采用切换检测、候选 ERes2Net 声纹特征和增量聚类；稳定匿名 speakerId，文字先出标签可修正，人工改名/归属纠正优先且独立版本化。短句待确认，重叠不承诺逐人完整转写；不跨课程认人、不猜角色、不上传声纹、不做云端校正。
   ASR 待识别音频落后超过 15 秒时插入不可变 GAP 并用居中 ... 展示，跳到最新音频；所有文本段和 GAP 可用会话固定模型离线重识别，成功新增版本且不覆盖原证据。
   数据产物保存有序 sourceFinalIds/sourceVersions 与 sourceSetHash；UTC、单调采集时间和实际音频 offset 分域。
   LLM 仅通过手机直连 OpenAI-compatible BYOK，默认 HTTPS，不上传音频，不自建中继。

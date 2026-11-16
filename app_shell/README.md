@@ -3,6 +3,13 @@
 EchoFold 的 Flutter 外壳（`com.echofold.app`），承载录音与实时转写界面，并通过 EventChannel
 接收原生 ASR 事件。
 
+## 已确认的新 ASR 工作流（2026-11-16，待实现）
+
+纯手机本地采用 SenseVoiceSmall INT8 + sherpa-onnx，按停顿与最长切段持续出字；5–10 秒是端到端验收目标，不是已测性能，也不是原生流式承诺。双语 Zipformer 仅作评测对照，不并行运行双 ASR。独立切换检测、候选 ERes2Net 声纹与会话内聚类提供逐人稳定匿名 ID；文字可先出、标签后补，支持手动改名和归属纠正，短句待确认、重叠不保证完整拆分。不上传音频/声纹，不做云端校正或跨课程认人；服务器剩余内存不足 400 MiB，不承担推理。
+
+现有引擎、事件与数据库仍需适配，新模型与分人不能引用旧测试宣称已完成。选型证据见 [`docs/research.md`](../docs/research.md)，行为契约见 [`speech-transcription`](../openspec/changes/add-live-semantic-transcript/specs/speech-transcription/spec.md)，评测见 [`docs/evaluation.md`](../docs/evaluation.md)。
+
+
 ## 目录与职责
 
 | 路径 | 说明 |

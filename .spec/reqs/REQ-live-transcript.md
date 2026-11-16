@@ -13,5 +13,6 @@ priority: normal
 ## 成功标准
 
 - 自由阅读时新内容不抢位置，程序锚点补偿不误触发自由阅读。
+- 真实文字附带会话内稳定说话人标签；可先出文字、后补/修正归属，短句待确认、重叠显式标记。支持逐人手动改名和纠正，人工优先，身份修订不覆盖 ASR L0、不重复追加文字或抢滚动；无结果时仍留空。
 - 首展动画一次，未 revealed 时最新有效标题继承唯一首次展示资格。
 - 以 `openspec/changes/add-live-semantic-transcript/specs/live-transcript/spec.md` 及 `openspec/changes/establish-md3-recording-surface/specs/live-transcript/spec.md`、对应 design-system 规格为准；中央仅 ASR、唯一顶部控制、设置真实项目的最新范围优先于旧界面说明。
