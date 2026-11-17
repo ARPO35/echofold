@@ -16,6 +16,7 @@ enum AsrEventKind {
   finalEvent('final'),
 
   health('health'),
+  speaker('speaker'),
 
   /// ASR 积压跳读产生的不可变缺口证据。
   gap('gap');
@@ -112,6 +113,7 @@ sealed class AsrEvent {
         AsrEventKind.finalEvent => AsrFinal._fromJson(json),
         AsrEventKind.health => AsrHealth._fromJson(json),
         AsrEventKind.gap => AsrGap._fromJson(json),
+        AsrEventKind.speaker => AsrSpeaker._fromJson(json),
       };
     } on ArgumentError catch (error) {
       throw FormatException('ASR 事件字段不合法：${error.message}');
@@ -129,6 +131,40 @@ sealed class AsrEvent {
         'generation': generation,
         'seq': seq,
       };
+}
+
+/// 独立于文字的版本化音频区间归属；没有词级时间戳。
+final class AsrSpeaker extends AsrEvent {
+  AsrSpeaker({required super.sessionId, required super.generation,
+    required super.seq, super.eventId, required this.capturedStartMs,
+    required this.capturedEndMs, required this.status, required this.revision,
+    required this.modelId, required this.modelVersion, this.speakerId,
+    this.confidence}) : super(kind: AsrEventKind.speaker) {
+    if (capturedStartMs < 0 || capturedEndMs <= capturedStartMs || revision < 0 ||
+        !const ['CONFIRMED', 'PENDING', 'OVERLAP'].contains(status) ||
+        (status == 'CONFIRMED' ? speakerId == null || speakerId!.isEmpty : speakerId != null) ||
+        modelId.isEmpty || modelVersion.isEmpty ||
+        (confidence != null && (!confidence!.isFinite || confidence! < 0 || confidence! > 1))) {
+      throw ArgumentError('说话人区间或归属非法');
+    }
+  }
+  final int capturedStartMs, capturedEndMs, revision;
+  final String status, modelId, modelVersion;
+  final String? speakerId;
+  final double? confidence;
+  factory AsrSpeaker._fromJson(Map<String, Object?> json) => AsrSpeaker(
+    sessionId: _requireString(json, 'sessionId'), generation: _requireInt(json, 'generation'),
+    seq: _requireInt(json, 'seq'), eventId: _requireString(json, 'eventId'),
+    capturedStartMs: _requireInt(json, 'capturedStartMs'), capturedEndMs: _requireInt(json, 'capturedEndMs'),
+    status: _requireString(json, 'status'), revision: _requireInt(json, 'revision'),
+    modelId: _requireString(json, 'modelId'), modelVersion: _requireString(json, 'modelVersion'),
+    speakerId: _optionalString(json, 'speakerId'),
+    confidence: json['confidence'] == null ? null : _requireDouble(json, 'confidence'));
+  @override
+  Map<String, Object?> toJson() => {...baseJson(),
+    'capturedStartMs': capturedStartMs, 'capturedEndMs': capturedEndMs,
+    'status': status, 'revision': revision, 'speakerId': speakerId,
+    'confidence': confidence, 'modelId': modelId, 'modelVersion': modelVersion};
 }
 
 /// ASR 积压跳读产生的不可变 GAP 证据。
@@ -342,6 +378,8 @@ final class AsrFinal extends AsrEvent {
     required this.capturedStartMs,
     required this.capturedEndMs,
     required this.chunkIds,
+    this.modelId,
+    this.modelVersion,
     super.eventId,
   }) : super(kind: AsrEventKind.finalEvent) {
     if (finalId.isEmpty) {
@@ -385,8 +423,11 @@ final class AsrFinal extends AsrEvent {
         capturedStartMs: _requireInt(json, 'capturedStartMs'),
         capturedEndMs: _requireInt(json, 'capturedEndMs'),
         chunkIds: _requireStringList(json, 'chunkIds'),
+        modelId: _optionalString(json, 'modelId'),
+        modelVersion: _optionalString(json, 'modelVersion'),
       );
 
+  final String? modelId, modelVersion;
   /// FINAL 稳定 ID，作为 `sourceFinalIds` 的元素。
   final String finalId;
 
@@ -422,6 +463,8 @@ final class AsrFinal extends AsrEvent {
         'capturedStartMs': capturedStartMs,
         'capturedEndMs': capturedEndMs,
         'chunkIds': chunkIds,
+        if (modelId != null) 'modelId': modelId,
+        if (modelVersion != null) 'modelVersion': modelVersion,
       };
 }
 

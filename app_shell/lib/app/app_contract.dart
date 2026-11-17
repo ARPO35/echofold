@@ -104,6 +104,9 @@ final class SegmentView {
     this.pendingProcessing = false,
     this.rerecognizing = false,
     this.rerecognitionFailure,
+    this.speakerLabels = const <String>['待确认'],
+    this.speakerIds = const <String>[],
+    this.speakerManual = false,
   });
 
   final TranscriptSegment segment;
@@ -118,6 +121,9 @@ final class SegmentView {
   final bool pendingProcessing;
   final bool rerecognizing;
   final AppFailure? rerecognitionFailure;
+  final List<String> speakerLabels;
+  final List<String> speakerIds;
+  final bool speakerManual;
 
   bool get isGap => segment.isGap;
   bool get canExpand => !isGap && visibleLayer.level < SemanticLayer.l2.level;
@@ -252,6 +258,14 @@ abstract class TranscriptReaderController extends ChangeNotifier {
   TranscriptUiState get transcript;
 
   Future<void> setFreeReading(bool free);
+}
+
+/// 实际本地阅读器支持的窄动作面；不暴露尚未装配的 LLM/播放动作。
+abstract class LocalTranscriptActions extends TranscriptReaderController {
+  Map<String, String> get speakers;
+  Future<void> renameSpeaker(String speakerId, String name);
+  Future<void> assignSpeaker(String segmentId, String? speakerId);
+  Future<void> rerecognizeSegment(String segmentId);
 }
 
 /// 应用动作与状态。实现必须是 [ChangeNotifier]：界面用 [ListenableBuilder] 重建。

@@ -1,6 +1,6 @@
 # Tasks
 
-2026-11-16：SenseVoice 分段识别与实时说话人区分为新增待实现范围。既有勾选只表示旧任务历史，不能证明新模型、说话人管线或 5–10 秒目标通过；真机触控与课堂验收由人类执行。
+2026-11-16：SenseVoice 分段识别与实时说话人区分已进入代码实现及无头验证；既有勾选只表示旧任务历史，不能证明新模型、说话人管线或 5–10 秒目标通过。当前真机识别质量、延迟、整场身份稳定与模型导入验收仍未完成，因此相关综合验收条目保留未勾选；真机触控与课堂验收由人类执行。
 
 ## 1. 工件与评测前置、技术尖刺和项目骨架
 
@@ -138,3 +138,13 @@
 - [ ] 9.9 完成依赖许可证、隐私声明、模型许可和第三方 NOTICE 检查，复核 HTTPS/重定向、密钥、离机数据和录音授权边界。
 - [ ] 9.10 对照 `docs/evaluation.md` 全部关键出口逐项验收；30 分钟尖刺不得代替发布长测，失败项不得通过隐藏状态、主观形容词、未测数据或放宽准确率门槛放行。
 - [ ] 9.11 更新任务状态和实施说明，使用固定精确版本 `@fission-ai/openspec@1.16.1`（或报告中新记录的精确版本）执行 `validate add-live-semantic-transcript --strict --no-interactive`，通过后再归档变更；在 `docs/validation-report.md` 区分结构校验、待复核项和真实功能/语义验收。
+
+## 2026-11-16 本地语音工作流实现证据
+
+- 接线：`BuiltinLocalSpeechBundle` 固定外置 SenseVoice INT8/Silero/ERes2Net 包及许可、哈希与租约；`LocalSpeechRuntime` 真实 sherpa AAR 反射 API、独立硬切、声纹变化检测与会话聚类；原生 speaker 事件到实际 Flutter 阅读组件、Drift v1→v2、人工身份修订和本地重识别均已接入生产路径。
+- `dart run build_runner build` 成功生成真实 schema（31 秒，90 outputs）；未手写生成文件。
+- 运行时窄选择集 51 项取得通过结果。首次真实 AAR 契约测试揭示声纹配置是不可变构造参数、没有 `setModel`；修正绑定后仅重跑失败项通过，不用假第三方类替代 AAR 验证。
+- core 209 项、app 12 项测试通过；采集初次 101 项有 3 项失败，修正回调命名与 FINAL 优先级测试后，相关 30 项窄测试全部通过（`CaptureFinish` 执行记录）。FINAL/GAP 背压保留不可变证据，ASR 超过 15 秒跳读不阻塞 AAC。最终应用 `assembleDebug` 成功（42 秒，234 tasks），没有重复运行此前成功的完整套件。
+- Flutter 录制/原生协议选择集先取得 91 项通过，两项旧界面断言修正后各自通过；实际 reader 的改名/重叠纠正测试在修正异步 teardown 后通过。`flutter analyze` 无问题。截图 `/tmp/echofold-speaker-ui.png` 已人工读取：组件布局可见，但 widget 测试字体呈方块，不能据此宣称中文排版或手机视觉验收通过。
+- 以上均非真实模型效果评测：未自动下载模型权重、未安装 APK 到手机、未做触控或课堂录音。5–10 秒、CER/WER、整场分人准确率、热稳定及真机音频解码仍待验收；不将硬切窗口或合成测试向量当作效果证明。
+- 构建只使用已有 SDK/缓存，临时 `/tmp/echofold-sensevoice-central.init.gradle` 将 Maven Central URL 映射到 Google 官方镜像以命中现有缓存；恢复已有 `app_shell/build` 软链接指向的 `/tmp/echofold-build-20261115` 目录。没有安装软件或修改全局配置。

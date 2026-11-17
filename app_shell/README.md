@@ -3,11 +3,26 @@
 EchoFold 的 Flutter 外壳（`com.echofold.app`），承载录音与实时转写界面，并通过 EventChannel
 接收原生 ASR 事件。
 
-## 已确认的新 ASR 工作流（2026-11-16，待实现）
+## 本地 ASR 与说话人工作流（2026-11-16，待真机验收）
 
 纯手机本地采用 SenseVoiceSmall INT8 + sherpa-onnx，按停顿与最长切段持续出字；5–10 秒是端到端验收目标，不是已测性能，也不是原生流式承诺。双语 Zipformer 仅作评测对照，不并行运行双 ASR。独立切换检测、候选 ERes2Net 声纹与会话内聚类提供逐人稳定匿名 ID；文字可先出、标签后补，支持手动改名和归属纠正，短句待确认、重叠不保证完整拆分。不上传音频/声纹，不做云端校正或跨课程认人；服务器剩余内存不足 400 MiB，不承担推理。
 
-现有引擎、事件与数据库仍需适配，新模型与分人不能引用旧测试宣称已完成。选型证据见 [`docs/research.md`](../docs/research.md)，行为契约见 [`speech-transcription`](../openspec/changes/add-live-semantic-transcript/specs/speech-transcription/spec.md)，评测见 [`docs/evaluation.md`](../docs/evaluation.md)。
+生产路径已接入 `LocalSpeechRuntime`、原生 speaker 事件、Drift v2 转写/身份修订存储和实际阅读界面。SenseVoice 按 Silero 语音检测、500ms 静音及独立 6 秒硬上限分段；ERes2Net 按独立窗口分析声纹变化与会话内聚类。参数尚未经课堂语料标定，不自动声明重叠检测成功；混合区间显示多个标签或待确认，人工可以标记重叠。选型证据见 [`docs/research.md`](../docs/research.md)，行为契约见 [`speech-transcription`](../openspec/changes/add-live-semantic-transcript/specs/speech-transcription/spec.md)，评测见 [`docs/evaluation.md`](../docs/evaluation.md)。
+
+### 准备与导入模型
+
+设置中选择模型目录，目录根部直接放以下四个文件；导入会核验固定字节数与 SHA-256，错误不会替换当前模型。权重不随 APK 分发，本轮没有自动下载权重。旧 X-ASR 安装保留，但不能用于新路线。
+
+| 导入文件 | 字节数 | 固定来源 |
+|---|---:|---|
+| `model.int8.onnx` | 239233841 | [SenseVoice revision 2365bae](https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/tree/2365baeacb507f821a0c8120fcee3d484dba7a07) |
+| `tokens.txt` | 315894 | 同一 SenseVoice revision |
+| `silero_vad.onnx` | 643854 | [sherpa-onnx 发布工件 271935959](https://api.github.com/repos/k2-fsa/sherpa-onnx/releases/assets/271935959) |
+| `speaker.onnx` | 39593761 | [ERes2Net revision 0743f30](https://huggingface.co/csukuangfj/speaker-embedding-models/blob/0743f301363dec56491a490f6d6cbc9d67f9a3bf/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx)，下载后以 `speaker.onnx` 文件名导入 |
+
+完整哈希、来源及分别适用的 FunASR Model License 1.1、MIT、Apache-2.0 由 `android/app/src/main/kotlin/com/echofold/app/BuiltinLocalSpeechBundle.kt` 固定，并在模型状态中提供。SenseVoice 权重不应误标为 Apache-2.0；使用/分发前阅读模型许可。
+
+真实文字旁可改说话人名称、纠正整段归属或标为待确认/重叠；长按文字或 GAP 可查看原始证据并请求本地重识别。自动身份修订不覆盖人工选择，重识别成功新增版本，失败保留原展示。录音列表读取本地保存会话；录音期间不切换历史。重识别仅处理已封存音频，模型忙时明确拒绝，不再同时加载另一个 ASR。
 
 
 ## 目录与职责

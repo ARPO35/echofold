@@ -6,6 +6,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart';
 
 import '../../app/app_contract.dart';
+import '../../data/echo_database.dart';
+import '../../data/transcript_store.dart';
 import '../../domain/models.dart';
 import '../motion/echo_motion.dart';
 import '../motion/echo_press.dart';
@@ -17,9 +19,10 @@ import 'amplitude_strip.dart';
 import 'recording_controller.dart';
 
 class RecordingPage extends StatefulWidget {
-  const RecordingPage({super.key, required this.controller, this.asrBridge});
+  const RecordingPage({super.key, required this.controller, this.asrBridge, this.database});
   final RecordingController controller;
   final AsrEventBridge? asrBridge;
+  final EchoDatabase? database;
 
   @override
   State<RecordingPage> createState() => _RecordingPageState();
@@ -36,8 +39,12 @@ class _RecordingPageState extends State<RecordingPage> with SingleTickerProvider
   bool _dragEnabled = false;
   int _destination = 1;
   final Set<int> _visiblePages = <int>{1};
+  late final EchoDatabase _database = widget.database ?? EchoDatabase.open();
+  late final TranscriptStore _store = TranscriptStore(_database);
+  String? _recordingSession;
   late final TranscriptController _transcript = TranscriptController(
     bridge: widget.asrBridge ?? AsrEventBridge(),
+    store: _store,
   );
   bool _active = true;
 
@@ -46,7 +53,8 @@ class _RecordingPageState extends State<RecordingPage> with SingleTickerProvider
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     widget.controller.addListener(_changed);
-    _transcript.setSession(widget.controller.state.sessionId);
+    _recordingSession = widget.controller.state.sessionId;
+    _transcript.setSession(_recordingSession);
     unawaited(_connectAndRefreshModel());
   }
 
@@ -86,7 +94,11 @@ class _RecordingPageState extends State<RecordingPage> with SingleTickerProvider
   }
 
   void _changed() {
-    _transcript.setSession(widget.controller.state.sessionId);
+    final next = widget.controller.state.sessionId;
+    if (next != _recordingSession) {
+      _recordingSession = next;
+      _transcript.setSession(next);
+    }
     if (mounted) setState(() {});
   }
 
@@ -112,6 +124,7 @@ class _RecordingPageState extends State<RecordingPage> with SingleTickerProvider
     WidgetsBinding.instance.removeObserver(this);
     widget.controller.removeListener(_changed);
     _transcript.dispose();
+    if (widget.database == null) unawaited(_transcript.settled.then((_) => _database.close()));
     _slide.dispose();
     super.dispose();
   }
@@ -125,7 +138,7 @@ class _RecordingPageState extends State<RecordingPage> with SingleTickerProvider
         context: context,
         builder: (context) => AlertDialog(
           title: const Text('导入本地模型'),
-          content: const Text('请选择包含 artifacts/ 的 X-ASR 模型根目录。固定四文件共约 169 MB，导入另需约 510 MB 暂存空间。校验大小与 SHA-256，源目录保持不变。此导入由你确认，未经发布者签名。'),
+          content: const Text('请选择包含 model.int8.onnx、tokens.txt、silero_vad.onnx、speaker.onnx 的模型目录。SenseVoiceSmall INT8 + Silero VAD + ERes2Net 全部在手机本地运行，不上传音频。将核验固定文件大小和 SHA-256；源目录不变。手动导入不代表发布者签名。SenseVoice 使用 FunASR Model License 1.1（https://github.com/modelscope/FunASR/blob/main/MODEL_LICENSE），Silero 使用 MIT，ERes2Net 使用 Apache-2.0；请遵守各模型许可。旧 X-ASR 包不能用于此路线。'),
           actions: <Widget>[
             EchoPress(child: TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('取消'))),
             EchoPress(child: FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('确认并选择目录'))),
@@ -376,9 +389,28 @@ class _RecordingPageState extends State<RecordingPage> with SingleTickerProvider
         ] else
           Text('当前没有进行中的录音', style: text.titleLarge),
         const SizedBox(height: 32),
-        Text('历史记录尚未接入', style: text.titleLarge),
-        const SizedBox(height: 12),
-        Text('这里仅显示原生录音服务返回的当前会话，暂不提供历史录音列表或播放。', style: text.bodyLarge),
+        FutureBuilder(
+          future: _transcript.settled.then((_) => _store.sessions()),
+          builder: (context, snapshot) {
+            if (snapshot.hasError) return const Text('历史记录读取失败，请重新打开列表。');
+            final rows = snapshot.data;
+            if (rows == null) return const LinearProgressIndicator();
+            return Column(children: [for (final row in rows) ListTile(
+              title: Text(row.read<String>('placeholder_title')),
+              subtitle: Text(row.read<String>('id')),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () {
+                // 当前录音不可切到历史，避免把新事件送进旧会话；结束后可阅读保存内容。
+                if (widget.controller.state.sessionId != null) {
+                  ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('请先结束并保存当前录音')));
+                  return;
+                }
+                _transcript.setSession(row.read<String>('id'));
+                setState(() { _visiblePages.add(1); _destination = 1; });
+              },
+            )]);
+          },
+        ),
       ]),
       ListenableBuilder(
         listenable: _transcript,

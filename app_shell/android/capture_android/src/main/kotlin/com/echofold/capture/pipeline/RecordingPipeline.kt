@@ -93,7 +93,7 @@ data class CaptureLanes(
     }
 
     companion object {
-        /** 约 8.5s 的 48kHz 音频（每帧 4096 样本）；超过该积压由上层跳读/GAP 处理。 */
+        /** 初始分配提示；支持 GAP 的 ASR 按实际帧时长适配有界 15 秒窗口。 */
         const val DEFAULT_ASR_CAPACITY: Int = 100
 
         /** 约 17s 的证据音频缓冲，足以吸收一次慢文件写入。 */
@@ -258,7 +258,7 @@ class DefaultRecordingPipeline(
             if (dispatch.lastConsumerFailure == null) {
                 dispatch.drain(laneId, 8)
                 dispatch.lastConsumerFailure?.let { reportFailure(it) }
-                if (failure == null && laneId == "encoder" && rotationPending && dispatch.totalDepth() == 0 && !paused) {
+                if (failure == null && laneId == "encoder" && rotationPending && dispatch.metricsOf("encoder")?.depth == 0 && !paused) {
                     try {
                         synchronized(encoderControl) {
                             if (!paused) {

@@ -6485,6 +6485,885 @@ class SettingsCompanion extends UpdateCompanion<SettingRow> {
   }
 }
 
+class $TranscriptEventsTable extends TranscriptEvents
+    with TableInfo<$TranscriptEventsTable, TranscriptEvent> {
+  @override
+  final GeneratedDatabase attachedDatabase;
+  final String? _alias;
+  $TranscriptEventsTable(this.attachedDatabase, [this._alias]);
+  static const VerificationMeta _idMeta = const VerificationMeta('id');
+  @override
+  late final GeneratedColumn<String> id = GeneratedColumn<String>(
+    'id',
+    aliasedName,
+    false,
+    type: DriftSqlType.string,
+    requiredDuringInsert: true,
+  );
+  static const VerificationMeta _sessionIdMeta = const VerificationMeta(
+    'sessionId',
+  );
+  @override
+  late final GeneratedColumn<String> sessionId = GeneratedColumn<String>(
+    'session_id',
+    aliasedName,
+    false,
+    type: DriftSqlType.string,
+    requiredDuringInsert: true,
+    defaultConstraints: GeneratedColumn.constraintIsAlways(
+      'REFERENCES sessions (id) ON DELETE CASCADE',
+    ),
+  );
+  static const VerificationMeta _payloadMeta = const VerificationMeta(
+    'payload',
+  );
+  @override
+  late final GeneratedColumn<String> payload = GeneratedColumn<String>(
+    'payload',
+    aliasedName,
+    false,
+    type: DriftSqlType.string,
+    requiredDuringInsert: true,
+  );
+  @override
+  List<GeneratedColumn> get $columns => [id, sessionId, payload];
+  @override
+  String get aliasedName => _alias ?? actualTableName;
+  @override
+  String get actualTableName => $name;
+  static const String $name = 'transcript_events';
+  @override
+  VerificationContext validateIntegrity(
+    Insertable<TranscriptEvent> instance, {
+    bool isInserting = false,
+  }) {
+    final context = VerificationContext();
+    final data = instance.toColumns(true);
+    if (data.containsKey('id')) {
+      context.handle(_idMeta, id.isAcceptableOrUnknown(data['id']!, _idMeta));
+    } else if (isInserting) {
+      context.missing(_idMeta);
+    }
+    if (data.containsKey('session_id')) {
+      context.handle(
+        _sessionIdMeta,
+        sessionId.isAcceptableOrUnknown(data['session_id']!, _sessionIdMeta),
+      );
+    } else if (isInserting) {
+      context.missing(_sessionIdMeta);
+    }
+    if (data.containsKey('payload')) {
+      context.handle(
+        _payloadMeta,
+        payload.isAcceptableOrUnknown(data['payload']!, _payloadMeta),
+      );
+    } else if (isInserting) {
+      context.missing(_payloadMeta);
+    }
+    return context;
+  }
+
+  @override
+  Set<GeneratedColumn> get $primaryKey => {id};
+  @override
+  TranscriptEvent map(Map<String, dynamic> data, {String? tablePrefix}) {
+    final effectivePrefix = tablePrefix != null ? '$tablePrefix.' : '';
+    return TranscriptEvent(
+      id: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}id'],
+      )!,
+      sessionId: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}session_id'],
+      )!,
+      payload: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}payload'],
+      )!,
+    );
+  }
+
+  @override
+  $TranscriptEventsTable createAlias(String alias) {
+    return $TranscriptEventsTable(attachedDatabase, alias);
+  }
+}
+
+class TranscriptEvent extends DataClass implements Insertable<TranscriptEvent> {
+  final String id;
+  final String sessionId;
+  final String payload;
+  const TranscriptEvent({
+    required this.id,
+    required this.sessionId,
+    required this.payload,
+  });
+  @override
+  Map<String, Expression> toColumns(bool nullToAbsent) {
+    final map = <String, Expression>{};
+    map['id'] = Variable<String>(id);
+    map['session_id'] = Variable<String>(sessionId);
+    map['payload'] = Variable<String>(payload);
+    return map;
+  }
+
+  TranscriptEventsCompanion toCompanion(bool nullToAbsent) {
+    return TranscriptEventsCompanion(
+      id: Value(id),
+      sessionId: Value(sessionId),
+      payload: Value(payload),
+    );
+  }
+
+  factory TranscriptEvent.fromJson(
+    Map<String, dynamic> json, {
+    ValueSerializer? serializer,
+  }) {
+    serializer ??= driftRuntimeOptions.defaultSerializer;
+    return TranscriptEvent(
+      id: serializer.fromJson<String>(json['id']),
+      sessionId: serializer.fromJson<String>(json['sessionId']),
+      payload: serializer.fromJson<String>(json['payload']),
+    );
+  }
+  @override
+  Map<String, dynamic> toJson({ValueSerializer? serializer}) {
+    serializer ??= driftRuntimeOptions.defaultSerializer;
+    return <String, dynamic>{
+      'id': serializer.toJson<String>(id),
+      'sessionId': serializer.toJson<String>(sessionId),
+      'payload': serializer.toJson<String>(payload),
+    };
+  }
+
+  TranscriptEvent copyWith({String? id, String? sessionId, String? payload}) =>
+      TranscriptEvent(
+        id: id ?? this.id,
+        sessionId: sessionId ?? this.sessionId,
+        payload: payload ?? this.payload,
+      );
+  TranscriptEvent copyWithCompanion(TranscriptEventsCompanion data) {
+    return TranscriptEvent(
+      id: data.id.present ? data.id.value : this.id,
+      sessionId: data.sessionId.present ? data.sessionId.value : this.sessionId,
+      payload: data.payload.present ? data.payload.value : this.payload,
+    );
+  }
+
+  @override
+  String toString() {
+    return (StringBuffer('TranscriptEvent(')
+          ..write('id: $id, ')
+          ..write('sessionId: $sessionId, ')
+          ..write('payload: $payload')
+          ..write(')'))
+        .toString();
+  }
+
+  @override
+  int get hashCode => Object.hash(id, sessionId, payload);
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is TranscriptEvent &&
+          other.id == this.id &&
+          other.sessionId == this.sessionId &&
+          other.payload == this.payload);
+}
+
+class TranscriptEventsCompanion extends UpdateCompanion<TranscriptEvent> {
+  final Value<String> id;
+  final Value<String> sessionId;
+  final Value<String> payload;
+  final Value<int> rowid;
+  const TranscriptEventsCompanion({
+    this.id = const Value.absent(),
+    this.sessionId = const Value.absent(),
+    this.payload = const Value.absent(),
+    this.rowid = const Value.absent(),
+  });
+  TranscriptEventsCompanion.insert({
+    required String id,
+    required String sessionId,
+    required String payload,
+    this.rowid = const Value.absent(),
+  }) : id = Value(id),
+       sessionId = Value(sessionId),
+       payload = Value(payload);
+  static Insertable<TranscriptEvent> custom({
+    Expression<String>? id,
+    Expression<String>? sessionId,
+    Expression<String>? payload,
+    Expression<int>? rowid,
+  }) {
+    return RawValuesInsertable({
+      if (id != null) 'id': id,
+      if (sessionId != null) 'session_id': sessionId,
+      if (payload != null) 'payload': payload,
+      if (rowid != null) 'rowid': rowid,
+    });
+  }
+
+  TranscriptEventsCompanion copyWith({
+    Value<String>? id,
+    Value<String>? sessionId,
+    Value<String>? payload,
+    Value<int>? rowid,
+  }) {
+    return TranscriptEventsCompanion(
+      id: id ?? this.id,
+      sessionId: sessionId ?? this.sessionId,
+      payload: payload ?? this.payload,
+      rowid: rowid ?? this.rowid,
+    );
+  }
+
+  @override
+  Map<String, Expression> toColumns(bool nullToAbsent) {
+    final map = <String, Expression>{};
+    if (id.present) {
+      map['id'] = Variable<String>(id.value);
+    }
+    if (sessionId.present) {
+      map['session_id'] = Variable<String>(sessionId.value);
+    }
+    if (payload.present) {
+      map['payload'] = Variable<String>(payload.value);
+    }
+    if (rowid.present) {
+      map['rowid'] = Variable<int>(rowid.value);
+    }
+    return map;
+  }
+
+  @override
+  String toString() {
+    return (StringBuffer('TranscriptEventsCompanion(')
+          ..write('id: $id, ')
+          ..write('sessionId: $sessionId, ')
+          ..write('payload: $payload, ')
+          ..write('rowid: $rowid')
+          ..write(')'))
+        .toString();
+  }
+}
+
+class $SpeakerEditsTable extends SpeakerEdits
+    with TableInfo<$SpeakerEditsTable, SpeakerEdit> {
+  @override
+  final GeneratedDatabase attachedDatabase;
+  final String? _alias;
+  $SpeakerEditsTable(this.attachedDatabase, [this._alias]);
+  static const VerificationMeta _idMeta = const VerificationMeta('id');
+  @override
+  late final GeneratedColumn<int> id = GeneratedColumn<int>(
+    'id',
+    aliasedName,
+    false,
+    hasAutoIncrement: true,
+    type: DriftSqlType.int,
+    requiredDuringInsert: false,
+    defaultConstraints: GeneratedColumn.constraintIsAlways(
+      'PRIMARY KEY AUTOINCREMENT',
+    ),
+  );
+  static const VerificationMeta _sessionIdMeta = const VerificationMeta(
+    'sessionId',
+  );
+  @override
+  late final GeneratedColumn<String> sessionId = GeneratedColumn<String>(
+    'session_id',
+    aliasedName,
+    false,
+    type: DriftSqlType.string,
+    requiredDuringInsert: true,
+    defaultConstraints: GeneratedColumn.constraintIsAlways(
+      'REFERENCES sessions (id) ON DELETE CASCADE',
+    ),
+  );
+  static const VerificationMeta _targetIdMeta = const VerificationMeta(
+    'targetId',
+  );
+  @override
+  late final GeneratedColumn<String> targetId = GeneratedColumn<String>(
+    'target_id',
+    aliasedName,
+    false,
+    type: DriftSqlType.string,
+    requiredDuringInsert: true,
+  );
+  static const VerificationMeta _kindMeta = const VerificationMeta('kind');
+  @override
+  late final GeneratedColumn<String> kind = GeneratedColumn<String>(
+    'kind',
+    aliasedName,
+    false,
+    type: DriftSqlType.string,
+    requiredDuringInsert: true,
+  );
+  static const VerificationMeta _valueMeta = const VerificationMeta('value');
+  @override
+  late final GeneratedColumn<String> value = GeneratedColumn<String>(
+    'value',
+    aliasedName,
+    false,
+    type: DriftSqlType.string,
+    requiredDuringInsert: true,
+  );
+  static const VerificationMeta _sourceMeta = const VerificationMeta('source');
+  @override
+  late final GeneratedColumn<String> source = GeneratedColumn<String>(
+    'source',
+    aliasedName,
+    false,
+    type: DriftSqlType.string,
+    requiredDuringInsert: false,
+    defaultValue: const Constant('USER'),
+  );
+  static const VerificationMeta _capturedStartMsMeta = const VerificationMeta(
+    'capturedStartMs',
+  );
+  @override
+  late final GeneratedColumn<int> capturedStartMs = GeneratedColumn<int>(
+    'captured_start_ms',
+    aliasedName,
+    true,
+    type: DriftSqlType.int,
+    requiredDuringInsert: false,
+  );
+  static const VerificationMeta _capturedEndMsMeta = const VerificationMeta(
+    'capturedEndMs',
+  );
+  @override
+  late final GeneratedColumn<int> capturedEndMs = GeneratedColumn<int>(
+    'captured_end_ms',
+    aliasedName,
+    true,
+    type: DriftSqlType.int,
+    requiredDuringInsert: false,
+  );
+  static const VerificationMeta _parentIdMeta = const VerificationMeta(
+    'parentId',
+  );
+  @override
+  late final GeneratedColumn<int> parentId = GeneratedColumn<int>(
+    'parent_id',
+    aliasedName,
+    true,
+    type: DriftSqlType.int,
+    requiredDuringInsert: false,
+  );
+  static const VerificationMeta _createdAtUtcMeta = const VerificationMeta(
+    'createdAtUtc',
+  );
+  @override
+  late final GeneratedColumn<int> createdAtUtc = GeneratedColumn<int>(
+    'created_at_utc',
+    aliasedName,
+    false,
+    type: DriftSqlType.int,
+    requiredDuringInsert: true,
+  );
+  @override
+  List<GeneratedColumn> get $columns => [
+    id,
+    sessionId,
+    targetId,
+    kind,
+    value,
+    source,
+    capturedStartMs,
+    capturedEndMs,
+    parentId,
+    createdAtUtc,
+  ];
+  @override
+  String get aliasedName => _alias ?? actualTableName;
+  @override
+  String get actualTableName => $name;
+  static const String $name = 'speaker_edits';
+  @override
+  VerificationContext validateIntegrity(
+    Insertable<SpeakerEdit> instance, {
+    bool isInserting = false,
+  }) {
+    final context = VerificationContext();
+    final data = instance.toColumns(true);
+    if (data.containsKey('id')) {
+      context.handle(_idMeta, id.isAcceptableOrUnknown(data['id']!, _idMeta));
+    }
+    if (data.containsKey('session_id')) {
+      context.handle(
+        _sessionIdMeta,
+        sessionId.isAcceptableOrUnknown(data['session_id']!, _sessionIdMeta),
+      );
+    } else if (isInserting) {
+      context.missing(_sessionIdMeta);
+    }
+    if (data.containsKey('target_id')) {
+      context.handle(
+        _targetIdMeta,
+        targetId.isAcceptableOrUnknown(data['target_id']!, _targetIdMeta),
+      );
+    } else if (isInserting) {
+      context.missing(_targetIdMeta);
+    }
+    if (data.containsKey('kind')) {
+      context.handle(
+        _kindMeta,
+        kind.isAcceptableOrUnknown(data['kind']!, _kindMeta),
+      );
+    } else if (isInserting) {
+      context.missing(_kindMeta);
+    }
+    if (data.containsKey('value')) {
+      context.handle(
+        _valueMeta,
+        value.isAcceptableOrUnknown(data['value']!, _valueMeta),
+      );
+    } else if (isInserting) {
+      context.missing(_valueMeta);
+    }
+    if (data.containsKey('source')) {
+      context.handle(
+        _sourceMeta,
+        source.isAcceptableOrUnknown(data['source']!, _sourceMeta),
+      );
+    }
+    if (data.containsKey('captured_start_ms')) {
+      context.handle(
+        _capturedStartMsMeta,
+        capturedStartMs.isAcceptableOrUnknown(
+          data['captured_start_ms']!,
+          _capturedStartMsMeta,
+        ),
+      );
+    }
+    if (data.containsKey('captured_end_ms')) {
+      context.handle(
+        _capturedEndMsMeta,
+        capturedEndMs.isAcceptableOrUnknown(
+          data['captured_end_ms']!,
+          _capturedEndMsMeta,
+        ),
+      );
+    }
+    if (data.containsKey('parent_id')) {
+      context.handle(
+        _parentIdMeta,
+        parentId.isAcceptableOrUnknown(data['parent_id']!, _parentIdMeta),
+      );
+    }
+    if (data.containsKey('created_at_utc')) {
+      context.handle(
+        _createdAtUtcMeta,
+        createdAtUtc.isAcceptableOrUnknown(
+          data['created_at_utc']!,
+          _createdAtUtcMeta,
+        ),
+      );
+    } else if (isInserting) {
+      context.missing(_createdAtUtcMeta);
+    }
+    return context;
+  }
+
+  @override
+  Set<GeneratedColumn> get $primaryKey => {id};
+  @override
+  SpeakerEdit map(Map<String, dynamic> data, {String? tablePrefix}) {
+    final effectivePrefix = tablePrefix != null ? '$tablePrefix.' : '';
+    return SpeakerEdit(
+      id: attachedDatabase.typeMapping.read(
+        DriftSqlType.int,
+        data['${effectivePrefix}id'],
+      )!,
+      sessionId: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}session_id'],
+      )!,
+      targetId: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}target_id'],
+      )!,
+      kind: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}kind'],
+      )!,
+      value: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}value'],
+      )!,
+      source: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}source'],
+      )!,
+      capturedStartMs: attachedDatabase.typeMapping.read(
+        DriftSqlType.int,
+        data['${effectivePrefix}captured_start_ms'],
+      ),
+      capturedEndMs: attachedDatabase.typeMapping.read(
+        DriftSqlType.int,
+        data['${effectivePrefix}captured_end_ms'],
+      ),
+      parentId: attachedDatabase.typeMapping.read(
+        DriftSqlType.int,
+        data['${effectivePrefix}parent_id'],
+      ),
+      createdAtUtc: attachedDatabase.typeMapping.read(
+        DriftSqlType.int,
+        data['${effectivePrefix}created_at_utc'],
+      )!,
+    );
+  }
+
+  @override
+  $SpeakerEditsTable createAlias(String alias) {
+    return $SpeakerEditsTable(attachedDatabase, alias);
+  }
+}
+
+class SpeakerEdit extends DataClass implements Insertable<SpeakerEdit> {
+  final int id;
+  final String sessionId;
+  final String targetId;
+  final String kind;
+  final String value;
+  final String source;
+  final int? capturedStartMs;
+  final int? capturedEndMs;
+  final int? parentId;
+  final int createdAtUtc;
+  const SpeakerEdit({
+    required this.id,
+    required this.sessionId,
+    required this.targetId,
+    required this.kind,
+    required this.value,
+    required this.source,
+    this.capturedStartMs,
+    this.capturedEndMs,
+    this.parentId,
+    required this.createdAtUtc,
+  });
+  @override
+  Map<String, Expression> toColumns(bool nullToAbsent) {
+    final map = <String, Expression>{};
+    map['id'] = Variable<int>(id);
+    map['session_id'] = Variable<String>(sessionId);
+    map['target_id'] = Variable<String>(targetId);
+    map['kind'] = Variable<String>(kind);
+    map['value'] = Variable<String>(value);
+    map['source'] = Variable<String>(source);
+    if (!nullToAbsent || capturedStartMs != null) {
+      map['captured_start_ms'] = Variable<int>(capturedStartMs);
+    }
+    if (!nullToAbsent || capturedEndMs != null) {
+      map['captured_end_ms'] = Variable<int>(capturedEndMs);
+    }
+    if (!nullToAbsent || parentId != null) {
+      map['parent_id'] = Variable<int>(parentId);
+    }
+    map['created_at_utc'] = Variable<int>(createdAtUtc);
+    return map;
+  }
+
+  SpeakerEditsCompanion toCompanion(bool nullToAbsent) {
+    return SpeakerEditsCompanion(
+      id: Value(id),
+      sessionId: Value(sessionId),
+      targetId: Value(targetId),
+      kind: Value(kind),
+      value: Value(value),
+      source: Value(source),
+      capturedStartMs: capturedStartMs == null && nullToAbsent
+          ? const Value.absent()
+          : Value(capturedStartMs),
+      capturedEndMs: capturedEndMs == null && nullToAbsent
+          ? const Value.absent()
+          : Value(capturedEndMs),
+      parentId: parentId == null && nullToAbsent
+          ? const Value.absent()
+          : Value(parentId),
+      createdAtUtc: Value(createdAtUtc),
+    );
+  }
+
+  factory SpeakerEdit.fromJson(
+    Map<String, dynamic> json, {
+    ValueSerializer? serializer,
+  }) {
+    serializer ??= driftRuntimeOptions.defaultSerializer;
+    return SpeakerEdit(
+      id: serializer.fromJson<int>(json['id']),
+      sessionId: serializer.fromJson<String>(json['sessionId']),
+      targetId: serializer.fromJson<String>(json['targetId']),
+      kind: serializer.fromJson<String>(json['kind']),
+      value: serializer.fromJson<String>(json['value']),
+      source: serializer.fromJson<String>(json['source']),
+      capturedStartMs: serializer.fromJson<int?>(json['capturedStartMs']),
+      capturedEndMs: serializer.fromJson<int?>(json['capturedEndMs']),
+      parentId: serializer.fromJson<int?>(json['parentId']),
+      createdAtUtc: serializer.fromJson<int>(json['createdAtUtc']),
+    );
+  }
+  @override
+  Map<String, dynamic> toJson({ValueSerializer? serializer}) {
+    serializer ??= driftRuntimeOptions.defaultSerializer;
+    return <String, dynamic>{
+      'id': serializer.toJson<int>(id),
+      'sessionId': serializer.toJson<String>(sessionId),
+      'targetId': serializer.toJson<String>(targetId),
+      'kind': serializer.toJson<String>(kind),
+      'value': serializer.toJson<String>(value),
+      'source': serializer.toJson<String>(source),
+      'capturedStartMs': serializer.toJson<int?>(capturedStartMs),
+      'capturedEndMs': serializer.toJson<int?>(capturedEndMs),
+      'parentId': serializer.toJson<int?>(parentId),
+      'createdAtUtc': serializer.toJson<int>(createdAtUtc),
+    };
+  }
+
+  SpeakerEdit copyWith({
+    int? id,
+    String? sessionId,
+    String? targetId,
+    String? kind,
+    String? value,
+    String? source,
+    Value<int?> capturedStartMs = const Value.absent(),
+    Value<int?> capturedEndMs = const Value.absent(),
+    Value<int?> parentId = const Value.absent(),
+    int? createdAtUtc,
+  }) => SpeakerEdit(
+    id: id ?? this.id,
+    sessionId: sessionId ?? this.sessionId,
+    targetId: targetId ?? this.targetId,
+    kind: kind ?? this.kind,
+    value: value ?? this.value,
+    source: source ?? this.source,
+    capturedStartMs: capturedStartMs.present
+        ? capturedStartMs.value
+        : this.capturedStartMs,
+    capturedEndMs: capturedEndMs.present
+        ? capturedEndMs.value
+        : this.capturedEndMs,
+    parentId: parentId.present ? parentId.value : this.parentId,
+    createdAtUtc: createdAtUtc ?? this.createdAtUtc,
+  );
+  SpeakerEdit copyWithCompanion(SpeakerEditsCompanion data) {
+    return SpeakerEdit(
+      id: data.id.present ? data.id.value : this.id,
+      sessionId: data.sessionId.present ? data.sessionId.value : this.sessionId,
+      targetId: data.targetId.present ? data.targetId.value : this.targetId,
+      kind: data.kind.present ? data.kind.value : this.kind,
+      value: data.value.present ? data.value.value : this.value,
+      source: data.source.present ? data.source.value : this.source,
+      capturedStartMs: data.capturedStartMs.present
+          ? data.capturedStartMs.value
+          : this.capturedStartMs,
+      capturedEndMs: data.capturedEndMs.present
+          ? data.capturedEndMs.value
+          : this.capturedEndMs,
+      parentId: data.parentId.present ? data.parentId.value : this.parentId,
+      createdAtUtc: data.createdAtUtc.present
+          ? data.createdAtUtc.value
+          : this.createdAtUtc,
+    );
+  }
+
+  @override
+  String toString() {
+    return (StringBuffer('SpeakerEdit(')
+          ..write('id: $id, ')
+          ..write('sessionId: $sessionId, ')
+          ..write('targetId: $targetId, ')
+          ..write('kind: $kind, ')
+          ..write('value: $value, ')
+          ..write('source: $source, ')
+          ..write('capturedStartMs: $capturedStartMs, ')
+          ..write('capturedEndMs: $capturedEndMs, ')
+          ..write('parentId: $parentId, ')
+          ..write('createdAtUtc: $createdAtUtc')
+          ..write(')'))
+        .toString();
+  }
+
+  @override
+  int get hashCode => Object.hash(
+    id,
+    sessionId,
+    targetId,
+    kind,
+    value,
+    source,
+    capturedStartMs,
+    capturedEndMs,
+    parentId,
+    createdAtUtc,
+  );
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is SpeakerEdit &&
+          other.id == this.id &&
+          other.sessionId == this.sessionId &&
+          other.targetId == this.targetId &&
+          other.kind == this.kind &&
+          other.value == this.value &&
+          other.source == this.source &&
+          other.capturedStartMs == this.capturedStartMs &&
+          other.capturedEndMs == this.capturedEndMs &&
+          other.parentId == this.parentId &&
+          other.createdAtUtc == this.createdAtUtc);
+}
+
+class SpeakerEditsCompanion extends UpdateCompanion<SpeakerEdit> {
+  final Value<int> id;
+  final Value<String> sessionId;
+  final Value<String> targetId;
+  final Value<String> kind;
+  final Value<String> value;
+  final Value<String> source;
+  final Value<int?> capturedStartMs;
+  final Value<int?> capturedEndMs;
+  final Value<int?> parentId;
+  final Value<int> createdAtUtc;
+  const SpeakerEditsCompanion({
+    this.id = const Value.absent(),
+    this.sessionId = const Value.absent(),
+    this.targetId = const Value.absent(),
+    this.kind = const Value.absent(),
+    this.value = const Value.absent(),
+    this.source = const Value.absent(),
+    this.capturedStartMs = const Value.absent(),
+    this.capturedEndMs = const Value.absent(),
+    this.parentId = const Value.absent(),
+    this.createdAtUtc = const Value.absent(),
+  });
+  SpeakerEditsCompanion.insert({
+    this.id = const Value.absent(),
+    required String sessionId,
+    required String targetId,
+    required String kind,
+    required String value,
+    this.source = const Value.absent(),
+    this.capturedStartMs = const Value.absent(),
+    this.capturedEndMs = const Value.absent(),
+    this.parentId = const Value.absent(),
+    required int createdAtUtc,
+  }) : sessionId = Value(sessionId),
+       targetId = Value(targetId),
+       kind = Value(kind),
+       value = Value(value),
+       createdAtUtc = Value(createdAtUtc);
+  static Insertable<SpeakerEdit> custom({
+    Expression<int>? id,
+    Expression<String>? sessionId,
+    Expression<String>? targetId,
+    Expression<String>? kind,
+    Expression<String>? value,
+    Expression<String>? source,
+    Expression<int>? capturedStartMs,
+    Expression<int>? capturedEndMs,
+    Expression<int>? parentId,
+    Expression<int>? createdAtUtc,
+  }) {
+    return RawValuesInsertable({
+      if (id != null) 'id': id,
+      if (sessionId != null) 'session_id': sessionId,
+      if (targetId != null) 'target_id': targetId,
+      if (kind != null) 'kind': kind,
+      if (value != null) 'value': value,
+      if (source != null) 'source': source,
+      if (capturedStartMs != null) 'captured_start_ms': capturedStartMs,
+      if (capturedEndMs != null) 'captured_end_ms': capturedEndMs,
+      if (parentId != null) 'parent_id': parentId,
+      if (createdAtUtc != null) 'created_at_utc': createdAtUtc,
+    });
+  }
+
+  SpeakerEditsCompanion copyWith({
+    Value<int>? id,
+    Value<String>? sessionId,
+    Value<String>? targetId,
+    Value<String>? kind,
+    Value<String>? value,
+    Value<String>? source,
+    Value<int?>? capturedStartMs,
+    Value<int?>? capturedEndMs,
+    Value<int?>? parentId,
+    Value<int>? createdAtUtc,
+  }) {
+    return SpeakerEditsCompanion(
+      id: id ?? this.id,
+      sessionId: sessionId ?? this.sessionId,
+      targetId: targetId ?? this.targetId,
+      kind: kind ?? this.kind,
+      value: value ?? this.value,
+      source: source ?? this.source,
+      capturedStartMs: capturedStartMs ?? this.capturedStartMs,
+      capturedEndMs: capturedEndMs ?? this.capturedEndMs,
+      parentId: parentId ?? this.parentId,
+      createdAtUtc: createdAtUtc ?? this.createdAtUtc,
+    );
+  }
+
+  @override
+  Map<String, Expression> toColumns(bool nullToAbsent) {
+    final map = <String, Expression>{};
+    if (id.present) {
+      map['id'] = Variable<int>(id.value);
+    }
+    if (sessionId.present) {
+      map['session_id'] = Variable<String>(sessionId.value);
+    }
+    if (targetId.present) {
+      map['target_id'] = Variable<String>(targetId.value);
+    }
+    if (kind.present) {
+      map['kind'] = Variable<String>(kind.value);
+    }
+    if (value.present) {
+      map['value'] = Variable<String>(value.value);
+    }
+    if (source.present) {
+      map['source'] = Variable<String>(source.value);
+    }
+    if (capturedStartMs.present) {
+      map['captured_start_ms'] = Variable<int>(capturedStartMs.value);
+    }
+    if (capturedEndMs.present) {
+      map['captured_end_ms'] = Variable<int>(capturedEndMs.value);
+    }
+    if (parentId.present) {
+      map['parent_id'] = Variable<int>(parentId.value);
+    }
+    if (createdAtUtc.present) {
+      map['created_at_utc'] = Variable<int>(createdAtUtc.value);
+    }
+    return map;
+  }
+
+  @override
+  String toString() {
+    return (StringBuffer('SpeakerEditsCompanion(')
+          ..write('id: $id, ')
+          ..write('sessionId: $sessionId, ')
+          ..write('targetId: $targetId, ')
+          ..write('kind: $kind, ')
+          ..write('value: $value, ')
+          ..write('source: $source, ')
+          ..write('capturedStartMs: $capturedStartMs, ')
+          ..write('capturedEndMs: $capturedEndMs, ')
+          ..write('parentId: $parentId, ')
+          ..write('createdAtUtc: $createdAtUtc')
+          ..write(')'))
+        .toString();
+  }
+}
+
 abstract class _$EchoDatabase extends GeneratedDatabase {
   _$EchoDatabase(QueryExecutor e) : super(e);
   $EchoDatabaseManager get managers => $EchoDatabaseManager(this);
@@ -6497,6 +7376,10 @@ abstract class _$EchoDatabase extends GeneratedDatabase {
   late final $JobsTable jobs = $JobsTable(this);
   late final $TitlesTable titles = $TitlesTable(this);
   late final $SettingsTable settings = $SettingsTable(this);
+  late final $TranscriptEventsTable transcriptEvents = $TranscriptEventsTable(
+    this,
+  );
+  late final $SpeakerEditsTable speakerEdits = $SpeakerEditsTable(this);
   @override
   Iterable<TableInfo<Table, Object?>> get allTables =>
       allSchemaEntities.whereType<TableInfo<Table, Object?>>();
@@ -6511,6 +7394,8 @@ abstract class _$EchoDatabase extends GeneratedDatabase {
     jobs,
     titles,
     settings,
+    transcriptEvents,
+    speakerEdits,
   ];
   @override
   StreamQueryUpdateRules get streamUpdateRules => const StreamQueryUpdateRules([
@@ -6569,6 +7454,20 @@ abstract class _$EchoDatabase extends GeneratedDatabase {
         limitUpdateKind: UpdateKind.delete,
       ),
       result: [TableUpdate('titles', kind: UpdateKind.delete)],
+    ),
+    WritePropagation(
+      on: TableUpdateQuery.onTableName(
+        'sessions',
+        limitUpdateKind: UpdateKind.delete,
+      ),
+      result: [TableUpdate('transcript_events', kind: UpdateKind.delete)],
+    ),
+    WritePropagation(
+      on: TableUpdateQuery.onTableName(
+        'sessions',
+        limitUpdateKind: UpdateKind.delete,
+      ),
+      result: [TableUpdate('speaker_edits', kind: UpdateKind.delete)],
     ),
   ]);
 }
@@ -6715,6 +7614,45 @@ final class $$SessionsTableReferences
     ).filter((f) => f.sessionId.id.sqlEquals($_itemColumn<String>('id')!));
 
     final cache = $_typedResult.readTableOrNull(_titlesRefsTable($_db));
+    return ProcessedTableManager(
+      manager.$state.copyWith(prefetchedData: cache),
+    );
+  }
+
+  static MultiTypedResultKey<$TranscriptEventsTable, List<TranscriptEvent>>
+  _transcriptEventsRefsTable(_$EchoDatabase db) =>
+      MultiTypedResultKey.fromTable(
+        db.transcriptEvents,
+        aliasName: 'sessions__id__transcript_events__session_id',
+      );
+
+  $$TranscriptEventsTableProcessedTableManager get transcriptEventsRefs {
+    final manager = $$TranscriptEventsTableTableManager(
+      $_db,
+      $_db.transcriptEvents,
+    ).filter((f) => f.sessionId.id.sqlEquals($_itemColumn<String>('id')!));
+
+    final cache = $_typedResult.readTableOrNull(
+      _transcriptEventsRefsTable($_db),
+    );
+    return ProcessedTableManager(
+      manager.$state.copyWith(prefetchedData: cache),
+    );
+  }
+
+  static MultiTypedResultKey<$SpeakerEditsTable, List<SpeakerEdit>>
+  _speakerEditsRefsTable(_$EchoDatabase db) => MultiTypedResultKey.fromTable(
+    db.speakerEdits,
+    aliasName: 'sessions__id__speaker_edits__session_id',
+  );
+
+  $$SpeakerEditsTableProcessedTableManager get speakerEditsRefs {
+    final manager = $$SpeakerEditsTableTableManager(
+      $_db,
+      $_db.speakerEdits,
+    ).filter((f) => f.sessionId.id.sqlEquals($_itemColumn<String>('id')!));
+
+    final cache = $_typedResult.readTableOrNull(_speakerEditsRefsTable($_db));
     return ProcessedTableManager(
       manager.$state.copyWith(prefetchedData: cache),
     );
@@ -6936,6 +7874,56 @@ class $$SessionsTableFilterComposer
           }) => $$TitlesTableFilterComposer(
             $db: $db,
             $table: $db.titles,
+            $addJoinBuilderToRootComposer: $addJoinBuilderToRootComposer,
+            joinBuilder: joinBuilder,
+            $removeJoinBuilderFromRootComposer:
+                $removeJoinBuilderFromRootComposer,
+          ),
+    );
+    return f(composer);
+  }
+
+  Expression<bool> transcriptEventsRefs(
+    Expression<bool> Function($$TranscriptEventsTableFilterComposer f) f,
+  ) {
+    final $$TranscriptEventsTableFilterComposer composer = $composerBuilder(
+      composer: this,
+      getCurrentColumn: (t) => t.id,
+      referencedTable: $db.transcriptEvents,
+      getReferencedColumn: (t) => t.sessionId,
+      builder:
+          (
+            joinBuilder, {
+            $addJoinBuilderToRootComposer,
+            $removeJoinBuilderFromRootComposer,
+          }) => $$TranscriptEventsTableFilterComposer(
+            $db: $db,
+            $table: $db.transcriptEvents,
+            $addJoinBuilderToRootComposer: $addJoinBuilderToRootComposer,
+            joinBuilder: joinBuilder,
+            $removeJoinBuilderFromRootComposer:
+                $removeJoinBuilderFromRootComposer,
+          ),
+    );
+    return f(composer);
+  }
+
+  Expression<bool> speakerEditsRefs(
+    Expression<bool> Function($$SpeakerEditsTableFilterComposer f) f,
+  ) {
+    final $$SpeakerEditsTableFilterComposer composer = $composerBuilder(
+      composer: this,
+      getCurrentColumn: (t) => t.id,
+      referencedTable: $db.speakerEdits,
+      getReferencedColumn: (t) => t.sessionId,
+      builder:
+          (
+            joinBuilder, {
+            $addJoinBuilderToRootComposer,
+            $removeJoinBuilderFromRootComposer,
+          }) => $$SpeakerEditsTableFilterComposer(
+            $db: $db,
+            $table: $db.speakerEdits,
             $addJoinBuilderToRootComposer: $addJoinBuilderToRootComposer,
             joinBuilder: joinBuilder,
             $removeJoinBuilderFromRootComposer:
@@ -7234,6 +8222,56 @@ class $$SessionsTableAnnotationComposer
     );
     return f(composer);
   }
+
+  Expression<T> transcriptEventsRefs<T extends Object>(
+    Expression<T> Function($$TranscriptEventsTableAnnotationComposer a) f,
+  ) {
+    final $$TranscriptEventsTableAnnotationComposer composer = $composerBuilder(
+      composer: this,
+      getCurrentColumn: (t) => t.id,
+      referencedTable: $db.transcriptEvents,
+      getReferencedColumn: (t) => t.sessionId,
+      builder:
+          (
+            joinBuilder, {
+            $addJoinBuilderToRootComposer,
+            $removeJoinBuilderFromRootComposer,
+          }) => $$TranscriptEventsTableAnnotationComposer(
+            $db: $db,
+            $table: $db.transcriptEvents,
+            $addJoinBuilderToRootComposer: $addJoinBuilderToRootComposer,
+            joinBuilder: joinBuilder,
+            $removeJoinBuilderFromRootComposer:
+                $removeJoinBuilderFromRootComposer,
+          ),
+    );
+    return f(composer);
+  }
+
+  Expression<T> speakerEditsRefs<T extends Object>(
+    Expression<T> Function($$SpeakerEditsTableAnnotationComposer a) f,
+  ) {
+    final $$SpeakerEditsTableAnnotationComposer composer = $composerBuilder(
+      composer: this,
+      getCurrentColumn: (t) => t.id,
+      referencedTable: $db.speakerEdits,
+      getReferencedColumn: (t) => t.sessionId,
+      builder:
+          (
+            joinBuilder, {
+            $addJoinBuilderToRootComposer,
+            $removeJoinBuilderFromRootComposer,
+          }) => $$SpeakerEditsTableAnnotationComposer(
+            $db: $db,
+            $table: $db.speakerEdits,
+            $addJoinBuilderToRootComposer: $addJoinBuilderToRootComposer,
+            joinBuilder: joinBuilder,
+            $removeJoinBuilderFromRootComposer:
+                $removeJoinBuilderFromRootComposer,
+          ),
+    );
+    return f(composer);
+  }
 }
 
 class $$SessionsTableTableManager
@@ -7256,6 +8294,8 @@ class $$SessionsTableTableManager
             bool artifactsRefs,
             bool jobsRefs,
             bool titlesRefs,
+            bool transcriptEventsRefs,
+            bool speakerEditsRefs,
           })
         > {
   $$SessionsTableTableManager(_$EchoDatabase db, $SessionsTable table)
@@ -7349,6 +8389,8 @@ class $$SessionsTableTableManager
                 artifactsRefs = false,
                 jobsRefs = false,
                 titlesRefs = false,
+                transcriptEventsRefs = false,
+                speakerEditsRefs = false,
               }) {
                 return PrefetchHooks(
                   db: db,
@@ -7359,6 +8401,8 @@ class $$SessionsTableTableManager
                     if (artifactsRefs) db.artifacts,
                     if (jobsRefs) db.jobs,
                     if (titlesRefs) db.titles,
+                    if (transcriptEventsRefs) db.transcriptEvents,
+                    if (speakerEditsRefs) db.speakerEdits,
                   ],
                   addJoins: null,
                   getPrefetchedDataCallback: (items) async {
@@ -7479,6 +8523,46 @@ class $$SessionsTableTableManager
                           referencedColumn: 'session_id',
                           typedResults: items,
                         ),
+                      if (transcriptEventsRefs)
+                        await $_getPrefetchedDataByColumns<
+                          SessionRow,
+                          $SessionsTable,
+                          TranscriptEvent,
+                          $TranscriptEventsTable
+                        >(
+                          currentTable: table,
+                          referencedTable: $$SessionsTableReferences
+                              ._transcriptEventsRefsTable(db),
+                          managerFromTypedResult: (p0) =>
+                              $$SessionsTableReferences(
+                                db,
+                                table,
+                                p0,
+                              ).transcriptEventsRefs,
+                          currentColumn: 'id',
+                          referencedColumn: 'session_id',
+                          typedResults: items,
+                        ),
+                      if (speakerEditsRefs)
+                        await $_getPrefetchedDataByColumns<
+                          SessionRow,
+                          $SessionsTable,
+                          SpeakerEdit,
+                          $SpeakerEditsTable
+                        >(
+                          currentTable: table,
+                          referencedTable: $$SessionsTableReferences
+                              ._speakerEditsRefsTable(db),
+                          managerFromTypedResult: (p0) =>
+                              $$SessionsTableReferences(
+                                db,
+                                table,
+                                p0,
+                              ).speakerEditsRefs,
+                          currentColumn: 'id',
+                          referencedColumn: 'session_id',
+                          typedResults: items,
+                        ),
                     ];
                   },
                 );
@@ -7506,6 +8590,8 @@ typedef $$SessionsTableProcessedTableManager =
         bool artifactsRefs,
         bool jobsRefs,
         bool titlesRefs,
+        bool transcriptEventsRefs,
+        bool speakerEditsRefs,
       })
     >;
 typedef $$AudioChunksTableCreateCompanionBuilder =
@@ -11250,6 +12336,704 @@ typedef $$SettingsTableProcessedTableManager =
       SettingRow,
       PrefetchHooks Function()
     >;
+typedef $$TranscriptEventsTableCreateCompanionBuilder =
+    TranscriptEventsCompanion Function({
+      required String id,
+      required String sessionId,
+      required String payload,
+      Value<int> rowid,
+    });
+typedef $$TranscriptEventsTableUpdateCompanionBuilder =
+    TranscriptEventsCompanion Function({
+      Value<String> id,
+      Value<String> sessionId,
+      Value<String> payload,
+      Value<int> rowid,
+    });
+
+final class $$TranscriptEventsTableReferences
+    extends
+        BaseReferences<
+          _$EchoDatabase,
+          $TranscriptEventsTable,
+          TranscriptEvent
+        > {
+  $$TranscriptEventsTableReferences(
+    super.$_db,
+    super.$_table,
+    super.$_typedResult,
+  );
+
+  static $SessionsTable _sessionIdTable(_$EchoDatabase db) =>
+      db.sessions.createAlias('transcript_events__session_id__sessions__id');
+
+  $$SessionsTableProcessedTableManager get sessionId {
+    final $_column = $_itemColumn<String>('session_id')!;
+
+    final manager = $$SessionsTableTableManager(
+      $_db,
+      $_db.sessions,
+    ).filter((f) => f.id.sqlEquals($_column));
+    final item = $_typedResult.readTableOrNull(_sessionIdTable($_db));
+    if (item == null) return manager;
+    return ProcessedTableManager(
+      manager.$state.copyWith(prefetchedData: [item]),
+    );
+  }
+}
+
+class $$TranscriptEventsTableFilterComposer
+    extends Composer<_$EchoDatabase, $TranscriptEventsTable> {
+  $$TranscriptEventsTableFilterComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  ColumnFilters<String> get id => $composableBuilder(
+    column: $table.id,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get payload => $composableBuilder(
+    column: $table.payload,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  $$SessionsTableFilterComposer get sessionId {
+    final $$SessionsTableFilterComposer composer = $composerBuilder(
+      composer: this,
+      getCurrentColumn: (t) => t.sessionId,
+      referencedTable: $db.sessions,
+      getReferencedColumn: (t) => t.id,
+      builder:
+          (
+            joinBuilder, {
+            $addJoinBuilderToRootComposer,
+            $removeJoinBuilderFromRootComposer,
+          }) => $$SessionsTableFilterComposer(
+            $db: $db,
+            $table: $db.sessions,
+            $addJoinBuilderToRootComposer: $addJoinBuilderToRootComposer,
+            joinBuilder: joinBuilder,
+            $removeJoinBuilderFromRootComposer:
+                $removeJoinBuilderFromRootComposer,
+          ),
+    );
+    return composer;
+  }
+}
+
+class $$TranscriptEventsTableOrderingComposer
+    extends Composer<_$EchoDatabase, $TranscriptEventsTable> {
+  $$TranscriptEventsTableOrderingComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  ColumnOrderings<String> get id => $composableBuilder(
+    column: $table.id,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get payload => $composableBuilder(
+    column: $table.payload,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  $$SessionsTableOrderingComposer get sessionId {
+    final $$SessionsTableOrderingComposer composer = $composerBuilder(
+      composer: this,
+      getCurrentColumn: (t) => t.sessionId,
+      referencedTable: $db.sessions,
+      getReferencedColumn: (t) => t.id,
+      builder:
+          (
+            joinBuilder, {
+            $addJoinBuilderToRootComposer,
+            $removeJoinBuilderFromRootComposer,
+          }) => $$SessionsTableOrderingComposer(
+            $db: $db,
+            $table: $db.sessions,
+            $addJoinBuilderToRootComposer: $addJoinBuilderToRootComposer,
+            joinBuilder: joinBuilder,
+            $removeJoinBuilderFromRootComposer:
+                $removeJoinBuilderFromRootComposer,
+          ),
+    );
+    return composer;
+  }
+}
+
+class $$TranscriptEventsTableAnnotationComposer
+    extends Composer<_$EchoDatabase, $TranscriptEventsTable> {
+  $$TranscriptEventsTableAnnotationComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  GeneratedColumn<String> get id =>
+      $composableBuilder(column: $table.id, builder: (column) => column);
+
+  GeneratedColumn<String> get payload =>
+      $composableBuilder(column: $table.payload, builder: (column) => column);
+
+  $$SessionsTableAnnotationComposer get sessionId {
+    final $$SessionsTableAnnotationComposer composer = $composerBuilder(
+      composer: this,
+      getCurrentColumn: (t) => t.sessionId,
+      referencedTable: $db.sessions,
+      getReferencedColumn: (t) => t.id,
+      builder:
+          (
+            joinBuilder, {
+            $addJoinBuilderToRootComposer,
+            $removeJoinBuilderFromRootComposer,
+          }) => $$SessionsTableAnnotationComposer(
+            $db: $db,
+            $table: $db.sessions,
+            $addJoinBuilderToRootComposer: $addJoinBuilderToRootComposer,
+            joinBuilder: joinBuilder,
+            $removeJoinBuilderFromRootComposer:
+                $removeJoinBuilderFromRootComposer,
+          ),
+    );
+    return composer;
+  }
+}
+
+class $$TranscriptEventsTableTableManager
+    extends
+        RootTableManager<
+          _$EchoDatabase,
+          $TranscriptEventsTable,
+          TranscriptEvent,
+          $$TranscriptEventsTableFilterComposer,
+          $$TranscriptEventsTableOrderingComposer,
+          $$TranscriptEventsTableAnnotationComposer,
+          $$TranscriptEventsTableCreateCompanionBuilder,
+          $$TranscriptEventsTableUpdateCompanionBuilder,
+          (TranscriptEvent, $$TranscriptEventsTableReferences),
+          TranscriptEvent,
+          PrefetchHooks Function({bool sessionId})
+        > {
+  $$TranscriptEventsTableTableManager(
+    _$EchoDatabase db,
+    $TranscriptEventsTable table,
+  ) : super(
+        TableManagerState(
+          db: db,
+          table: table,
+          createFilteringComposer: () =>
+              $$TranscriptEventsTableFilterComposer($db: db, $table: table),
+          createOrderingComposer: () =>
+              $$TranscriptEventsTableOrderingComposer($db: db, $table: table),
+          createComputedFieldComposer: () =>
+              $$TranscriptEventsTableAnnotationComposer($db: db, $table: table),
+          updateCompanionCallback:
+              ({
+                Value<String> id = const Value.absent(),
+                Value<String> sessionId = const Value.absent(),
+                Value<String> payload = const Value.absent(),
+                Value<int> rowid = const Value.absent(),
+              }) => TranscriptEventsCompanion(
+                id: id,
+                sessionId: sessionId,
+                payload: payload,
+                rowid: rowid,
+              ),
+          createCompanionCallback:
+              ({
+                required String id,
+                required String sessionId,
+                required String payload,
+                Value<int> rowid = const Value.absent(),
+              }) => TranscriptEventsCompanion.insert(
+                id: id,
+                sessionId: sessionId,
+                payload: payload,
+                rowid: rowid,
+              ),
+          withReferenceMapper: (p0) => p0
+              .map(
+                (e) => (
+                  e.readTable<$TranscriptEventsTable, TranscriptEvent>(table),
+                  $$TranscriptEventsTableReferences(db, table, e),
+                ),
+              )
+              .toList(),
+          prefetchHooksCallback: ({sessionId = false}) {
+            return PrefetchHooks(
+              db: db,
+              explicitlyWatchedTables: [],
+              addJoins:
+                  <
+                    T extends TableManagerState<
+                      dynamic,
+                      dynamic,
+                      dynamic,
+                      dynamic,
+                      dynamic,
+                      dynamic,
+                      dynamic,
+                      dynamic,
+                      dynamic,
+                      dynamic,
+                      dynamic
+                    >
+                  >(state) {
+                    if (sessionId) {
+                      state = state.withJoin(
+                        currentTable: table,
+                        currentColumn: table.sessionId,
+                        referencedTable: $$TranscriptEventsTableReferences
+                            ._sessionIdTable(db),
+                        referencedColumn: $$TranscriptEventsTableReferences
+                            ._sessionIdTable(db)
+                            .id,
+                      ) as T;
+                    }
+
+                    return state;
+                  },
+              getPrefetchedDataCallback: (items) async {
+                return [];
+              },
+            );
+          },
+        ),
+      );
+}
+
+typedef $$TranscriptEventsTableProcessedTableManager =
+    ProcessedTableManager<
+      _$EchoDatabase,
+      $TranscriptEventsTable,
+      TranscriptEvent,
+      $$TranscriptEventsTableFilterComposer,
+      $$TranscriptEventsTableOrderingComposer,
+      $$TranscriptEventsTableAnnotationComposer,
+      $$TranscriptEventsTableCreateCompanionBuilder,
+      $$TranscriptEventsTableUpdateCompanionBuilder,
+      (TranscriptEvent, $$TranscriptEventsTableReferences),
+      TranscriptEvent,
+      PrefetchHooks Function({bool sessionId})
+    >;
+typedef $$SpeakerEditsTableCreateCompanionBuilder =
+    SpeakerEditsCompanion Function({
+      Value<int> id,
+      required String sessionId,
+      required String targetId,
+      required String kind,
+      required String value,
+      Value<String> source,
+      Value<int?> capturedStartMs,
+      Value<int?> capturedEndMs,
+      Value<int?> parentId,
+      required int createdAtUtc,
+    });
+typedef $$SpeakerEditsTableUpdateCompanionBuilder =
+    SpeakerEditsCompanion Function({
+      Value<int> id,
+      Value<String> sessionId,
+      Value<String> targetId,
+      Value<String> kind,
+      Value<String> value,
+      Value<String> source,
+      Value<int?> capturedStartMs,
+      Value<int?> capturedEndMs,
+      Value<int?> parentId,
+      Value<int> createdAtUtc,
+    });
+
+final class $$SpeakerEditsTableReferences
+    extends BaseReferences<_$EchoDatabase, $SpeakerEditsTable, SpeakerEdit> {
+  $$SpeakerEditsTableReferences(super.$_db, super.$_table, super.$_typedResult);
+
+  static $SessionsTable _sessionIdTable(_$EchoDatabase db) =>
+      db.sessions.createAlias('speaker_edits__session_id__sessions__id');
+
+  $$SessionsTableProcessedTableManager get sessionId {
+    final $_column = $_itemColumn<String>('session_id')!;
+
+    final manager = $$SessionsTableTableManager(
+      $_db,
+      $_db.sessions,
+    ).filter((f) => f.id.sqlEquals($_column));
+    final item = $_typedResult.readTableOrNull(_sessionIdTable($_db));
+    if (item == null) return manager;
+    return ProcessedTableManager(
+      manager.$state.copyWith(prefetchedData: [item]),
+    );
+  }
+}
+
+class $$SpeakerEditsTableFilterComposer
+    extends Composer<_$EchoDatabase, $SpeakerEditsTable> {
+  $$SpeakerEditsTableFilterComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  ColumnFilters<int> get id => $composableBuilder(
+    column: $table.id,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get targetId => $composableBuilder(
+    column: $table.targetId,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get kind => $composableBuilder(
+    column: $table.kind,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get value => $composableBuilder(
+    column: $table.value,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get source => $composableBuilder(
+    column: $table.source,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<int> get capturedStartMs => $composableBuilder(
+    column: $table.capturedStartMs,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<int> get capturedEndMs => $composableBuilder(
+    column: $table.capturedEndMs,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<int> get parentId => $composableBuilder(
+    column: $table.parentId,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<int> get createdAtUtc => $composableBuilder(
+    column: $table.createdAtUtc,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  $$SessionsTableFilterComposer get sessionId {
+    final $$SessionsTableFilterComposer composer = $composerBuilder(
+      composer: this,
+      getCurrentColumn: (t) => t.sessionId,
+      referencedTable: $db.sessions,
+      getReferencedColumn: (t) => t.id,
+      builder:
+          (
+            joinBuilder, {
+            $addJoinBuilderToRootComposer,
+            $removeJoinBuilderFromRootComposer,
+          }) => $$SessionsTableFilterComposer(
+            $db: $db,
+            $table: $db.sessions,
+            $addJoinBuilderToRootComposer: $addJoinBuilderToRootComposer,
+            joinBuilder: joinBuilder,
+            $removeJoinBuilderFromRootComposer:
+                $removeJoinBuilderFromRootComposer,
+          ),
+    );
+    return composer;
+  }
+}
+
+class $$SpeakerEditsTableOrderingComposer
+    extends Composer<_$EchoDatabase, $SpeakerEditsTable> {
+  $$SpeakerEditsTableOrderingComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  ColumnOrderings<int> get id => $composableBuilder(
+    column: $table.id,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get targetId => $composableBuilder(
+    column: $table.targetId,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get kind => $composableBuilder(
+    column: $table.kind,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get value => $composableBuilder(
+    column: $table.value,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get source => $composableBuilder(
+    column: $table.source,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<int> get capturedStartMs => $composableBuilder(
+    column: $table.capturedStartMs,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<int> get capturedEndMs => $composableBuilder(
+    column: $table.capturedEndMs,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<int> get parentId => $composableBuilder(
+    column: $table.parentId,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<int> get createdAtUtc => $composableBuilder(
+    column: $table.createdAtUtc,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  $$SessionsTableOrderingComposer get sessionId {
+    final $$SessionsTableOrderingComposer composer = $composerBuilder(
+      composer: this,
+      getCurrentColumn: (t) => t.sessionId,
+      referencedTable: $db.sessions,
+      getReferencedColumn: (t) => t.id,
+      builder:
+          (
+            joinBuilder, {
+            $addJoinBuilderToRootComposer,
+            $removeJoinBuilderFromRootComposer,
+          }) => $$SessionsTableOrderingComposer(
+            $db: $db,
+            $table: $db.sessions,
+            $addJoinBuilderToRootComposer: $addJoinBuilderToRootComposer,
+            joinBuilder: joinBuilder,
+            $removeJoinBuilderFromRootComposer:
+                $removeJoinBuilderFromRootComposer,
+          ),
+    );
+    return composer;
+  }
+}
+
+class $$SpeakerEditsTableAnnotationComposer
+    extends Composer<_$EchoDatabase, $SpeakerEditsTable> {
+  $$SpeakerEditsTableAnnotationComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  GeneratedColumn<int> get id =>
+      $composableBuilder(column: $table.id, builder: (column) => column);
+
+  GeneratedColumn<String> get targetId =>
+      $composableBuilder(column: $table.targetId, builder: (column) => column);
+
+  GeneratedColumn<String> get kind =>
+      $composableBuilder(column: $table.kind, builder: (column) => column);
+
+  GeneratedColumn<String> get value =>
+      $composableBuilder(column: $table.value, builder: (column) => column);
+
+  GeneratedColumn<String> get source =>
+      $composableBuilder(column: $table.source, builder: (column) => column);
+
+  GeneratedColumn<int> get capturedStartMs => $composableBuilder(
+    column: $table.capturedStartMs,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<int> get capturedEndMs => $composableBuilder(
+    column: $table.capturedEndMs,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<int> get parentId =>
+      $composableBuilder(column: $table.parentId, builder: (column) => column);
+
+  GeneratedColumn<int> get createdAtUtc => $composableBuilder(
+    column: $table.createdAtUtc,
+    builder: (column) => column,
+  );
+
+  $$SessionsTableAnnotationComposer get sessionId {
+    final $$SessionsTableAnnotationComposer composer = $composerBuilder(
+      composer: this,
+      getCurrentColumn: (t) => t.sessionId,
+      referencedTable: $db.sessions,
+      getReferencedColumn: (t) => t.id,
+      builder:
+          (
+            joinBuilder, {
+            $addJoinBuilderToRootComposer,
+            $removeJoinBuilderFromRootComposer,
+          }) => $$SessionsTableAnnotationComposer(
+            $db: $db,
+            $table: $db.sessions,
+            $addJoinBuilderToRootComposer: $addJoinBuilderToRootComposer,
+            joinBuilder: joinBuilder,
+            $removeJoinBuilderFromRootComposer:
+                $removeJoinBuilderFromRootComposer,
+          ),
+    );
+    return composer;
+  }
+}
+
+class $$SpeakerEditsTableTableManager
+    extends
+        RootTableManager<
+          _$EchoDatabase,
+          $SpeakerEditsTable,
+          SpeakerEdit,
+          $$SpeakerEditsTableFilterComposer,
+          $$SpeakerEditsTableOrderingComposer,
+          $$SpeakerEditsTableAnnotationComposer,
+          $$SpeakerEditsTableCreateCompanionBuilder,
+          $$SpeakerEditsTableUpdateCompanionBuilder,
+          (SpeakerEdit, $$SpeakerEditsTableReferences),
+          SpeakerEdit,
+          PrefetchHooks Function({bool sessionId})
+        > {
+  $$SpeakerEditsTableTableManager(_$EchoDatabase db, $SpeakerEditsTable table)
+    : super(
+        TableManagerState(
+          db: db,
+          table: table,
+          createFilteringComposer: () =>
+              $$SpeakerEditsTableFilterComposer($db: db, $table: table),
+          createOrderingComposer: () =>
+              $$SpeakerEditsTableOrderingComposer($db: db, $table: table),
+          createComputedFieldComposer: () =>
+              $$SpeakerEditsTableAnnotationComposer($db: db, $table: table),
+          updateCompanionCallback:
+              ({
+                Value<int> id = const Value.absent(),
+                Value<String> sessionId = const Value.absent(),
+                Value<String> targetId = const Value.absent(),
+                Value<String> kind = const Value.absent(),
+                Value<String> value = const Value.absent(),
+                Value<String> source = const Value.absent(),
+                Value<int?> capturedStartMs = const Value.absent(),
+                Value<int?> capturedEndMs = const Value.absent(),
+                Value<int?> parentId = const Value.absent(),
+                Value<int> createdAtUtc = const Value.absent(),
+              }) => SpeakerEditsCompanion(
+                id: id,
+                sessionId: sessionId,
+                targetId: targetId,
+                kind: kind,
+                value: value,
+                source: source,
+                capturedStartMs: capturedStartMs,
+                capturedEndMs: capturedEndMs,
+                parentId: parentId,
+                createdAtUtc: createdAtUtc,
+              ),
+          createCompanionCallback:
+              ({
+                Value<int> id = const Value.absent(),
+                required String sessionId,
+                required String targetId,
+                required String kind,
+                required String value,
+                Value<String> source = const Value.absent(),
+                Value<int?> capturedStartMs = const Value.absent(),
+                Value<int?> capturedEndMs = const Value.absent(),
+                Value<int?> parentId = const Value.absent(),
+                required int createdAtUtc,
+              }) => SpeakerEditsCompanion.insert(
+                id: id,
+                sessionId: sessionId,
+                targetId: targetId,
+                kind: kind,
+                value: value,
+                source: source,
+                capturedStartMs: capturedStartMs,
+                capturedEndMs: capturedEndMs,
+                parentId: parentId,
+                createdAtUtc: createdAtUtc,
+              ),
+          withReferenceMapper: (p0) => p0
+              .map(
+                (e) => (
+                  e.readTable<$SpeakerEditsTable, SpeakerEdit>(table),
+                  $$SpeakerEditsTableReferences(db, table, e),
+                ),
+              )
+              .toList(),
+          prefetchHooksCallback: ({sessionId = false}) {
+            return PrefetchHooks(
+              db: db,
+              explicitlyWatchedTables: [],
+              addJoins:
+                  <
+                    T extends TableManagerState<
+                      dynamic,
+                      dynamic,
+                      dynamic,
+                      dynamic,
+                      dynamic,
+                      dynamic,
+                      dynamic,
+                      dynamic,
+                      dynamic,
+                      dynamic,
+                      dynamic
+                    >
+                  >(state) {
+                    if (sessionId) {
+                      state = state.withJoin(
+                        currentTable: table,
+                        currentColumn: table.sessionId,
+                        referencedTable: $$SpeakerEditsTableReferences
+                            ._sessionIdTable(db),
+                        referencedColumn: $$SpeakerEditsTableReferences
+                            ._sessionIdTable(db)
+                            .id,
+                      ) as T;
+                    }
+
+                    return state;
+                  },
+              getPrefetchedDataCallback: (items) async {
+                return [];
+              },
+            );
+          },
+        ),
+      );
+}
+
+typedef $$SpeakerEditsTableProcessedTableManager =
+    ProcessedTableManager<
+      _$EchoDatabase,
+      $SpeakerEditsTable,
+      SpeakerEdit,
+      $$SpeakerEditsTableFilterComposer,
+      $$SpeakerEditsTableOrderingComposer,
+      $$SpeakerEditsTableAnnotationComposer,
+      $$SpeakerEditsTableCreateCompanionBuilder,
+      $$SpeakerEditsTableUpdateCompanionBuilder,
+      (SpeakerEdit, $$SpeakerEditsTableReferences),
+      SpeakerEdit,
+      PrefetchHooks Function({bool sessionId})
+    >;
 
 class $EchoDatabaseManager {
   final _$EchoDatabase _db;
@@ -11271,4 +13055,8 @@ class $EchoDatabaseManager {
       $$TitlesTableTableManager(_db, _db.titles);
   $$SettingsTableTableManager get settings =>
       $$SettingsTableTableManager(_db, _db.settings);
+  $$TranscriptEventsTableTableManager get transcriptEvents =>
+      $$TranscriptEventsTableTableManager(_db, _db.transcriptEvents);
+  $$SpeakerEditsTableTableManager get speakerEdits =>
+      $$SpeakerEditsTableTableManager(_db, _db.speakerEdits);
 }

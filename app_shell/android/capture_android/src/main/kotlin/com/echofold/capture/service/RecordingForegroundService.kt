@@ -124,9 +124,21 @@ class RecordingForegroundService : Service() {
                 if (!requestedOnlyRecording) SessionAsrRegistry.events.requireReadyForSession()
                 val binding = if (requestedOnlyRecording) null else SessionAsrRegistry.requireFactory().create(
                     sessionId = sid,
-                    onPcmFrame = { publisher?.onPcmFrame(it) ?: error("ASR事件发布器尚未就绪") },
-                    onFinalText = { publisher?.final(it) ?: error("ASR事件发布器尚未就绪") },
-                    onPartialText = { publisher?.partial(it) ?: error("ASR事件发布器尚未就绪") },
+                    onFinal = { text, start, end, monoStart, monoEnd ->
+                        checkNotNull(publisher).timedFinal(text, start, end, monoStart, monoEnd)
+                    },
+                    onSpeaker = { start, end, id, status, revision, confidence ->
+                        checkNotNull(publisher).speaker(start, end, id, status, revision, confidence)
+                    },
+                    onSpeakerFailure = { message ->
+                        checkNotNull(publisher).speakerFailure(message)
+                        if (!worker.isShutdown) worker.execute {
+                            errorCode = "SPEAKER_UNAVAILABLE"
+                            errorMessage = message
+                            publish()
+                        }
+                    },
+                    onOverload = { checkNotNull(publisher).gap(it) },
                     onFailure = ::handleAsrFailure,
                 )
                 asrBinding = binding

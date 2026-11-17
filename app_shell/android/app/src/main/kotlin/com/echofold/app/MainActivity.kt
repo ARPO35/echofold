@@ -13,17 +13,21 @@ import com.echofold.capture.command.RecordingCommandType
 import com.echofold.capture.service.RecordingBridge
 import com.echofold.capture.service.RecordingForegroundService
 import com.echofold.capture.service.SessionAsrRegistry
+import com.echofold.core.chunk.FileChunkRepository
+import com.echofold.core.session.FileSessionStore
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
+import java.io.File
 import java.util.UUID
 
 /** Activity 只桥接命令与权限；麦克风资源由前台服务独立拥有。 */
 class MainActivity : FlutterActivity() {
     private var visible = false
     private var modelImportResult: MethodChannel.Result? = null
-    private lateinit var models: BuiltinXAsrBundle
+    private lateinit var models: BuiltinLocalSpeechBundle
+    private lateinit var rerecognition: RerecognitionBridge
     private var permissionResult: MethodChannel.Result? = null
     private var sessionListener: ((Map<String, Any?>) -> Unit)? = null
     private val commandResults = LinkedHashMap<String, MethodChannel.Result>()
@@ -50,7 +54,14 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
-        models = BuiltinXAsrBundle(applicationContext)
+        models = BuiltinLocalSpeechBundle.acquire(applicationContext)
+        val recordingRoot = File(filesDir, "recording")
+        rerecognition = RerecognitionBridge(
+            { FileSessionStore(File(recordingRoot, "sessions.json")) },
+            { FileChunkRepository(File(recordingRoot, "chunks.json")) },
+            models::resolveModel,
+            models::acquireEngine,
+        )
         SessionAsrRegistry.register(models.sessionFactory)
         // 启动预加载：立即异步初始化已选模型，不阻塞界面，不改变 available 判定。
         models.warmupAsync()
@@ -88,6 +99,7 @@ class MainActivity : FlutterActivity() {
             }
         })
         MethodChannel(messenger, "com.echofold.app/platform").setMethodCallHandler { call, result ->
+            if (rerecognition.handle(call, result)) return@setMethodCallHandler
             when (call.method) {
                 "model.status" -> result.success(models.status())
                 "model.import" -> {
@@ -102,9 +114,8 @@ class MainActivity : FlutterActivity() {
                 }
                 "model.select" -> try {
                     val id = call.argument<String>("installationId") ?: error("缺少 installationId")
-                    models.repository.select(id)
-                    // 显式切换模型：重建共享权重，并立即预热新选择；原因在 status() 可查。
-                    models.invalidateEngine("model.select")
+                    // 选择新安装不改变已存在会话的固定身份；运行中的租约由 bundle 保护。
+                    models.select(id)
                     models.warmupAsync()
                     result.success(models.status())
                 } catch (error: Exception) { result.error("MODEL_SELECTION_FAILED", error.message, null) }
@@ -223,6 +234,8 @@ class MainActivity : FlutterActivity() {
             RecordingBridge.cancelPending(id, "ACTIVITY_DESTROYED", "录音页面已重建，请重新获取录音状态")
         }
         commandResults.clear()
+        if (::rerecognition.isInitialized) rerecognition.close()
+        if (::models.isInitialized) models.releaseClient()
         super.onDestroy()
     }
 

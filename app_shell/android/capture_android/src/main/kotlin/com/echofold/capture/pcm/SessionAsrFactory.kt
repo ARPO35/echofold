@@ -19,9 +19,10 @@ data class SessionAsrBinding(
 fun interface SessionAsrFactory {
     fun create(
         sessionId: String,
-        onPcmFrame: (PcmFrame) -> Unit,
-        onFinalText: (String) -> Unit,
-        onPartialText: (String) -> Unit,
+        onFinal: (String, Long, Long, Long, Long) -> Unit,
+        onSpeaker: (Long, Long, String?, String, Long, Double?) -> Unit,
+        onSpeakerFailure: (String) -> Unit,
+        onOverload: (AsrOverload) -> Unit,
         onFailure: (AsrEngineException) -> Unit,
     ): SessionAsrBinding
 }

@@ -86,8 +86,8 @@ sealed interface DispatchResult {
  * 设计要点：
  * 1. 一次采集只向上游要一份 PCM，本类把它复制一份后投递给 ASR、编码、振幅三条车道，
  *    因此三路消费的是同一批音频，不会为证据音频另抢一个采集器；
- * 2. 每条车道容量独立，分发前先统一校验所有车道剩余空间，全部通过才一起入队，
- *    任一路满即整体拒绝并返回 [DispatchResult.Backpressured]，绝不覆盖、绝不静默丢弃已接受帧；
+ * 2. 编码等车道满时整体拒绝；支持 GAP 的 ASR 按有效采集时间保留 15 秒窗口，
+ *    仅超过窗口才显式跳读，绝不因模型推理拖停证据音频；
  * 3. [submit] 只在采集线程做一次短临界区与一次数组复制，不做模型推理、不写文件，
  *    消费由 [drain] 在各自消费线程完成；
  * 4. 消费者抛异常时该帧被放回队首、车道与分发状态置 `BLOCKED`，异常不会被当作成功消费。
@@ -127,7 +127,7 @@ class PcmDispatcher(
     val state: DispatchState get() = dispatchState
     /** 唯一生产者读前检查容量，避免读出无法提交的 PCM。 */
     fun hasCapacity(): Boolean = synchronized(lock) {
-        dispatchState != DispatchState.BLOCKED && lanes.all { it.depth < it.capacity }
+        dispatchState != DispatchState.BLOCKED && lanes.all { it.overloadSink != null || it.depth < it.capacity }
     }
 
     /** 已接受帧总数（每条车道相同）。 */
@@ -168,8 +168,8 @@ class PcmDispatcher(
                 "frameIndex 必须严格递增：$frameIndex 不大于 $lastAcceptedFrameIndex"
             }
 
-            // 先校验全部车道，再统一提交：任一路满都不会产生“半分发”。
-            val saturated = lanes.firstOrNull { it.depth >= it.capacity }
+            // 编码车道仍先校验，拒绝时不得提前清除 ASR 或产生不存在的 GAP。
+            val saturated = lanes.firstOrNull { it.overloadSink == null && it.depth >= it.capacity }
             if (saturated != null) {
                 saturated.rejectedCount++
                 enterBlockedLocked(saturated.id)
@@ -185,6 +185,26 @@ class PcmDispatcher(
                 samples = samples.copyOfRange(offset, offset + length),
             )
             for (lane in lanes) {
+                if (lane.overloadSink != null) {
+                    lane.adaptCapacity(length, sampleRate)
+                    val oldest = lane.inflight?.takeIf { lane.inflightGeneration == lane.generation }
+                        ?: lane.frames.firstOrNull()
+                    if (oldest != null && capturedStartMs - oldest.capturedStartMs > ASR_WINDOW_MS) {
+                        val previous = lane.pendingOverload
+                        val overload = AsrOverload(
+                            previous?.capturedStartMs ?: oldest.capturedStartMs,
+                            capturedStartMs,
+                            previous?.captureStartedMonoNs ?: oldest.monoNs,
+                            monoNs,
+                            ++lane.generation,
+                        )
+                        lane.overloadSink.invalidatePending(overload)
+                        lane.pendingOverload = overload
+                        lane.depth -= lane.frames.size
+                        lane.frames.clear()
+                        lane.oldestEnqueuedMonoNs = null
+                    }
+                }
                 lane.frames.addLast(frame)
                 lane.depth++
                 lane.acceptedCount++
@@ -210,29 +230,41 @@ class PcmDispatcher(
         require(maxFrames > 0) { "maxFrames 必须为正数：$maxFrames" }
         val lane = lanesById[laneId] ?: throw IllegalArgumentException("未知车道：$laneId")
 
-        var consumed = 0
-        while (consumed < maxFrames) {
-            val frame = synchronized(lock) { lane.frames.removeFirstOrNull() }
-                ?: return consumed
-            try {
-                lane.sink.accept(frame)
-                consumed++
-            } catch (error: Throwable) {
-                lastConsumerFailure = error
-                // 消费者异常不得伪装成成功消费：把该帧放回队首并进入 BLOCKED。
-                synchronized(lock) {
-                    lane.frames.addFirst(frame)
-                    lane.consumerFailureCount++
-                    enterBlockedLocked(lane.id)
+        // 一个车道只有一个消费者；与采集锁分离，推理不占用采集临界区。
+        return synchronized(lane.consumerLock) {
+            var consumed = 0
+            while (consumed < maxFrames) {
+                var overload: AsrOverload? = null
+                val frame = synchronized(lock) take@{
+                    val next = lane.frames.removeFirstOrNull() ?: return@take null
+                    lane.inflight = next
+                    lane.inflightGeneration = lane.generation
+                    overload = lane.pendingOverload
+                    lane.pendingOverload = null
+                    next
+                } ?: break
+                try {
+                    overload?.let { lane.overloadSink!!.resetAfterOverload(it) }
+                    lane.sink.accept(frame)
+                    consumed++
+                } catch (error: Throwable) {
+                    lastConsumerFailure = error
+                    synchronized(lock) {
+                        lane.frames.addFirst(frame)
+                        lane.inflight = null
+                        lane.consumerFailureCount++
+                        enterBlockedLocked(lane.id)
+                    }
+                    return@synchronized consumed
                 }
-                return consumed
+                synchronized(lock) {
+                    lane.depth--
+                    lane.inflight = null
+                    lane.oldestEnqueuedMonoNs = lane.frames.firstOrNull()?.monoNs
+                }
             }
-            synchronized(lock) {
-                lane.depth--
-                lane.oldestEnqueuedMonoNs = lane.frames.firstOrNull()?.monoNs
-            }
+            consumed
         }
-        return consumed
     }
 
     /** 车道指标快照（按注册顺序）。 */
@@ -267,9 +299,24 @@ class PcmDispatcher(
 
     private class Lane(subscription: LaneSubscription) {
         val id: String = subscription.laneId
-        val capacity: Int = subscription.capacityFrames
+        var capacity: Int = subscription.capacityFrames
         val sink: PcmLaneConsumer = subscription.sink
+        val overloadSink: OverloadAwareAsrSink? = sink as? OverloadAwareAsrSink
+        val consumerLock = Any()
         val frames: ArrayDeque<PcmFrame> = ArrayDeque(capacity)
+        var inflight: PcmFrame? = null
+        var inflightGeneration = 0L
+        var generation = 0L
+        var pendingOverload: AsrOverload? = null
+        private var minimumFrameSamples = Int.MAX_VALUE
+
+        // 最短实际帧决定窗口内最多帧数；即使短读也不沿用旧的 8.5 秒容量。
+        // 单样本帧为绝对上界，不能按积压次数无限扩容。
+        fun adaptCapacity(length: Int, sampleRate: Int) {
+            minimumFrameSamples = minOf(minimumFrameSamples, length)
+            capacity = ((sampleRate.toLong() * (ASR_WINDOW_MS + 1) / 1000L + minimumFrameSamples - 1) /
+                minimumFrameSamples + 2).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        }
         var depth: Int = 0
         var highWatermark: Int = 0
         var acceptedCount: Long = 0
@@ -291,5 +338,9 @@ class PcmDispatcher(
             newestEnqueuedMonoNs = newestEnqueuedMonoNs,
             blocked = blocked,
         )
+    }
+
+    private companion object {
+        const val ASR_WINDOW_MS = 15_000L
     }
 }

@@ -33,6 +33,8 @@ TextFold 官方 README 将长文组织为全文、简述、关键句、要点、
 
 补充本轮核实的排除项：Qwen3-ASR 0.6B/1.7B 有开放权重，但官方流式后端为 vLLM 且不返回时间戳，未验证手机路径，现有服务器余量不足，暂不选；Whisper large-v3/WhisperX 与 pyannote community-1 主要是离线组合，不单独满足手机实时分人。阿里 Paraformer 文件版原价 0.00008 元/秒（0.288 元/小时），实时版为 0.00024 元/秒（0.864 元/小时）且无对应实时分人参数；价格以地区/当前官方页面为准，文件版不是实时替代。[19][20][21]
 
+2026-11-16 实现前许可复核：SenseVoiceSmall 官方模型卡将权重标记为 `license: other` 并指向 [FunASR MODEL_LICENSE（固定 revision）](https://github.com/modelscope/FunASR/blob/c1e3018bf0b16ac10d40fe7cf902cafd624ee4dd/MODEL_LICENSE)，所核实协议为 1.1，包含保留出处/作者/模型名称、行为限制、终止及修订条款；不能用推理代码的 Apache-2.0 许可替代权重许可。应用模型清单与手动导入确认须分别披露各工件许可及来源；不将本轮元数据核实当作商业分发法律意见，也不将权重打入 APK。
+
 模型决策前必须先完成以下可复现前置：
 
 1. 固定实际获取的每个模型工件的精确文件名、上游来源、revision、SHA-256、字节数、运行时与 ABI；只有实际取得的工件才能称为 INT8。

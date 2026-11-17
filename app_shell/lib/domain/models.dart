@@ -66,7 +66,8 @@ enum SourceKind {
   finalSource('FINAL'),
   ai('AI'),
   user('USER'),
-  gap('GAP');
+  gap('GAP'),
+  speaker('SPEAKER');
 
   const SourceKind(this.wireName);
 
@@ -78,6 +79,7 @@ enum VersionKind {
   asr('ASR'),
   ai('AI'),
   user('USER'),
+  rerecognition('RERECOGNITION'),
   gap('GAP');
 
   const VersionKind(this.wireName);

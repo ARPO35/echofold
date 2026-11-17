@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:ui' as ui;
 
 import 'package:echofold_app/domain/models.dart';
+import 'package:echofold_app/data/echo_database.dart';
 import 'package:echofold_app/native/platform_contracts.dart';
 import 'package:echofold_app/native/asr_event_bridge.dart';
 import 'package:echofold_app/ui/recording/recording_platform.dart';
@@ -20,6 +21,8 @@ const Key _dragButton = Key('recording-drag-button');
 
 Future<void> _mount(WidgetTester tester, RecordingController controller,
     {bool reduceMotion = false, double textScale = 1, AsrEventBridge? asrBridge}) async {
+  final database = EchoDatabase.inMemory();
+  addTearDown(database.close);
   await tester.pumpWidget(MaterialApp(
     builder: (BuildContext context, Widget? child) => MediaQuery(
       data: MediaQuery.of(context).copyWith(
@@ -28,7 +31,7 @@ Future<void> _mount(WidgetTester tester, RecordingController controller,
       ),
       child: child!,
     ),
-    home: RecordingPage(controller: controller,
+    home: RecordingPage(controller: controller, database: database,
         asrBridge: asrBridge ?? AsrEventBridge(eventStream: const Stream<Object?>.empty())),
   ));
   await tester.pumpAndSettle();
@@ -135,7 +138,6 @@ void main() {
     await tester.tap(find.byKey(const Key('recording-nav-list')));
     await tester.pumpAndSettle();
     expect(find.text('录音列表'), findsOneWidget);
-    expect(find.text('历史记录尚未接入'), findsOneWidget);
   });
 
   testWidgets('模型可用时主控制直接开始转写并保留暂停继续保存', (WidgetTester tester) async {
@@ -489,7 +491,8 @@ void main() {
     await tester.pumpAndSettle();
     counted.delegate.publish('RECORDING', capturedMs: 4567);
     await tester.pumpAndSettle();
-    expect(find.text('session-1'), findsOneWidget);
+    expect(retained.state.sessionId, 'session-1');
+    expect(retained.state.state, SessionState.recording);
     expect(find.textContaining('00:00:04'), findsNWidgets(2));
     await tester.tap(find.byKey(const Key('recording-nav-settings')));
     await tester.pumpAndSettle();

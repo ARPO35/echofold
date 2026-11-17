@@ -95,6 +95,9 @@ interface AsrEngine {
     /** 端点：冲刷当前段并产生 FinalCandidate/Final。 */
     fun flushSegment()
 
+    /** 显式跳读后丢弃未解码残段；不提交被跳过音频的文字。 */
+    fun discardPendingAudio() {}
+
     /** 释放运行时资源；重复调用必须安全。 */
     fun close()
 }

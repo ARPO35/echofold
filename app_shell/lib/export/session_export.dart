@@ -288,7 +288,7 @@ void _writeVersions(
 String _layerLabel(TranscriptVersion version) {
   switch (version.layer) {
     case SemanticLayer.l0:
-      return version.kind == VersionKind.gap ? 'L0 GAP' : 'L0 原始 ASR';
+      return version.kind == VersionKind.gap ? 'L0 GAP' : version.kind == VersionKind.rerecognition ? '本地重识别' : 'L0 原始 ASR';
     case SemanticLayer.l1:
       return 'L1 校订';
     case SemanticLayer.l2:
@@ -300,6 +300,8 @@ String _layerLabel(TranscriptVersion version) {
 
 String _originLabel(TranscriptVersion version) {
   switch (version.kind) {
+    case VersionKind.rerecognition:
+      return '[重识别 ASR]';
     case VersionKind.asr:
       return version.parentVersionId == null ? '[ASR]' : '[重识别 ASR]';
     case VersionKind.ai:

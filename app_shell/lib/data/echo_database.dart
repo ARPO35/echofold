@@ -259,8 +259,31 @@ class Settings extends Table {
   Set<Column<Object>> get primaryKey => <Column<Object>>{settingKey};
 }
 
+/// 已接受原生事件的恢复日志；与 L0 表在同一事务提交。
+class TranscriptEvents extends Table {
+  TextColumn get id => text()();
+  TextColumn get sessionId => text().references(Sessions, #id, onDelete: KeyAction.cascade)();
+  TextColumn get payload => text()();
+  @override
+  Set<Column<Object>> get primaryKey => {id};
+}
+
+/// 人工说话人修订只追加，自动事件无权更新；父修订保存编辑链。
+class SpeakerEdits extends Table {
+  IntColumn get id => integer().autoIncrement()();
+  TextColumn get sessionId => text().references(Sessions, #id, onDelete: KeyAction.cascade)();
+  TextColumn get targetId => text()();
+  TextColumn get kind => text()();
+  TextColumn get value => text()();
+  TextColumn get source => text().withDefault(const Constant('USER'))();
+  IntColumn get capturedStartMs => integer().nullable()();
+  IntColumn get capturedEndMs => integer().nullable()();
+  IntColumn get parentId => integer().nullable()();
+  IntColumn get createdAtUtc => integer()();
+}
+
 /// 生产数据库当前模式版本；任何列语义变化都必须递增并补迁移。
-const int echoDatabaseSchemaVersion = 1;
+const int echoDatabaseSchemaVersion = 2;
 
 /// drift 数据库入口。
 @DriftDatabase(
@@ -274,6 +297,8 @@ const int echoDatabaseSchemaVersion = 1;
     Jobs,
     Titles,
     Settings,
+    TranscriptEvents,
+    SpeakerEdits,
   ],
 )
 class EchoDatabase extends _$EchoDatabase {
@@ -295,11 +320,12 @@ class EchoDatabase extends _$EchoDatabase {
           await m.createAll();
         },
         onUpgrade: (Migrator m, int from, int to) async {
-          // 当前只有 v1。遇到未知版本必须显式失败，不能用“删库重建”掩盖数据损坏。
-          throw StateError(
-            'EchoFold 数据库版本 $from 无法迁移到当前 schemaVersion $to；'
-            '请使用匹配版本的应用打开，或显式导出后重建。',
-          );
+          if (from == 1 && to == 2) {
+            await m.createTable(transcriptEvents);
+            await m.createTable(speakerEdits);
+          } else {
+            throw StateError('不支持数据库迁移 $from → $to');
+          }
         },
         beforeOpen: (OpeningDetails details) async {
           // 级联删除依赖外键开关；PRAGMA 必须在事务外执行。

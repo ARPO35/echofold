@@ -14,6 +14,7 @@ import '../../app/app_contract.dart' as contract;
 import '../../domain/models.dart';
 import '../motion/echo_motion.dart';
 import '../reading/segment_view.dart';
+import 'local_transcript_row.dart';
 
 /// 阅读区。
 class TranscriptReader extends StatefulWidget {
@@ -71,6 +72,10 @@ class _TranscriptReaderState extends State<TranscriptReader> {
     final bool contentChanged = sessionChanged ||
         !identical(state.segments, _lastSegments) ||
         state.livePartialText != _lastPartialText;
+    final bool textChanged = sessionChanged || state.livePartialText != _lastPartialText ||
+        state.segments.length != _lastSegments.length ||
+        state.segments.indexed.any((entry) => entry.$2.segment.id != _lastSegments[entry.$1].segment.id ||
+            entry.$2.visibleText != _lastSegments[entry.$1].visibleText);
     final _ReaderAnchor? anchor =
         contentChanged && !sessionChanged ? _captureAnchor() : null;
     if (sessionChanged) {
@@ -90,7 +95,8 @@ class _TranscriptReaderState extends State<TranscriptReader> {
       if (!mounted) {
         return;
       }
-      _afterContentChanged(anchor);
+      if (!textChanged && anchor != null) { _restoreAnchor(anchor); }
+      else { _afterContentChanged(anchor); }
     });
   }
 
@@ -279,6 +285,10 @@ class _TranscriptReaderState extends State<TranscriptReader> {
                           segment: segment,
                           controller: controller,
                         );
+                      }
+                      if (controller is contract.LocalTranscriptActions) {
+                        return LocalTranscriptRow(key: _keyFor(segment.segment.id),
+                          segment: segment, controller: controller);
                       }
                       return Padding(
                         key: _keyFor(segment.segment.id),
