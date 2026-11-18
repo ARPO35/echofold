@@ -286,3 +286,22 @@ Flutter `test/recording/transcript_controller_test.dart` 5 项通过，包含 He
 ## 2026-11-16 开发续接：导出安全回归
 
 Markdown 导出对标题及转写/语义正文转义 Markdown 与 HTML 结构字符，并将换行规范化为 `<br>`；JSON 继续保留原始文字。定向执行 `flutter test --no-pub test/export/session_export_test.dart test/playback/playback_planner_test.dart`，9 项通过。首次因 `app_shell/build` 指向已清理的 `/tmp/echofold-build-20261115` 而失败；恢复该临时目标目录后，同一命令通过。Android SDK ADB 当前枚举为空，本条不包含新 APK 真机验证。实时 ASR 接线与端侧识别仍需独立完成和验收。
+
+## 2026-11-18 分层折叠实现与门禁
+
+本轮按用户确认的层级职责与攒批设计实现：Drift v3、`SemanticStore` 逐段产物与有序来源校验、连续正文拼接与 24ms/字素渐显、原生录音目录/删除墓碑/Media3 导出、分层 BYOK 与批调度、回听/导出/诊断服务，以及应用生命周期装配与标题首展 CAS。旧 `foldDueAt` 视觉延迟与 `FoldDueSink` 已删除；V1/V2→V3 迁移保留稳定 ID、来源顺序、USER/ASR 版本与引用。
+
+自动门禁实际结果（本机，2026-11-18）：
+
+| 命令 | 退出码 | 证据 |
+|---|---:|---|
+| `flutter test --no-pub`（app_shell） | 0 | `+261: All tests passed!` |
+| `flutter analyze --no-pub`（app_shell） | 0 | `No issues found!` |
+| `./gradlew --offline :core:test :app:testDebugUnitTest :capture_android:testDebugUnitTest :asr_android:testDebugUnitTest` | 0 | `BUILD SUCCESSFUL` |
+| `./gradlew --offline :app:assembleDebug` | 0 | `BUILD SUCCESSFUL` |
+| `uv run --offline --python 3.12 pytest`（根目录） | 0 | `21 passed, 25 subtests passed` |
+| `npx -y @fission-ai/openspec@1.16.1 validate add-live-semantic-transcript --strict --no-interactive` | 0 | `Change ... is valid` |
+| 同命令验证 `establish-md3-recording-surface` | 0 | `Change ... is valid` |
+| `./gradlew --offline --continue :app:lintDebug :capture_android:lintDebug :asr_android:lintDebug` | 1 | 仅 pre-existing `Ed25519.kt:75` 的 Java EdEC API 33 与 minSdk 29 的 `NewApi` 三条错误；本轮未改该验签路径，未虚报 lint 通过 |
+
+`echofold-benchmark evaluate --help` 已列出 `--manifest/--prereg/--results/--output`；fixture 报告会显式标注非实测。以上只证明无头工具与单元/契约测试，不证明真实模型效果、真机触控、课堂分人、BYOK 实网、Media3 真机导出或语义人工验收。下列仍待人类证据，因此不勾选对应综合任务、不归档两份活动变更：§3A.6 的 60 秒真机连续录音与中英混说、§1.4 冻结后的双设备 30 分钟尖刺与各 ≥2 小时长测、TalkBack/大字/系统减少动态效果、真实模型导入与四工件许可记录、两名独立语义评审及第三人裁决。Android lint 的 Ed25519 问题需在支持 API 29–32 的路径上单独修复，不能以 suppress 冒充通过。
