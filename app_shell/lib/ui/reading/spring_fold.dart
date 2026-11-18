@@ -133,7 +133,7 @@ class _SpringHeightBox extends SingleChildRenderObjectWidget {
 
   @override
   _RenderSpringHeight createRenderObject(BuildContext context) =>
-      _RenderSpringHeight(height: height, onChildHeight: onChildHeight);
+      _RenderSpringHeight(height, onChildHeight: onChildHeight);
 
   @override
   void updateRenderObject(BuildContext context, covariant _RenderSpringHeight renderObject) {
@@ -144,8 +144,7 @@ class _SpringHeightBox extends SingleChildRenderObjectWidget {
 }
 
 class _RenderSpringHeight extends RenderProxyBox {
-  _RenderSpringHeight({required this.onChildHeight, double? height})
-      : _height = height;
+  _RenderSpringHeight(this._height, {required this.onChildHeight});
 
   ValueChanged<double> onChildHeight;
   double? _reportedHeight;

@@ -46,8 +46,12 @@ final class RecordingAppController extends EchoAppController
     this.ownsSettings = false,
     this.ownsProcessing = false,
     this.ownsOperations = false,
-  })  : _recording = recording,
+  })  : // 公开命名参数不能以下划线开头，私有字段只能显式赋值。
+        // ignore: prefer_initializing_formals
+        _recording = recording,
+        // ignore: prefer_initializing_formals
         _transcript = transcript,
+        // ignore: prefer_initializing_formals
         _llmSettings = llmSettings,
         _titlesStore = TranscriptStore(database),
         _reader = ReaderContext() {

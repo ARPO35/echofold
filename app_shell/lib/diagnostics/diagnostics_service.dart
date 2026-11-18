@@ -28,7 +28,10 @@ final class DiagnosticsService {
   })  : _appVersion = appVersion ?? (() => '未知'),
         _deviceLabel = deviceLabel ?? _defaultDeviceLabel,
         _nowUtcMs = nowUtcMs ?? (() => DateTime.now().millisecondsSinceEpoch),
+        // 公开命名参数不能以下划线开头，私有字段只能显式赋值。
+        // ignore: prefer_initializing_formals
         _queues = queues,
+        // ignore: prefer_initializing_formals
         _llmStatus = llmStatus;
 
   final EchoDatabase database;

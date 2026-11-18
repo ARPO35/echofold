@@ -7,7 +7,6 @@ library;
 
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:drift/drift.dart' show QueryRow, Variable;
 import 'package:flutter/services.dart';
@@ -107,7 +106,10 @@ final class SessionOperations {
     Future<Directory> Function()? tempDirectory,
     DateTime Function()? nowUtc,
     String Function()? newExportId,
-  })  : _database = database,
+  })  : // 公开命名参数不能以下划线开头，私有字段只能显式赋值。
+        // ignore: prefer_initializing_formals
+        _database = database,
+        // ignore: prefer_initializing_formals
         _invoker = invoker,
         _playback = playback ?? JustAudioPlaybackDriver(),
         _saver = saver ?? const SystemExportDestinationSaver(),
