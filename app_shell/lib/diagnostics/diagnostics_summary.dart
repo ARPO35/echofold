@@ -42,6 +42,7 @@ final class DiagnosticSnapshot {
     this.modelStatus,
     this.encoding,
     this.storageFreeBytes,
+    this.llmStatus,
   });
 
   final String appVersion;
@@ -56,6 +57,9 @@ final class DiagnosticSnapshot {
   final String? modelStatus;
   final String? encoding;
   final int? storageFreeBytes;
+
+  /// 真实 LLM 配置/队列状态（不含密钥）；缺失表示未采集。
+  final String? llmStatus;
 }
 
 /// Markdown 摘要；便于用户人工查看与粘贴到 issue。
@@ -72,20 +76,28 @@ String diagnosticMarkdown(DiagnosticSnapshot snapshot) {
   if (snapshot.encoding != null) {
     out.writeln('- 编码：${snapshot.encoding}');
   }
+  if (snapshot.llmStatus != null) {
+    out.writeln('- LLM：${snapshot.llmStatus}');
+  }
   if (snapshot.storageFreeBytes != null) {
     out.writeln('- 可用存储：${_bytes(snapshot.storageFreeBytes!)}');
   }
   out
     ..writeln()
     ..writeln('## 队列')
-    ..writeln()
-    ..writeln('| 队列 | 容量 | 深度 | 峰值 | 最旧等待(ms) | 拒绝 |')
-    ..writeln('|---|---:|---:|---:|---:|---:|');
-  for (final DiagnosticQueue queue in snapshot.queues) {
-    out.writeln(
-      '| ${queue.name} | ${queue.capacity} | ${queue.depth} | '
-      '${queue.highWatermark} | ${queue.oldestAgeMs} | ${queue.rejected} |',
-    );
+    ..writeln();
+  if (snapshot.queues.isEmpty) {
+    out.writeln('未采集到队列指标。');
+  } else {
+    out
+      ..writeln('| 队列 | 容量 | 深度 | 峰值 | 最旧等待(ms) | 拒绝 |')
+      ..writeln('|---|---:|---:|---:|---:|---:|');
+    for (final DiagnosticQueue queue in snapshot.queues) {
+      out.writeln(
+        '| ${queue.name} | ${queue.capacity} | ${queue.depth} | '
+        '${queue.highWatermark} | ${queue.oldestAgeMs} | ${queue.rejected} |',
+      );
+    }
   }
   out
     ..writeln()
@@ -128,6 +140,7 @@ String diagnosticJson(DiagnosticSnapshot snapshot) {
     'modelStatus': snapshot.modelStatus,
     'encoding': snapshot.encoding,
     'storageFreeBytes': snapshot.storageFreeBytes,
+    'llmStatus': snapshot.llmStatus,
     'sessions': snapshot.sessions
         .map(
           (SessionRecord session) => <String, Object?>{

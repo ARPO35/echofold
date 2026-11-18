@@ -8,6 +8,31 @@ import 'dart:convert';
 
 import '../domain/models.dart';
 
+/// 标题产物：多输入单产物，引用可跨输入。
+final class TitleExportArtifact {
+  const TitleExportArtifact({
+    required this.id,
+    required this.text,
+    required this.model,
+    required this.promptVersion,
+    required this.createdAtUtcMs,
+    required this.sourceSet,
+    this.parentVersionId,
+    this.citations = const <ArtifactCitation>[],
+  });
+
+  final String id;
+  final String text;
+  final String model;
+  final String promptVersion;
+  final int createdAtUtcMs;
+  final SourceSet sourceSet;
+  final String? parentVersionId;
+  final List<ArtifactCitation> citations;
+
+  String get sourceSetHash => sourceSet.hash;
+}
+
 /// 一次导出的完整只读快照。
 final class SessionExportSnapshot {
   const SessionExportSnapshot({
@@ -18,10 +43,14 @@ final class SessionExportSnapshot {
     required this.segments,
     required this.versionsBySegment,
     required this.artifactsBySegment,
+    this.titleArtifact,
   });
 
   final SessionRecord session;
   final TitlePresentation? title;
+
+  /// 标题产物原文与跨输入引用；标题不是阅读层，故不混入 L0–L3 产物。
+  final TitleExportArtifact? titleArtifact;
   final List<AudioChunkRecord> chunks;
   final List<FinalSource> finals;
   final List<TranscriptSegment> segments;
@@ -64,6 +93,22 @@ String exportSessionMarkdown(SessionExportSnapshot snapshot) {
     ..writeln('- 音频块：${snapshot.sessionChunks.length}');
   if (snapshot.session.gapCount > 0) {
     out.writeln('- ASR 过载缺口：${snapshot.session.gapCount} 处');
+  }
+  final TitleExportArtifact? titleArtifact = snapshot.titleArtifact;
+  if (titleArtifact != null) {
+    out
+      ..writeln('- 标题产物：${_markdownText(titleArtifact.text)}')
+      ..writeln(
+        '- 标题来源：`${titleArtifact.id}`（模型：${titleArtifact.model}，'
+        '提示词：${titleArtifact.promptVersion}，'
+        'sourceSetHash=${titleArtifact.sourceSetHash}）',
+      );
+    for (final ArtifactCitation citation in titleArtifact.citations) {
+      out.writeln(
+        '- 标题引用：${citation.sourceId}@${citation.versionId}'
+        ' [${citation.startChar},${citation.endChar})',
+      );
+    }
   }
   out.writeln();
 
@@ -148,8 +193,24 @@ String exportSessionJson(SessionExportSnapshot snapshot) {
             'latestVersionId': title.latestVersionId,
             'pendingFirstReveal': title.pendingFirstReveal,
             'revealedAtUtcMs': title.revealedAtUtcMs,
+            'generatedAtUtcMs': title.generatedAtUtcMs,
             'sourceVersions': title.sourceSet?.toJson(),
             'sourceSetHash': title.sourceSet?.hash,
+          },
+    'titleArtifact': snapshot.titleArtifact == null
+        ? null
+        : <String, Object?>{
+            'id': snapshot.titleArtifact!.id,
+            'text': snapshot.titleArtifact!.text,
+            'model': snapshot.titleArtifact!.model,
+            'promptVersion': snapshot.titleArtifact!.promptVersion,
+            'createdAtUtcMs': snapshot.titleArtifact!.createdAtUtcMs,
+            'parentVersionId': snapshot.titleArtifact!.parentVersionId,
+            'sourceVersions': snapshot.titleArtifact!.sourceSet.toJson(),
+            'sourceSetHash': snapshot.titleArtifact!.sourceSetHash,
+            'citations': snapshot.titleArtifact!.citations
+                .map((ArtifactCitation citation) => citation.toJson())
+                .toList(growable: false),
           },
     'chunks': snapshot.sessionChunks
         .map(

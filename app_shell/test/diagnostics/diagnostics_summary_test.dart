@@ -11,7 +11,7 @@ void main() {
       sessions: const <SessionRecord>[
         SessionRecord(
           id: 's1',
-          placeholderTitle: '2026-11-11',
+          placeholderTitle: '私密标题：课堂录音',
           createdAtUtcMs: 1762800000000,
           state: SessionState.recording,
           durationMs: 12000,
@@ -25,8 +25,8 @@ void main() {
           chunkSeq: 0,
           state: ChunkState.sealed,
           createdAtUtcMs: 1762800000000,
-          tempPath: '/data/c0.part',
-          finalPath: '/data/c0.m4a',
+          tempPath: '/data/private.part',
+          finalPath: '/data/private-recording.m4a',
           durationMs: 60000,
           bitRate: 192000,
           sampleRate: 48000,
@@ -61,6 +61,9 @@ void main() {
       expect(raw.toLowerCase(), isNot(contains('authorization')));
       expect(raw.toLowerCase(), isNot(contains('secret')));
       expect(raw, isNot(contains('完整转写')));
+      expect(raw, isNot(contains('私密标题')));
+      expect(raw, isNot(contains('/data/private.part')));
+      expect(raw, isNot(contains('/data/private-recording.m4a')));
     }
     expect(markdown, contains('| asr | 100 | 20 | 50 | 1200 | 0 |'));
   });
