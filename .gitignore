@@ -8,6 +8,10 @@ __pycache__/
 
 # Gradle / Android
 .gradle/
+# Sherpa ONNX Android runtime (fetched with scripts/fetch-sherpa-onnx-aar.sh)
+/app_shell/android/app/libs/sherpa-onnx-1.13.6.aar
+/app_shell/build
+/.gitignore.RuntimePackaging.bak
 build/
 android/local.properties
 *.iml
