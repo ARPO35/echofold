@@ -260,7 +260,6 @@ String exportSessionJson(SessionExportSnapshot snapshot) {
             'capturedEndMs': segment.capturedEndMs,
             'chunkIds': segment.chunkIds,
             'gapReason': segment.gapReason?.wireName,
-            'foldDueAtUtcMs': segment.foldDueAtUtcMs,
             'defaultVersionId': segment.defaultVersionId,
             'versions': snapshot
                 .versionsOf(segment.id)
