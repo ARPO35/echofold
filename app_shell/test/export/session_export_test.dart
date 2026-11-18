@@ -110,7 +110,6 @@ SessionExportSnapshot _snapshot({
         capturedEndMs: 4000,
         chunkIds: const <String>['c0'],
         sourceFinalIds: const <String>['final-1'],
-        foldDueAtUtcMs: 50_000,
         defaultVersionId: 'v-asr-1',
       ),
       TranscriptSegment(

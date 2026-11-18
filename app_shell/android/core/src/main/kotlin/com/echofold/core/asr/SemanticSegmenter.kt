@@ -10,21 +10,18 @@ import com.echofold.core.model.TranscriptSegment
  * - [minChars]：一个 TEXT 段成立所需的最小字数；低于它的独立 FINAL 不单独成段，继续与后继合并；
  * - [maxChars]：合并时允许的最大字数；超过就先落定当前组（最小字数优先，因此极长单个 FINAL 不被截断）；
  * - [requireSentenceEnd]：段尾必须是句末标点（`。！？!?.…`，允许尾随右引号/右括号）；
- * - [maxGapMs]：相邻 FINAL 之间的最大单调时钟间隔，超过则认为不是一个连续语义段；
- * - [foldDelayMs]：自动折叠延迟，`foldDueAt = max(sourceFinal.finalizedAtUtcMs) + foldDelayMs`。
+ * - [maxGapMs]：相邻 FINAL 之间的最大单调时钟间隔，超过则认为不是一个连续语义段。
  */
 data class SegmentationRules(
     val minChars: Int = 12,
     val maxChars: Int = 120,
     val requireSentenceEnd: Boolean = true,
     val maxGapMs: Long = 1_500L,
-    val foldDelayMs: Long = 45_000L,
 ) {
     init {
         require(minChars > 0) { "minChars 必须为正数：$minChars" }
         require(maxChars >= minChars) { "maxChars($maxChars) 不能小于 minChars($minChars)" }
         require(maxGapMs >= 0L) { "maxGapMs 不能为负数：$maxGapMs" }
-        require(foldDelayMs >= 0L) { "foldDelayMs 不能为负数：$foldDelayMs" }
     }
 }
 
@@ -36,9 +33,8 @@ data class SegmentationRules(
  *   超长字数都会切断合并；
  * - `sourceFinalIds` 严格按 FINAL 到达（即采集）顺序记录，只去重、绝不排序；
  * - 短 FINAL 不单独成段：[acceptFinal] 在组未满足完整性时返回空列表，等待后继 FINAL；
- * - 组一旦完整（字数达标且以句末标点结尾）立即落定，不等待折叠延迟，从而立刻获得预处理资格；
- * - `foldDueAt = max(sourceFinal.finalizedAtUtcMs) + foldDelayMs`，多源段不能任取一个 FINAL 的时间；
- * - GAP 不参与合并、`foldDueAt` 为 `null`，前后文本在 GAP 处断开。
+ * - 组一旦完整（字数达标且以句末标点结尾）立即落定，不等待任何计时，从而立刻获得预处理资格；
+ * - GAP 不参与合并，前后文本在 GAP 处断开。
  *
  * 显式的 [flush] 用于暂停/停止：语义上已经没有“后继 FINAL”可等，此时即使组未完整也必须落定，
  * 以免已识别文字丢失。所有方法线程安全。
@@ -86,8 +82,7 @@ class SemanticSegmenter(
     /**
      * 接受一个 GAP 段。
      *
-     * GAP 不参与合并：先落定挂起组（保持阅读顺序），再把 GAP 原样交给调用方；
-     * GAP 自身的 `foldDueAt` 恒为 `null`。
+     * GAP 不参与合并：先落定挂起组（保持阅读顺序），再把 GAP 原样交给调用方。
      *
      * @throws IllegalArgumentException 传入的不是 GAP 段或不属于本会话
      */
@@ -117,35 +112,6 @@ class SemanticSegmenter(
     /** 当前挂起的 FINAL ID，按采集顺序；供诊断与测试。 */
     @Synchronized
     fun pendingFinalIds(): List<String> = pending.map { it.finalId }
-
-    /**
-     * 折叠配置变化后重算到期时间。
-     *
-     * 只重算**在 [nowUtcMs] 时刻尚未到期**的段（`foldDueAtUtcMs > nowUtcMs`）：
-     * 新值 = `finalizedAtUtcMs + delayMs`，因此不会为已过去的稳定期额外补等一个周期；
-     * 已到期段保留原到期事实（不重置、不延后）；GAP（无 `foldDueAt`）与 `foldDueAt` 为空的段不变。
-     *
-     * @return 与入参同序的新列表；未改动的元素复用原对象
-     */
-    fun recalculateFoldDue(
-        segments: List<TranscriptSegment>,
-        delayMs: Long,
-        nowUtcMs: Long,
-    ): List<TranscriptSegment> {
-        require(delayMs >= 0L) { "delayMs 不能为负数：$delayMs" }
-        require(nowUtcMs >= 0L) { "nowUtcMs 不能为负数：$nowUtcMs" }
-        val result = ArrayList<TranscriptSegment>(segments.size)
-        for (segment in segments) {
-            val due = segment.foldDueAtUtcMs
-            val finalizedAt = segment.finalizedAtUtcMs
-            if (segment.kind != SegmentKind.TEXT || due == null || finalizedAt == null || due <= nowUtcMs) {
-                result += segment
-                continue
-            }
-            result += segment.copy(foldDueAtUtcMs = finalizedAt + delayMs)
-        }
-        return result
-    }
 
     /** 判断新 FINAL 是否切断当前组：间隔过长，或在当前组已达标时加上它会超过字数上限。 */
     private fun breaksRun(previous: AsrEvent.Final, next: AsrEvent.Final): Boolean {
@@ -190,7 +156,6 @@ class SemanticSegmenter(
             kind = SegmentKind.TEXT,
             sourceFinalIds = pending.map { it.finalId },
             finalizedAtUtcMs = maxFinalizedAt,
-            foldDueAtUtcMs = maxFinalizedAt + rules.foldDelayMs,
             captureStartedMonoNs = first.captureStartedMonoNs,
             captureEndedMonoNs = last.captureEndedMonoNs,
             capturedStartMs = first.capturedStartMs,

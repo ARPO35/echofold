@@ -64,7 +64,6 @@ class ModelInvariantTest {
         kind = SegmentKind.TEXT,
         sourceFinalIds = sourceFinalIds,
         finalizedAtUtcMs = 1_700_000_001_000L,
-        foldDueAtUtcMs = 1_700_000_046_000L,
         captureStartedMonoNs = 1_000_000_000L,
         captureEndedMonoNs = 2_000_000_000L,
         capturedStartMs = 0L,
@@ -74,7 +73,6 @@ class ModelInvariantTest {
 
     private fun gapSegment(
         sourceFinalIds: List<String> = emptyList(),
-        foldDueAtUtcMs: Long? = null,
         reason: GapReason? = GapReason.ASR_OVERLOAD,
     ) = TranscriptSegment(
         id = "segment-gap",
@@ -82,7 +80,6 @@ class ModelInvariantTest {
         kind = SegmentKind.GAP,
         sourceFinalIds = sourceFinalIds,
         finalizedAtUtcMs = 1_700_000_001_000L,
-        foldDueAtUtcMs = foldDueAtUtcMs,
         captureStartedMonoNs = 1_000_000_000L,
         captureEndedMonoNs = 2_000_000_000L,
         capturedStartMs = 0L,
@@ -212,12 +209,9 @@ class ModelInvariantTest {
     }
 
     @Test
-    fun `GAP 段不引用 FINAL 且无折叠到期时间`() {
+    fun `GAP 段不引用 FINAL 且必须有缺口原因`() {
         assertThrows(IllegalArgumentException::class.java) {
             gapSegment(sourceFinalIds = listOf("final-1"))
-        }
-        assertThrows(IllegalArgumentException::class.java) {
-            gapSegment(foldDueAtUtcMs = 1_700_000_046_000L)
         }
         assertThrows(IllegalArgumentException::class.java) { gapSegment(reason = null) }
     }

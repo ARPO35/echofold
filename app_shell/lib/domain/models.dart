@@ -355,7 +355,6 @@ final class TranscriptSegment {
     required this.chunkIds,
     this.sourceFinalIds = const <String>[],
     this.gapReason,
-    this.foldDueAtUtcMs,
     this.defaultVersionId,
   }) {
     if (id.isEmpty || sessionId.isEmpty) {
@@ -381,9 +380,6 @@ final class TranscriptSegment {
       if (gapReason != GapReason.asrOverload) {
         throw ArgumentError('GAP 段的 gapReason 必须为 ASR_OVERLOAD');
       }
-      if (foldDueAtUtcMs != null) {
-        throw ArgumentError('GAP 段不得带 foldDueAtUtcMs');
-      }
     }
   }
 
@@ -398,16 +394,11 @@ final class TranscriptSegment {
   final int capturedEndMs;
   final List<String> chunkIds;
   final GapReason? gapReason;
-  final int? foldDueAtUtcMs;
   final String? defaultVersionId;
 
   bool get isGap => kind == SegmentKind.gap;
 
-  TranscriptSegment copyWith({
-    String? defaultVersionId,
-    int? foldDueAtUtcMs,
-    bool clearFoldDue = false,
-  }) =>
+  TranscriptSegment copyWith({String? defaultVersionId}) =>
       TranscriptSegment(
         id: id,
         sessionId: sessionId,
@@ -418,7 +409,6 @@ final class TranscriptSegment {
         chunkIds: chunkIds,
         sourceFinalIds: sourceFinalIds,
         gapReason: gapReason,
-        foldDueAtUtcMs: clearFoldDue ? null : foldDueAtUtcMs ?? this.foldDueAtUtcMs,
         defaultVersionId: defaultVersionId ?? this.defaultVersionId,
       );
 }

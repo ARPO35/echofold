@@ -5,7 +5,7 @@ package com.echofold.core.model
  *
  * `sourceFinalIds` 按阅读/音频顺序保存，数组顺序有语义：不得排序、去重或按提交先后重排。
  * TEXT 段必须至少引用一个 FINAL 且互不重复；GAP 段不引用 FINAL、原因为 [GapReason.ASR_OVERLOAD]、
- * 无折叠到期时间，展示文本恒为字面量 `"..."`（正文不入库）。
+ * 展示文本恒为字面量 `"..."`（正文不入库）。
  */
 data class TranscriptSegment(
     val id: String,
@@ -13,7 +13,6 @@ data class TranscriptSegment(
     val kind: SegmentKind,
     val sourceFinalIds: List<String>,
     val finalizedAtUtcMs: Long?,
-    val foldDueAtUtcMs: Long?,
     val captureStartedMonoNs: Long?,
     val captureEndedMonoNs: Long?,
     val capturedStartMs: Long,
@@ -25,7 +24,6 @@ data class TranscriptSegment(
         requireNotBlank(sessionId, "sessionId")
         requireRange(capturedStartMs, capturedEndMs, "capturedStartMs", "capturedEndMs")
         finalizedAtUtcMs?.let { requireNonNegative(it, "finalizedAtUtcMs") }
-        foldDueAtUtcMs?.let { requireNonNegative(it, "foldDueAtUtcMs") }
         captureStartedMonoNs?.let { requireNonNegative(it, "captureStartedMonoNs") }
         captureEndedMonoNs?.let { requireNonNegative(it, "captureEndedMonoNs") }
         if (captureStartedMonoNs != null && captureEndedMonoNs != null) {
@@ -50,7 +48,6 @@ data class TranscriptSegment(
                 require(gapReason == GapReason.ASR_OVERLOAD) {
                     "GAP 段的 gapReason 必须为 ASR_OVERLOAD：$gapReason"
                 }
-                require(foldDueAtUtcMs == null) { "GAP 段不得带 foldDueAtUtcMs：跳过区间不参与自动折叠" }
             }
         }
     }

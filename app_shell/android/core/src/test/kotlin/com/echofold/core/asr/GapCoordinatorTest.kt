@@ -76,7 +76,6 @@ class GapCoordinatorTest {
         assertEquals(SegmentKind.GAP, segment.kind)
         assertEquals(emptyList<String>(), segment.sourceFinalIds)
         assertEquals(GapReason.ASR_OVERLOAD, segment.gapReason)
-        assertNull(segment.foldDueAtUtcMs, "GAP 不参与折叠")
         assertEquals(FIXED_UTC_MS, segment.finalizedAtUtcMs)
         assertEquals(1_000_000_000L, segment.captureStartedMonoNs)
         assertEquals(16_001_000_000L, segment.captureEndedMonoNs)

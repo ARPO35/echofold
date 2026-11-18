@@ -39,7 +39,6 @@ class RerecognitionCoordinator(
     private val engine: AsrEngine,
     private val transcriber: RerecognitionTranscriber,
     private val store: TranscriptVersionStore,
-    private val foldDueSink: FoldDueSink,
     private val clock: () -> Long = System::currentTimeMillis,
     private val executor: Executor = newRerecognitionExecutor(),
 ) {
@@ -162,7 +161,7 @@ class RerecognitionCoordinator(
         }
     }
 
-    /** 校验 + 提交 + 折叠到期回调，整体在状态锁内完成，保证取消与提交互斥。 */
+    /** 校验 + 提交，整体在状态锁内完成，保证取消与提交互斥。 */
     private fun evaluate(
         handle: RerecognitionHandle,
         request: RerecognitionRequest,
@@ -218,7 +217,7 @@ class RerecognitionCoordinator(
     }
 
     /**
-     * 构造新版本并原子提交；成功后仅在来源 FINAL 集合被重建（GAP 段）时回调折叠到期重建。
+     * 构造新版本并原子提交。
      *
      * 父版本取请求时锁定的 [RerecognitionHandle.baseVersionId]，由 [TranscriptVersionStore.commit]
      * 校验它仍是当前默认版本；期间被取代时提交被拒，结果只以
@@ -246,9 +245,6 @@ class RerecognitionCoordinator(
             captureEndMs = request.capturedEndMs,
         )
         val committed = store.commit(version, expectedSources)
-        if (request.sourceFinalIds.isEmpty()) {
-            notifyFoldDue(request.segmentId, spans)
-        }
         return RerecognitionResult.Success(handle.key, committed)
     }
 
@@ -270,19 +266,6 @@ class RerecognitionCoordinator(
         }
         val evidence = store.versions(request.segmentId).firstOrNull() ?: return null
         return SourceSet(listOf(SourceVersionRef(request.segmentId, evidence.id, SourceKind.GAP)))
-    }
-
-    /** 回调折叠到期重建；回调整体是派生算术，抛异常不得回滚已提交版本或吞掉任务结果。 */
-    private fun notifyFoldDue(segmentId: String, spans: List<RecognizedSpan>) {
-        try {
-            foldDueSink.onNewFinal(
-                segmentId = segmentId,
-                sourceFinalIds = spans.map { it.finalId },
-                latestFinalizedAtUtcMs = spans.maxOf { it.finalizedAtUtcMs },
-            )
-        } catch (e: RuntimeException) {
-            // 版本已提交且已切换默认；折叠计时属于下游派生状态，由宿主下次重建。
-        }
     }
 
     /** 引擎侧失败同样只在未终结时生效，取消后的失败不会改写 [RerecognitionResult.Cancelled]。 */

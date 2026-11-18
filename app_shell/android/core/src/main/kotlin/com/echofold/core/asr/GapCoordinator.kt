@@ -44,7 +44,7 @@ data class AsrOverloadSample(
  * 已落定的 ASR 过载缺口（L0 证据）。
  *
  * [segment] 本身就是可持久化的 `TranscriptSegment`：`kind=GAP`、`sourceFinalIds` 为空、
- * `gapReason=ASR_OVERLOAD`、`foldDueAtUtcMs=null`（缺口不参与自动折叠）。
+ * `gapReason=ASR_OVERLOAD`。
  * 块引用与模型身份单独保留，用于跳读诊断与之后的手动同模型重识别。
  */
 data class AsrGap(
@@ -60,7 +60,6 @@ data class AsrGap(
         require(lagMs > 0L) { "lagMs 必须为正数：$lagMs" }
         require(segment.kind == SegmentKind.GAP) { "AsrGap.segment 必须是 GAP 段" }
         require(segment.gapReason == GapReason.ASR_OVERLOAD) { "GAP 原因必须是 ASR_OVERLOAD" }
-        require(segment.foldDueAtUtcMs == null) { "GAP 不得带 foldDueAtUtcMs" }
         require(segment.sourceFinalIds.isEmpty()) { "GAP 不得引用 FINAL" }
         require(chunkIds.isNotEmpty()) { "GAP 必须引用至少一个音频块" }
         require(modelId.isNotBlank()) { "modelId 不能为空白字符串" }
@@ -140,7 +139,6 @@ class GapCoordinator(
             sourceFinalIds = emptyList(),
             // 缺口自身是“本次跳读发生”的 L0 证据，记录判定时刻的 UTC 墙钟。
             finalizedAtUtcMs = utcNowMs(),
-            foldDueAtUtcMs = null,
             captureStartedMonoNs = sample.oldestUnprocessedMonoNs,
             captureEndedMonoNs = sample.newestCapturedMonoNs,
             capturedStartMs = sample.skippedCapturedStartMs,

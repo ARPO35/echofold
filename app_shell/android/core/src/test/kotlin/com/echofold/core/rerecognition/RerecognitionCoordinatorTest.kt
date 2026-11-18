@@ -21,10 +21,9 @@ import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
-/** [RerecognitionCoordinator] 的端到端行为：成功/失败/取消、幂等与并发、迟到与换源、GAP 折叠重建。 */
+/** [RerecognitionCoordinator] 的端到端行为：成功/失败/取消、幂等与并发、迟到与换源、GAP 重识别。 */
 class RerecognitionCoordinatorTest {
     private val store = InMemoryTranscriptVersionStore()
-    private val sink = RecordingFoldDueSink()
     private val engine = RecordingEngine()
     private val pool = Executors.newFixedThreadPool(4)
 
@@ -54,8 +53,6 @@ class RerecognitionCoordinatorTest {
         assertEquals(success.version.id, store.currentDefault(Fixtures.SEGMENT)?.id)
         assertEquals(listOf(parent.id, success.version.id), store.versions(Fixtures.SEGMENT).map { it.id })
         assertEquals(parent, store.versions(Fixtures.SEGMENT).first())
-        // 文本段的来源 FINAL 未变化：不得触发折叠到期重建。
-        assertTrue(sink.calls.isEmpty())
         // 离线路径只使用注入引擎：同一实例、恰好冲刷一次、不初始化其他模型。
         assertSame(engine, transcriber.engines.single())
         assertEquals(1, engine.flushCalls.get())
@@ -458,7 +455,7 @@ class RerecognitionCoordinatorTest {
     // ---- GAP 折叠重建 ----
 
     @Test
-    fun `GAP 重识别成功重建折叠到期并保留缺口证据`() {
+    fun `GAP 重识别成功新增 ASR 版本并保留缺口证据`() {
         val gapSegment = "seg-gap"
         val gapVersionId = seedGapSegment(gapSegment)
         val transcriber = RecordingTranscriber {
@@ -484,14 +481,6 @@ class RerecognitionCoordinatorTest {
         assertEquals(
             listOf(gapVersionId, success.version.id),
             store.versions(gapSegment).map { it.id },
-        )
-        assertEquals(
-            RecordingFoldDueSink.Call(
-                segmentId = gapSegment,
-                sourceFinalIds = listOf("final-gap-1"),
-                latestFinalizedAtUtcMs = Fixtures.FINALIZED_AT_UTC_MS + 900,
-            ),
-            sink.calls.single(),
         )
     }
 
@@ -535,10 +524,6 @@ class RerecognitionCoordinatorTest {
             listOf(gapVersionId, first.version.id, second.version.id),
             store.versions(gapSegment).map { it.id },
         )
-        assertEquals(
-            listOf(listOf("final-gap-1000"), listOf("final-gap-1001")),
-            sink.calls.map { it.sourceFinalIds },
-        )
         assertEquals(2, transcriber.calls.get())
     }
 
@@ -557,7 +542,6 @@ class RerecognitionCoordinatorTest {
             assertInstanceOf(RerecognitionResult.Rejected::class.java, result).reason,
         )
         assertEquals(emptyList<TranscriptVersion>(), store.versions(segment))
-        assertTrue(sink.calls.isEmpty())
     }
 
     // ---- 离线约束 ----
@@ -621,7 +605,6 @@ class RerecognitionCoordinatorTest {
         engine = engine,
         transcriber = transcriber,
         store = store,
-        foldDueSink = sink,
         clock = { Fixtures.NOW_UTC_MS },
         executor = executor,
     )

@@ -100,6 +100,7 @@ final class SegmentView {
     required this.manualExpanded,
     this.l1Text,
     this.l2Text,
+    this.l3Text,
     this.processingFailed = false,
     this.pendingProcessing = false,
     this.rerecognizing = false,
@@ -113,9 +114,16 @@ final class SegmentView {
   final String l0Text;
   final String? l1Text;
   final String? l2Text;
+  final String? l3Text;
   final String visibleText;
+
+  /// 当前可见文字所在层：逐层取最深有效产物，L0 是证据层。
   final SemanticLayer visibleLayer;
+
+  /// 已折叠：可见文字来自更深的折叠层（L2/L3）而非完整 L1。
   final bool isFolded;
+
+  /// 阅读控制器维护的手动展开锁；持久投影固定为 false。
   final bool manualExpanded;
   final bool processingFailed;
   final bool pendingProcessing;
@@ -168,12 +176,77 @@ final class TranscriptUiState {
   bool get isFreeReading => mode == ReadingMode.freeReading;
 }
 
+/// BYOK 模型条目；`manual` 表示由用户手工添加而非从端点拉取。
+final class ByokModelOption {
+  const ByokModelOption({required this.id, required this.manual});
+
+  final String id;
+  final bool manual;
+}
+
+/// 分层攒批阈值；字数严格大于、时间严格大于才触发该层。
+final class BatchThresholds {
+  const BatchThresholds({
+    required this.l1Chars,
+    required this.l1Seconds,
+    required this.l2Chars,
+    required this.l2Seconds,
+    required this.l3Chars,
+    required this.l3Seconds,
+  });
+
+  final int l1Chars;
+  final int l1Seconds;
+  final int l2Chars;
+  final int l2Seconds;
+  final int l3Chars;
+  final int l3Seconds;
+
+  /// 六项必须为正整数；非法值不进入持久化。
+  bool get isValid =>
+      l1Chars > 0 &&
+      l1Seconds > 0 &&
+      l2Chars > 0 &&
+      l2Seconds > 0 &&
+      l3Chars > 0 &&
+      l3Seconds > 0;
+
+  BatchThresholds copyWith({
+    int? l1Chars,
+    int? l1Seconds,
+    int? l2Chars,
+    int? l2Seconds,
+    int? l3Chars,
+    int? l3Seconds,
+  }) =>
+      BatchThresholds(
+        l1Chars: l1Chars ?? this.l1Chars,
+        l1Seconds: l1Seconds ?? this.l1Seconds,
+        l2Chars: l2Chars ?? this.l2Chars,
+        l2Seconds: l2Seconds ?? this.l2Seconds,
+        l3Chars: l3Chars ?? this.l3Chars,
+        l3Seconds: l3Seconds ?? this.l3Seconds,
+      );
+}
+
+/// 层间攒批默认值：L1 50 字/10 秒、L2 300 字/60 秒、L3 300 字/360 秒。
+const BatchThresholds defaultBatchThresholds = BatchThresholds(
+  l1Chars: 50,
+  l1Seconds: 10,
+  l2Chars: 300,
+  l2Seconds: 60,
+  l3Chars: 300,
+  l3Seconds: 360,
+);
+
 /// BYOK 配置视图；密钥永不出现在这里。
 final class ByokUiState {
   const ByokUiState({
     required this.enabled,
     required this.baseUrl,
-    required this.model,
+    required this.correctionModel,
+    required this.foldingModel,
+    required this.models,
     required this.hasKey,
     required this.hostConsentGranted,
     this.lastCheckFailure,
@@ -184,33 +257,47 @@ final class ByokUiState {
       : this(
           enabled: false,
           baseUrl: '',
-          model: '',
+          correctionModel: null,
+          foldingModel: null,
+          models: const <ByokModelOption>[],
           hasKey: false,
           hostConsentGranted: false,
         );
 
   final bool enabled;
   final String baseUrl;
-  final String model;
+
+  /// L1 矫正模型；空表示该层不发请求。
+  final String? correctionModel;
+
+  /// L2/L3 折叠与标题模型；空表示这些层不发请求。
+  final String? foldingModel;
+
+  /// 端点拉取与手工添加合并后的模型列表。
+  final List<ByokModelOption> models;
   final bool hasKey;
   final bool hostConsentGranted;
   final AppFailure? lastCheckFailure;
   final bool checking;
 
   bool get configured =>
-      enabled && baseUrl.isNotEmpty && model.isNotEmpty && hasKey && hostConsentGranted;
+      enabled &&
+      baseUrl.isNotEmpty &&
+      hasKey &&
+      hostConsentGranted &&
+      ((correctionModel ?? '').isNotEmpty || (foldingModel ?? '').isNotEmpty);
 }
 
 /// 设置页状态。
 final class SettingsUiState {
   const SettingsUiState({
-    required this.foldDelay,
+    required this.thresholds,
     required this.byok,
     required this.modelStatus,
     required this.storageWarning,
   });
 
-  final Duration foldDelay;
+  final BatchThresholds thresholds;
   final ByokUiState byok;
   final String modelStatus;
   final String? storageWarning;
@@ -320,11 +407,12 @@ abstract class EchoAppController extends TranscriptReaderController {
   @override
   Future<void> setFreeReading(bool free);
 
-  Future<void> setFoldDelay(Duration delay);
+  Future<void> setBatchThresholds(BatchThresholds thresholds);
 
   Future<void> saveByok({
     required String baseUrl,
-    required String model,
+    required String? correctionModel,
+    required String? foldingModel,
     required String apiKey,
     required bool enabled,
     required bool hostConsent,

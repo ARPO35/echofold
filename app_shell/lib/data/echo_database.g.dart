@@ -2528,17 +2528,6 @@ class $SegmentsTable extends Segments
     type: DriftSqlType.string,
     requiredDuringInsert: false,
   );
-  static const VerificationMeta _foldDueAtUtcMeta = const VerificationMeta(
-    'foldDueAtUtc',
-  );
-  @override
-  late final GeneratedColumn<int> foldDueAtUtc = GeneratedColumn<int>(
-    'fold_due_at_utc',
-    aliasedName,
-    true,
-    type: DriftSqlType.int,
-    requiredDuringInsert: false,
-  );
   static const VerificationMeta _defaultVersionIdMeta = const VerificationMeta(
     'defaultVersionId',
   );
@@ -2561,7 +2550,6 @@ class $SegmentsTable extends Segments
     capturedEndMs,
     chunkIds,
     gapReason,
-    foldDueAtUtc,
     defaultVersionId,
   ];
   @override
@@ -2652,15 +2640,6 @@ class $SegmentsTable extends Segments
         gapReason.isAcceptableOrUnknown(data['gap_reason']!, _gapReasonMeta),
       );
     }
-    if (data.containsKey('fold_due_at_utc')) {
-      context.handle(
-        _foldDueAtUtcMeta,
-        foldDueAtUtc.isAcceptableOrUnknown(
-          data['fold_due_at_utc']!,
-          _foldDueAtUtcMeta,
-        ),
-      );
-    }
     if (data.containsKey('default_version_id')) {
       context.handle(
         _defaultVersionIdMeta,
@@ -2719,10 +2698,6 @@ class $SegmentsTable extends Segments
         DriftSqlType.string,
         data['${effectivePrefix}gap_reason'],
       ),
-      foldDueAtUtc: attachedDatabase.typeMapping.read(
-        DriftSqlType.int,
-        data['${effectivePrefix}fold_due_at_utc'],
-      ),
       defaultVersionId: attachedDatabase.typeMapping.read(
         DriftSqlType.string,
         data['${effectivePrefix}default_version_id'],
@@ -2750,7 +2725,6 @@ class SegmentRow extends DataClass implements Insertable<SegmentRow> {
   /// 有序音频块 ID JSON 数组。
   final String chunkIds;
   final String? gapReason;
-  final int? foldDueAtUtc;
   final String? defaultVersionId;
   const SegmentRow({
     required this.id,
@@ -2762,7 +2736,6 @@ class SegmentRow extends DataClass implements Insertable<SegmentRow> {
     required this.capturedEndMs,
     required this.chunkIds,
     this.gapReason,
-    this.foldDueAtUtc,
     this.defaultVersionId,
   });
   @override
@@ -2778,9 +2751,6 @@ class SegmentRow extends DataClass implements Insertable<SegmentRow> {
     map['chunk_ids'] = Variable<String>(chunkIds);
     if (!nullToAbsent || gapReason != null) {
       map['gap_reason'] = Variable<String>(gapReason);
-    }
-    if (!nullToAbsent || foldDueAtUtc != null) {
-      map['fold_due_at_utc'] = Variable<int>(foldDueAtUtc);
     }
     if (!nullToAbsent || defaultVersionId != null) {
       map['default_version_id'] = Variable<String>(defaultVersionId);
@@ -2801,9 +2771,6 @@ class SegmentRow extends DataClass implements Insertable<SegmentRow> {
       gapReason: gapReason == null && nullToAbsent
           ? const Value.absent()
           : Value(gapReason),
-      foldDueAtUtc: foldDueAtUtc == null && nullToAbsent
-          ? const Value.absent()
-          : Value(foldDueAtUtc),
       defaultVersionId: defaultVersionId == null && nullToAbsent
           ? const Value.absent()
           : Value(defaultVersionId),
@@ -2825,7 +2792,6 @@ class SegmentRow extends DataClass implements Insertable<SegmentRow> {
       capturedEndMs: serializer.fromJson<int>(json['capturedEndMs']),
       chunkIds: serializer.fromJson<String>(json['chunkIds']),
       gapReason: serializer.fromJson<String?>(json['gapReason']),
-      foldDueAtUtc: serializer.fromJson<int?>(json['foldDueAtUtc']),
       defaultVersionId: serializer.fromJson<String?>(json['defaultVersionId']),
     );
   }
@@ -2842,7 +2808,6 @@ class SegmentRow extends DataClass implements Insertable<SegmentRow> {
       'capturedEndMs': serializer.toJson<int>(capturedEndMs),
       'chunkIds': serializer.toJson<String>(chunkIds),
       'gapReason': serializer.toJson<String?>(gapReason),
-      'foldDueAtUtc': serializer.toJson<int?>(foldDueAtUtc),
       'defaultVersionId': serializer.toJson<String?>(defaultVersionId),
     };
   }
@@ -2857,7 +2822,6 @@ class SegmentRow extends DataClass implements Insertable<SegmentRow> {
     int? capturedEndMs,
     String? chunkIds,
     Value<String?> gapReason = const Value.absent(),
-    Value<int?> foldDueAtUtc = const Value.absent(),
     Value<String?> defaultVersionId = const Value.absent(),
   }) => SegmentRow(
     id: id ?? this.id,
@@ -2869,7 +2833,6 @@ class SegmentRow extends DataClass implements Insertable<SegmentRow> {
     capturedEndMs: capturedEndMs ?? this.capturedEndMs,
     chunkIds: chunkIds ?? this.chunkIds,
     gapReason: gapReason.present ? gapReason.value : this.gapReason,
-    foldDueAtUtc: foldDueAtUtc.present ? foldDueAtUtc.value : this.foldDueAtUtc,
     defaultVersionId: defaultVersionId.present
         ? defaultVersionId.value
         : this.defaultVersionId,
@@ -2891,9 +2854,6 @@ class SegmentRow extends DataClass implements Insertable<SegmentRow> {
           : this.capturedEndMs,
       chunkIds: data.chunkIds.present ? data.chunkIds.value : this.chunkIds,
       gapReason: data.gapReason.present ? data.gapReason.value : this.gapReason,
-      foldDueAtUtc: data.foldDueAtUtc.present
-          ? data.foldDueAtUtc.value
-          : this.foldDueAtUtc,
       defaultVersionId: data.defaultVersionId.present
           ? data.defaultVersionId.value
           : this.defaultVersionId,
@@ -2912,7 +2872,6 @@ class SegmentRow extends DataClass implements Insertable<SegmentRow> {
           ..write('capturedEndMs: $capturedEndMs, ')
           ..write('chunkIds: $chunkIds, ')
           ..write('gapReason: $gapReason, ')
-          ..write('foldDueAtUtc: $foldDueAtUtc, ')
           ..write('defaultVersionId: $defaultVersionId')
           ..write(')'))
         .toString();
@@ -2929,7 +2888,6 @@ class SegmentRow extends DataClass implements Insertable<SegmentRow> {
     capturedEndMs,
     chunkIds,
     gapReason,
-    foldDueAtUtc,
     defaultVersionId,
   );
   @override
@@ -2945,7 +2903,6 @@ class SegmentRow extends DataClass implements Insertable<SegmentRow> {
           other.capturedEndMs == this.capturedEndMs &&
           other.chunkIds == this.chunkIds &&
           other.gapReason == this.gapReason &&
-          other.foldDueAtUtc == this.foldDueAtUtc &&
           other.defaultVersionId == this.defaultVersionId);
 }
 
@@ -2959,7 +2916,6 @@ class SegmentsCompanion extends UpdateCompanion<SegmentRow> {
   final Value<int> capturedEndMs;
   final Value<String> chunkIds;
   final Value<String?> gapReason;
-  final Value<int?> foldDueAtUtc;
   final Value<String?> defaultVersionId;
   final Value<int> rowid;
   const SegmentsCompanion({
@@ -2972,7 +2928,6 @@ class SegmentsCompanion extends UpdateCompanion<SegmentRow> {
     this.capturedEndMs = const Value.absent(),
     this.chunkIds = const Value.absent(),
     this.gapReason = const Value.absent(),
-    this.foldDueAtUtc = const Value.absent(),
     this.defaultVersionId = const Value.absent(),
     this.rowid = const Value.absent(),
   });
@@ -2986,7 +2941,6 @@ class SegmentsCompanion extends UpdateCompanion<SegmentRow> {
     required int capturedEndMs,
     required String chunkIds,
     this.gapReason = const Value.absent(),
-    this.foldDueAtUtc = const Value.absent(),
     this.defaultVersionId = const Value.absent(),
     this.rowid = const Value.absent(),
   }) : id = Value(id),
@@ -3007,7 +2961,6 @@ class SegmentsCompanion extends UpdateCompanion<SegmentRow> {
     Expression<int>? capturedEndMs,
     Expression<String>? chunkIds,
     Expression<String>? gapReason,
-    Expression<int>? foldDueAtUtc,
     Expression<String>? defaultVersionId,
     Expression<int>? rowid,
   }) {
@@ -3021,7 +2974,6 @@ class SegmentsCompanion extends UpdateCompanion<SegmentRow> {
       if (capturedEndMs != null) 'captured_end_ms': capturedEndMs,
       if (chunkIds != null) 'chunk_ids': chunkIds,
       if (gapReason != null) 'gap_reason': gapReason,
-      if (foldDueAtUtc != null) 'fold_due_at_utc': foldDueAtUtc,
       if (defaultVersionId != null) 'default_version_id': defaultVersionId,
       if (rowid != null) 'rowid': rowid,
     });
@@ -3037,7 +2989,6 @@ class SegmentsCompanion extends UpdateCompanion<SegmentRow> {
     Value<int>? capturedEndMs,
     Value<String>? chunkIds,
     Value<String?>? gapReason,
-    Value<int?>? foldDueAtUtc,
     Value<String?>? defaultVersionId,
     Value<int>? rowid,
   }) {
@@ -3051,7 +3002,6 @@ class SegmentsCompanion extends UpdateCompanion<SegmentRow> {
       capturedEndMs: capturedEndMs ?? this.capturedEndMs,
       chunkIds: chunkIds ?? this.chunkIds,
       gapReason: gapReason ?? this.gapReason,
-      foldDueAtUtc: foldDueAtUtc ?? this.foldDueAtUtc,
       defaultVersionId: defaultVersionId ?? this.defaultVersionId,
       rowid: rowid ?? this.rowid,
     );
@@ -3087,9 +3037,6 @@ class SegmentsCompanion extends UpdateCompanion<SegmentRow> {
     if (gapReason.present) {
       map['gap_reason'] = Variable<String>(gapReason.value);
     }
-    if (foldDueAtUtc.present) {
-      map['fold_due_at_utc'] = Variable<int>(foldDueAtUtc.value);
-    }
     if (defaultVersionId.present) {
       map['default_version_id'] = Variable<String>(defaultVersionId.value);
     }
@@ -3111,7 +3058,6 @@ class SegmentsCompanion extends UpdateCompanion<SegmentRow> {
           ..write('capturedEndMs: $capturedEndMs, ')
           ..write('chunkIds: $chunkIds, ')
           ..write('gapReason: $gapReason, ')
-          ..write('foldDueAtUtc: $foldDueAtUtc, ')
           ..write('defaultVersionId: $defaultVersionId, ')
           ..write('rowid: $rowid')
           ..write(')'))
@@ -4959,6 +4905,79 @@ class $JobsTable extends Jobs with TableInfo<$JobsTable, JobRow> {
     type: DriftSqlType.string,
     requiredDuringInsert: false,
   );
+  static const VerificationMeta _inputsMeta = const VerificationMeta('inputs');
+  @override
+  late final GeneratedColumn<String> inputs = GeneratedColumn<String>(
+    'inputs',
+    aliasedName,
+    false,
+    type: DriftSqlType.string,
+    requiredDuringInsert: false,
+    defaultValue: const Constant('[]'),
+  );
+  static const VerificationMeta _capturedThroughMsMeta = const VerificationMeta(
+    'capturedThroughMs',
+  );
+  @override
+  late final GeneratedColumn<int> capturedThroughMs = GeneratedColumn<int>(
+    'captured_through_ms',
+    aliasedName,
+    false,
+    type: DriftSqlType.int,
+    requiredDuringInsert: false,
+    defaultValue: const Constant(0),
+  );
+  static const VerificationMeta _endpointIdentityMeta = const VerificationMeta(
+    'endpointIdentity',
+  );
+  @override
+  late final GeneratedColumn<String> endpointIdentity = GeneratedColumn<String>(
+    'endpoint_identity',
+    aliasedName,
+    false,
+    type: DriftSqlType.string,
+    requiredDuringInsert: false,
+    defaultValue: const Constant(''),
+  );
+  static const VerificationMeta _userInitiatedMeta = const VerificationMeta(
+    'userInitiated',
+  );
+  @override
+  late final GeneratedColumn<bool> userInitiated = GeneratedColumn<bool>(
+    'user_initiated',
+    aliasedName,
+    false,
+    type: DriftSqlType.bool,
+    requiredDuringInsert: false,
+    defaultConstraints: GeneratedColumn.constraintIsAlways(
+      'CHECK ("user_initiated" IN (0, 1))',
+    ),
+    defaultValue: const Constant(false),
+  );
+  static const VerificationMeta _identityDependenciesMeta =
+      const VerificationMeta('identityDependencies');
+  @override
+  late final GeneratedColumn<String> identityDependencies =
+      GeneratedColumn<String>(
+        'identity_dependencies',
+        aliasedName,
+        false,
+        type: DriftSqlType.string,
+        requiredDuringInsert: false,
+        defaultValue: const Constant('[]'),
+      );
+  static const VerificationMeta _readyAtUtcMeta = const VerificationMeta(
+    'readyAtUtc',
+  );
+  @override
+  late final GeneratedColumn<int> readyAtUtc = GeneratedColumn<int>(
+    'ready_at_utc',
+    aliasedName,
+    false,
+    type: DriftSqlType.int,
+    requiredDuringInsert: false,
+    defaultValue: const Constant(0),
+  );
   @override
   List<GeneratedColumn> get $columns => [
     id,
@@ -4975,6 +4994,12 @@ class $JobsTable extends Jobs with TableInfo<$JobsTable, JobRow> {
     updatedAtUtc,
     attempts,
     errorCategory,
+    inputs,
+    capturedThroughMs,
+    endpointIdentity,
+    userInitiated,
+    identityDependencies,
+    readyAtUtc,
   ];
   @override
   String get aliasedName => _alias ?? actualTableName;
@@ -5114,6 +5139,57 @@ class $JobsTable extends Jobs with TableInfo<$JobsTable, JobRow> {
         ),
       );
     }
+    if (data.containsKey('inputs')) {
+      context.handle(
+        _inputsMeta,
+        inputs.isAcceptableOrUnknown(data['inputs']!, _inputsMeta),
+      );
+    }
+    if (data.containsKey('captured_through_ms')) {
+      context.handle(
+        _capturedThroughMsMeta,
+        capturedThroughMs.isAcceptableOrUnknown(
+          data['captured_through_ms']!,
+          _capturedThroughMsMeta,
+        ),
+      );
+    }
+    if (data.containsKey('endpoint_identity')) {
+      context.handle(
+        _endpointIdentityMeta,
+        endpointIdentity.isAcceptableOrUnknown(
+          data['endpoint_identity']!,
+          _endpointIdentityMeta,
+        ),
+      );
+    }
+    if (data.containsKey('user_initiated')) {
+      context.handle(
+        _userInitiatedMeta,
+        userInitiated.isAcceptableOrUnknown(
+          data['user_initiated']!,
+          _userInitiatedMeta,
+        ),
+      );
+    }
+    if (data.containsKey('identity_dependencies')) {
+      context.handle(
+        _identityDependenciesMeta,
+        identityDependencies.isAcceptableOrUnknown(
+          data['identity_dependencies']!,
+          _identityDependenciesMeta,
+        ),
+      );
+    }
+    if (data.containsKey('ready_at_utc')) {
+      context.handle(
+        _readyAtUtcMeta,
+        readyAtUtc.isAcceptableOrUnknown(
+          data['ready_at_utc']!,
+          _readyAtUtcMeta,
+        ),
+      );
+    }
     return context;
   }
 
@@ -5179,6 +5255,30 @@ class $JobsTable extends Jobs with TableInfo<$JobsTable, JobRow> {
         DriftSqlType.string,
         data['${effectivePrefix}error_category'],
       ),
+      inputs: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}inputs'],
+      )!,
+      capturedThroughMs: attachedDatabase.typeMapping.read(
+        DriftSqlType.int,
+        data['${effectivePrefix}captured_through_ms'],
+      )!,
+      endpointIdentity: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}endpoint_identity'],
+      )!,
+      userInitiated: attachedDatabase.typeMapping.read(
+        DriftSqlType.bool,
+        data['${effectivePrefix}user_initiated'],
+      )!,
+      identityDependencies: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}identity_dependencies'],
+      )!,
+      readyAtUtc: attachedDatabase.typeMapping.read(
+        DriftSqlType.int,
+        data['${effectivePrefix}ready_at_utc'],
+      )!,
     );
   }
 
@@ -5205,6 +5305,14 @@ class JobRow extends DataClass implements Insertable<JobRow> {
   final int updatedAtUtc;
   final int attempts;
   final String? errorCategory;
+
+  /// 有序 `SemanticInput[]` JSON；claim 时据此重建批，写时与产物同事务。
+  final String inputs;
+  final int capturedThroughMs;
+  final String endpointIdentity;
+  final bool userInitiated;
+  final String identityDependencies;
+  final int readyAtUtc;
   const JobRow({
     required this.id,
     required this.idempotencyKey,
@@ -5220,6 +5328,12 @@ class JobRow extends DataClass implements Insertable<JobRow> {
     required this.updatedAtUtc,
     required this.attempts,
     this.errorCategory,
+    required this.inputs,
+    required this.capturedThroughMs,
+    required this.endpointIdentity,
+    required this.userInitiated,
+    required this.identityDependencies,
+    required this.readyAtUtc,
   });
   @override
   Map<String, Expression> toColumns(bool nullToAbsent) {
@@ -5240,6 +5354,12 @@ class JobRow extends DataClass implements Insertable<JobRow> {
     if (!nullToAbsent || errorCategory != null) {
       map['error_category'] = Variable<String>(errorCategory);
     }
+    map['inputs'] = Variable<String>(inputs);
+    map['captured_through_ms'] = Variable<int>(capturedThroughMs);
+    map['endpoint_identity'] = Variable<String>(endpointIdentity);
+    map['user_initiated'] = Variable<bool>(userInitiated);
+    map['identity_dependencies'] = Variable<String>(identityDependencies);
+    map['ready_at_utc'] = Variable<int>(readyAtUtc);
     return map;
   }
 
@@ -5261,6 +5381,12 @@ class JobRow extends DataClass implements Insertable<JobRow> {
       errorCategory: errorCategory == null && nullToAbsent
           ? const Value.absent()
           : Value(errorCategory),
+      inputs: Value(inputs),
+      capturedThroughMs: Value(capturedThroughMs),
+      endpointIdentity: Value(endpointIdentity),
+      userInitiated: Value(userInitiated),
+      identityDependencies: Value(identityDependencies),
+      readyAtUtc: Value(readyAtUtc),
     );
   }
 
@@ -5284,6 +5410,14 @@ class JobRow extends DataClass implements Insertable<JobRow> {
       updatedAtUtc: serializer.fromJson<int>(json['updatedAtUtc']),
       attempts: serializer.fromJson<int>(json['attempts']),
       errorCategory: serializer.fromJson<String?>(json['errorCategory']),
+      inputs: serializer.fromJson<String>(json['inputs']),
+      capturedThroughMs: serializer.fromJson<int>(json['capturedThroughMs']),
+      endpointIdentity: serializer.fromJson<String>(json['endpointIdentity']),
+      userInitiated: serializer.fromJson<bool>(json['userInitiated']),
+      identityDependencies: serializer.fromJson<String>(
+        json['identityDependencies'],
+      ),
+      readyAtUtc: serializer.fromJson<int>(json['readyAtUtc']),
     );
   }
   @override
@@ -5304,6 +5438,12 @@ class JobRow extends DataClass implements Insertable<JobRow> {
       'updatedAtUtc': serializer.toJson<int>(updatedAtUtc),
       'attempts': serializer.toJson<int>(attempts),
       'errorCategory': serializer.toJson<String?>(errorCategory),
+      'inputs': serializer.toJson<String>(inputs),
+      'capturedThroughMs': serializer.toJson<int>(capturedThroughMs),
+      'endpointIdentity': serializer.toJson<String>(endpointIdentity),
+      'userInitiated': serializer.toJson<bool>(userInitiated),
+      'identityDependencies': serializer.toJson<String>(identityDependencies),
+      'readyAtUtc': serializer.toJson<int>(readyAtUtc),
     };
   }
 
@@ -5322,6 +5462,12 @@ class JobRow extends DataClass implements Insertable<JobRow> {
     int? updatedAtUtc,
     int? attempts,
     Value<String?> errorCategory = const Value.absent(),
+    String? inputs,
+    int? capturedThroughMs,
+    String? endpointIdentity,
+    bool? userInitiated,
+    String? identityDependencies,
+    int? readyAtUtc,
   }) => JobRow(
     id: id ?? this.id,
     idempotencyKey: idempotencyKey ?? this.idempotencyKey,
@@ -5339,6 +5485,12 @@ class JobRow extends DataClass implements Insertable<JobRow> {
     errorCategory: errorCategory.present
         ? errorCategory.value
         : this.errorCategory,
+    inputs: inputs ?? this.inputs,
+    capturedThroughMs: capturedThroughMs ?? this.capturedThroughMs,
+    endpointIdentity: endpointIdentity ?? this.endpointIdentity,
+    userInitiated: userInitiated ?? this.userInitiated,
+    identityDependencies: identityDependencies ?? this.identityDependencies,
+    readyAtUtc: readyAtUtc ?? this.readyAtUtc,
   );
   JobRow copyWithCompanion(JobsCompanion data) {
     return JobRow(
@@ -5370,6 +5522,22 @@ class JobRow extends DataClass implements Insertable<JobRow> {
       errorCategory: data.errorCategory.present
           ? data.errorCategory.value
           : this.errorCategory,
+      inputs: data.inputs.present ? data.inputs.value : this.inputs,
+      capturedThroughMs: data.capturedThroughMs.present
+          ? data.capturedThroughMs.value
+          : this.capturedThroughMs,
+      endpointIdentity: data.endpointIdentity.present
+          ? data.endpointIdentity.value
+          : this.endpointIdentity,
+      userInitiated: data.userInitiated.present
+          ? data.userInitiated.value
+          : this.userInitiated,
+      identityDependencies: data.identityDependencies.present
+          ? data.identityDependencies.value
+          : this.identityDependencies,
+      readyAtUtc: data.readyAtUtc.present
+          ? data.readyAtUtc.value
+          : this.readyAtUtc,
     );
   }
 
@@ -5389,7 +5557,13 @@ class JobRow extends DataClass implements Insertable<JobRow> {
           ..write('createdAtUtc: $createdAtUtc, ')
           ..write('updatedAtUtc: $updatedAtUtc, ')
           ..write('attempts: $attempts, ')
-          ..write('errorCategory: $errorCategory')
+          ..write('errorCategory: $errorCategory, ')
+          ..write('inputs: $inputs, ')
+          ..write('capturedThroughMs: $capturedThroughMs, ')
+          ..write('endpointIdentity: $endpointIdentity, ')
+          ..write('userInitiated: $userInitiated, ')
+          ..write('identityDependencies: $identityDependencies, ')
+          ..write('readyAtUtc: $readyAtUtc')
           ..write(')'))
         .toString();
   }
@@ -5410,6 +5584,12 @@ class JobRow extends DataClass implements Insertable<JobRow> {
     updatedAtUtc,
     attempts,
     errorCategory,
+    inputs,
+    capturedThroughMs,
+    endpointIdentity,
+    userInitiated,
+    identityDependencies,
+    readyAtUtc,
   );
   @override
   bool operator ==(Object other) =>
@@ -5428,7 +5608,13 @@ class JobRow extends DataClass implements Insertable<JobRow> {
           other.createdAtUtc == this.createdAtUtc &&
           other.updatedAtUtc == this.updatedAtUtc &&
           other.attempts == this.attempts &&
-          other.errorCategory == this.errorCategory);
+          other.errorCategory == this.errorCategory &&
+          other.inputs == this.inputs &&
+          other.capturedThroughMs == this.capturedThroughMs &&
+          other.endpointIdentity == this.endpointIdentity &&
+          other.userInitiated == this.userInitiated &&
+          other.identityDependencies == this.identityDependencies &&
+          other.readyAtUtc == this.readyAtUtc);
 }
 
 class JobsCompanion extends UpdateCompanion<JobRow> {
@@ -5446,6 +5632,12 @@ class JobsCompanion extends UpdateCompanion<JobRow> {
   final Value<int> updatedAtUtc;
   final Value<int> attempts;
   final Value<String?> errorCategory;
+  final Value<String> inputs;
+  final Value<int> capturedThroughMs;
+  final Value<String> endpointIdentity;
+  final Value<bool> userInitiated;
+  final Value<String> identityDependencies;
+  final Value<int> readyAtUtc;
   final Value<int> rowid;
   const JobsCompanion({
     this.id = const Value.absent(),
@@ -5462,6 +5654,12 @@ class JobsCompanion extends UpdateCompanion<JobRow> {
     this.updatedAtUtc = const Value.absent(),
     this.attempts = const Value.absent(),
     this.errorCategory = const Value.absent(),
+    this.inputs = const Value.absent(),
+    this.capturedThroughMs = const Value.absent(),
+    this.endpointIdentity = const Value.absent(),
+    this.userInitiated = const Value.absent(),
+    this.identityDependencies = const Value.absent(),
+    this.readyAtUtc = const Value.absent(),
     this.rowid = const Value.absent(),
   });
   JobsCompanion.insert({
@@ -5479,6 +5677,12 @@ class JobsCompanion extends UpdateCompanion<JobRow> {
     required int updatedAtUtc,
     this.attempts = const Value.absent(),
     this.errorCategory = const Value.absent(),
+    this.inputs = const Value.absent(),
+    this.capturedThroughMs = const Value.absent(),
+    this.endpointIdentity = const Value.absent(),
+    this.userInitiated = const Value.absent(),
+    this.identityDependencies = const Value.absent(),
+    this.readyAtUtc = const Value.absent(),
     this.rowid = const Value.absent(),
   }) : id = Value(id),
        idempotencyKey = Value(idempotencyKey),
@@ -5507,6 +5711,12 @@ class JobsCompanion extends UpdateCompanion<JobRow> {
     Expression<int>? updatedAtUtc,
     Expression<int>? attempts,
     Expression<String>? errorCategory,
+    Expression<String>? inputs,
+    Expression<int>? capturedThroughMs,
+    Expression<String>? endpointIdentity,
+    Expression<bool>? userInitiated,
+    Expression<String>? identityDependencies,
+    Expression<int>? readyAtUtc,
     Expression<int>? rowid,
   }) {
     return RawValuesInsertable({
@@ -5524,6 +5734,13 @@ class JobsCompanion extends UpdateCompanion<JobRow> {
       if (updatedAtUtc != null) 'updated_at_utc': updatedAtUtc,
       if (attempts != null) 'attempts': attempts,
       if (errorCategory != null) 'error_category': errorCategory,
+      if (inputs != null) 'inputs': inputs,
+      if (capturedThroughMs != null) 'captured_through_ms': capturedThroughMs,
+      if (endpointIdentity != null) 'endpoint_identity': endpointIdentity,
+      if (userInitiated != null) 'user_initiated': userInitiated,
+      if (identityDependencies != null)
+        'identity_dependencies': identityDependencies,
+      if (readyAtUtc != null) 'ready_at_utc': readyAtUtc,
       if (rowid != null) 'rowid': rowid,
     });
   }
@@ -5543,6 +5760,12 @@ class JobsCompanion extends UpdateCompanion<JobRow> {
     Value<int>? updatedAtUtc,
     Value<int>? attempts,
     Value<String?>? errorCategory,
+    Value<String>? inputs,
+    Value<int>? capturedThroughMs,
+    Value<String>? endpointIdentity,
+    Value<bool>? userInitiated,
+    Value<String>? identityDependencies,
+    Value<int>? readyAtUtc,
     Value<int>? rowid,
   }) {
     return JobsCompanion(
@@ -5560,6 +5783,12 @@ class JobsCompanion extends UpdateCompanion<JobRow> {
       updatedAtUtc: updatedAtUtc ?? this.updatedAtUtc,
       attempts: attempts ?? this.attempts,
       errorCategory: errorCategory ?? this.errorCategory,
+      inputs: inputs ?? this.inputs,
+      capturedThroughMs: capturedThroughMs ?? this.capturedThroughMs,
+      endpointIdentity: endpointIdentity ?? this.endpointIdentity,
+      userInitiated: userInitiated ?? this.userInitiated,
+      identityDependencies: identityDependencies ?? this.identityDependencies,
+      readyAtUtc: readyAtUtc ?? this.readyAtUtc,
       rowid: rowid ?? this.rowid,
     );
   }
@@ -5609,6 +5838,26 @@ class JobsCompanion extends UpdateCompanion<JobRow> {
     if (errorCategory.present) {
       map['error_category'] = Variable<String>(errorCategory.value);
     }
+    if (inputs.present) {
+      map['inputs'] = Variable<String>(inputs.value);
+    }
+    if (capturedThroughMs.present) {
+      map['captured_through_ms'] = Variable<int>(capturedThroughMs.value);
+    }
+    if (endpointIdentity.present) {
+      map['endpoint_identity'] = Variable<String>(endpointIdentity.value);
+    }
+    if (userInitiated.present) {
+      map['user_initiated'] = Variable<bool>(userInitiated.value);
+    }
+    if (identityDependencies.present) {
+      map['identity_dependencies'] = Variable<String>(
+        identityDependencies.value,
+      );
+    }
+    if (readyAtUtc.present) {
+      map['ready_at_utc'] = Variable<int>(readyAtUtc.value);
+    }
     if (rowid.present) {
       map['rowid'] = Variable<int>(rowid.value);
     }
@@ -5632,6 +5881,12 @@ class JobsCompanion extends UpdateCompanion<JobRow> {
           ..write('updatedAtUtc: $updatedAtUtc, ')
           ..write('attempts: $attempts, ')
           ..write('errorCategory: $errorCategory, ')
+          ..write('inputs: $inputs, ')
+          ..write('capturedThroughMs: $capturedThroughMs, ')
+          ..write('endpointIdentity: $endpointIdentity, ')
+          ..write('userInitiated: $userInitiated, ')
+          ..write('identityDependencies: $identityDependencies, ')
+          ..write('readyAtUtc: $readyAtUtc, ')
           ..write('rowid: $rowid')
           ..write(')'))
         .toString();
@@ -9583,7 +9838,6 @@ typedef $$SegmentsTableCreateCompanionBuilder = SegmentsCompanion Function({
   required int capturedEndMs,
   required String chunkIds,
   Value<String?> gapReason,
-  Value<int?> foldDueAtUtc,
   Value<String?> defaultVersionId,
   Value<int> rowid,
 });
@@ -9597,7 +9851,6 @@ typedef $$SegmentsTableUpdateCompanionBuilder = SegmentsCompanion Function({
   Value<int> capturedEndMs,
   Value<String> chunkIds,
   Value<String?> gapReason,
-  Value<int?> foldDueAtUtc,
   Value<String?> defaultVersionId,
   Value<int> rowid,
 });
@@ -9706,11 +9959,6 @@ class $$SegmentsTableFilterComposer
 
   ColumnFilters<String> get gapReason => $composableBuilder(
     column: $table.gapReason,
-    builder: (column) => ColumnFilters(column),
-  );
-
-  ColumnFilters<int> get foldDueAtUtc => $composableBuilder(
-    column: $table.foldDueAtUtc,
     builder: (column) => ColumnFilters(column),
   );
 
@@ -9842,11 +10090,6 @@ class $$SegmentsTableOrderingComposer
     builder: (column) => ColumnOrderings(column),
   );
 
-  ColumnOrderings<int> get foldDueAtUtc => $composableBuilder(
-    column: $table.foldDueAtUtc,
-    builder: (column) => ColumnOrderings(column),
-  );
-
   ColumnOrderings<String> get defaultVersionId => $composableBuilder(
     column: $table.defaultVersionId,
     builder: (column) => ColumnOrderings(column),
@@ -9914,11 +10157,6 @@ class $$SegmentsTableAnnotationComposer
 
   GeneratedColumn<String> get gapReason =>
       $composableBuilder(column: $table.gapReason, builder: (column) => column);
-
-  GeneratedColumn<int> get foldDueAtUtc => $composableBuilder(
-    column: $table.foldDueAtUtc,
-    builder: (column) => column,
-  );
 
   GeneratedColumn<String> get defaultVersionId => $composableBuilder(
     column: $table.defaultVersionId,
@@ -10040,7 +10278,6 @@ class $$SegmentsTableTableManager
                 Value<int> capturedEndMs = const Value.absent(),
                 Value<String> chunkIds = const Value.absent(),
                 Value<String?> gapReason = const Value.absent(),
-                Value<int?> foldDueAtUtc = const Value.absent(),
                 Value<String?> defaultVersionId = const Value.absent(),
                 Value<int> rowid = const Value.absent(),
               }) => SegmentsCompanion(
@@ -10053,7 +10290,6 @@ class $$SegmentsTableTableManager
                 capturedEndMs: capturedEndMs,
                 chunkIds: chunkIds,
                 gapReason: gapReason,
-                foldDueAtUtc: foldDueAtUtc,
                 defaultVersionId: defaultVersionId,
                 rowid: rowid,
               ),
@@ -10068,7 +10304,6 @@ class $$SegmentsTableTableManager
                 required int capturedEndMs,
                 required String chunkIds,
                 Value<String?> gapReason = const Value.absent(),
-                Value<int?> foldDueAtUtc = const Value.absent(),
                 Value<String?> defaultVersionId = const Value.absent(),
                 Value<int> rowid = const Value.absent(),
               }) => SegmentsCompanion.insert(
@@ -10081,7 +10316,6 @@ class $$SegmentsTableTableManager
                 capturedEndMs: capturedEndMs,
                 chunkIds: chunkIds,
                 gapReason: gapReason,
-                foldDueAtUtc: foldDueAtUtc,
                 defaultVersionId: defaultVersionId,
                 rowid: rowid,
               ),
@@ -11298,6 +11532,12 @@ typedef $$JobsTableCreateCompanionBuilder = JobsCompanion Function({
   required int updatedAtUtc,
   Value<int> attempts,
   Value<String?> errorCategory,
+  Value<String> inputs,
+  Value<int> capturedThroughMs,
+  Value<String> endpointIdentity,
+  Value<bool> userInitiated,
+  Value<String> identityDependencies,
+  Value<int> readyAtUtc,
   Value<int> rowid,
 });
 typedef $$JobsTableUpdateCompanionBuilder = JobsCompanion Function({
@@ -11315,6 +11555,12 @@ typedef $$JobsTableUpdateCompanionBuilder = JobsCompanion Function({
   Value<int> updatedAtUtc,
   Value<int> attempts,
   Value<String?> errorCategory,
+  Value<String> inputs,
+  Value<int> capturedThroughMs,
+  Value<String> endpointIdentity,
+  Value<bool> userInitiated,
+  Value<String> identityDependencies,
+  Value<int> readyAtUtc,
   Value<int> rowid,
 });
 
@@ -11410,6 +11656,36 @@ class $$JobsTableFilterComposer extends Composer<_$EchoDatabase, $JobsTable> {
 
   ColumnFilters<String> get errorCategory => $composableBuilder(
     column: $table.errorCategory,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get inputs => $composableBuilder(
+    column: $table.inputs,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<int> get capturedThroughMs => $composableBuilder(
+    column: $table.capturedThroughMs,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get endpointIdentity => $composableBuilder(
+    column: $table.endpointIdentity,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<bool> get userInitiated => $composableBuilder(
+    column: $table.userInitiated,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get identityDependencies => $composableBuilder(
+    column: $table.identityDependencies,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<int> get readyAtUtc => $composableBuilder(
+    column: $table.readyAtUtc,
     builder: (column) => ColumnFilters(column),
   );
 
@@ -11510,6 +11786,36 @@ class $$JobsTableOrderingComposer extends Composer<_$EchoDatabase, $JobsTable> {
     builder: (column) => ColumnOrderings(column),
   );
 
+  ColumnOrderings<String> get inputs => $composableBuilder(
+    column: $table.inputs,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<int> get capturedThroughMs => $composableBuilder(
+    column: $table.capturedThroughMs,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get endpointIdentity => $composableBuilder(
+    column: $table.endpointIdentity,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<bool> get userInitiated => $composableBuilder(
+    column: $table.userInitiated,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get identityDependencies => $composableBuilder(
+    column: $table.identityDependencies,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<int> get readyAtUtc => $composableBuilder(
+    column: $table.readyAtUtc,
+    builder: (column) => ColumnOrderings(column),
+  );
+
   $$SessionsTableOrderingComposer get sessionId {
     final $$SessionsTableOrderingComposer composer = $composerBuilder(
       composer: this,
@@ -11596,6 +11902,34 @@ class $$JobsTableAnnotationComposer
     builder: (column) => column,
   );
 
+  GeneratedColumn<String> get inputs =>
+      $composableBuilder(column: $table.inputs, builder: (column) => column);
+
+  GeneratedColumn<int> get capturedThroughMs => $composableBuilder(
+    column: $table.capturedThroughMs,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<String> get endpointIdentity => $composableBuilder(
+    column: $table.endpointIdentity,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<bool> get userInitiated => $composableBuilder(
+    column: $table.userInitiated,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<String> get identityDependencies => $composableBuilder(
+    column: $table.identityDependencies,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<int> get readyAtUtc => $composableBuilder(
+    column: $table.readyAtUtc,
+    builder: (column) => column,
+  );
+
   $$SessionsTableAnnotationComposer get sessionId {
     final $$SessionsTableAnnotationComposer composer = $composerBuilder(
       composer: this,
@@ -11662,6 +11996,12 @@ class $$JobsTableTableManager
                 Value<int> updatedAtUtc = const Value.absent(),
                 Value<int> attempts = const Value.absent(),
                 Value<String?> errorCategory = const Value.absent(),
+                Value<String> inputs = const Value.absent(),
+                Value<int> capturedThroughMs = const Value.absent(),
+                Value<String> endpointIdentity = const Value.absent(),
+                Value<bool> userInitiated = const Value.absent(),
+                Value<String> identityDependencies = const Value.absent(),
+                Value<int> readyAtUtc = const Value.absent(),
                 Value<int> rowid = const Value.absent(),
               }) => JobsCompanion(
                 id: id,
@@ -11678,6 +12018,12 @@ class $$JobsTableTableManager
                 updatedAtUtc: updatedAtUtc,
                 attempts: attempts,
                 errorCategory: errorCategory,
+                inputs: inputs,
+                capturedThroughMs: capturedThroughMs,
+                endpointIdentity: endpointIdentity,
+                userInitiated: userInitiated,
+                identityDependencies: identityDependencies,
+                readyAtUtc: readyAtUtc,
                 rowid: rowid,
               ),
           createCompanionCallback:
@@ -11696,6 +12042,12 @@ class $$JobsTableTableManager
                 required int updatedAtUtc,
                 Value<int> attempts = const Value.absent(),
                 Value<String?> errorCategory = const Value.absent(),
+                Value<String> inputs = const Value.absent(),
+                Value<int> capturedThroughMs = const Value.absent(),
+                Value<String> endpointIdentity = const Value.absent(),
+                Value<bool> userInitiated = const Value.absent(),
+                Value<String> identityDependencies = const Value.absent(),
+                Value<int> readyAtUtc = const Value.absent(),
                 Value<int> rowid = const Value.absent(),
               }) => JobsCompanion.insert(
                 id: id,
@@ -11712,6 +12064,12 @@ class $$JobsTableTableManager
                 updatedAtUtc: updatedAtUtc,
                 attempts: attempts,
                 errorCategory: errorCategory,
+                inputs: inputs,
+                capturedThroughMs: capturedThroughMs,
+                endpointIdentity: endpointIdentity,
+                userInitiated: userInitiated,
+                identityDependencies: identityDependencies,
+                readyAtUtc: readyAtUtc,
                 rowid: rowid,
               ),
           withReferenceMapper: (p0) => p0

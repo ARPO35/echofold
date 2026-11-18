@@ -4,13 +4,11 @@ import com.echofold.core.model.GapReason
 import com.echofold.core.model.SegmentKind
 import com.echofold.core.model.TranscriptSegment
 import org.junit.jupiter.api.Assertions.assertEquals
-import org.junit.jupiter.api.Assertions.assertNull
-import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 
-/** 语义段归并：短段合并、来源顺序、foldDueAt 取最大、GAP 独立与折叠重算规则。 */
+/** 语义段归并：短段合并、来源顺序、最大 finalizedAt、GAP 独立。 */
 class SemanticSegmenterTest {
     private fun final(
         id: String,
@@ -45,7 +43,6 @@ class SemanticSegmenterTest {
         kind = SegmentKind.GAP,
         sourceFinalIds = emptyList(),
         finalizedAtUtcMs = 2_000L,
-        foldDueAtUtcMs = null,
         captureStartedMonoNs = startMonoNs,
         captureEndedMonoNs = startMonoNs + 15_000L * 1_000_000L,
         capturedStartMs = capturedStartMs,
@@ -58,7 +55,6 @@ class SemanticSegmenterTest {
         maxChars: Int = 50,
         requireSentenceEnd: Boolean = true,
         maxGapMs: Long = 1_500L,
-        foldDelayMs: Long = 45_000L,
     ) = SemanticSegmenter(
         sessionId = SESSION,
         rules = SegmentationRules(
@@ -66,7 +62,6 @@ class SemanticSegmenterTest {
             maxChars = maxChars,
             requireSentenceEnd = requireSentenceEnd,
             maxGapMs = maxGapMs,
-            foldDelayMs = foldDelayMs,
         ),
     )
 
@@ -122,8 +117,8 @@ class SemanticSegmenterTest {
     }
 
     @Test
-    fun `foldDueAt 取源 FINAL 的最大 finalizedAt 加延迟`() {
-        val segmenter = segmenter(minChars = 10, maxChars = 100, requireSentenceEnd = false, foldDelayMs = 45_000L)
+    fun `段 finalizedAt 取源 FINAL 的最大 finalizedAt`() {
+        val segmenter = segmenter(minChars = 10, maxChars = 100, requireSentenceEnd = false)
 
         assertTrue(segmenter.acceptFinal(final("f1", "abcd", 0L, finalizedAtUtcMs = 1_000L)).isEmpty())
         assertTrue(segmenter.acceptFinal(final("f2", "efgh", FINAL_DURATION_NS, finalizedAtUtcMs = 3_000L)).isEmpty())
@@ -131,12 +126,11 @@ class SemanticSegmenterTest {
 
         val segment = emitted.single()
         assertEquals(3_000L, segment.finalizedAtUtcMs)
-        assertEquals(3_000L + 45_000L, segment.foldDueAtUtcMs)
         assertEquals(listOf("f1", "f2", "f3"), segment.sourceFinalIds)
     }
 
     @Test
-    fun `GAP 切断合并且自身无 foldDueAt`() {
+    fun `GAP 切断合并且保持独立证据`() {
         val segmenter = segmenter(minChars = 5, maxChars = 100, requireSentenceEnd = false)
         segmenter.acceptFinal(final("f1", "abcd", 0L))
 
@@ -146,10 +140,8 @@ class SemanticSegmenterTest {
         val text = emitted[0]
         assertEquals(SegmentKind.TEXT, text.kind)
         assertEquals(listOf("f1"), text.sourceFinalIds)
-        assertEquals(45_000L + 1_000L, text.foldDueAtUtcMs)
         val gapSegment = emitted[1]
         assertEquals(SegmentKind.GAP, gapSegment.kind)
-        assertNull(gapSegment.foldDueAtUtcMs)
         assertEquals(emptyList<String>(), gapSegment.sourceFinalIds)
 
         // GAP 之后的 FINAL 另起一段，不与 GAP 之前的文字混合。
@@ -202,7 +194,6 @@ class SemanticSegmenterTest {
 
         assertEquals(1, emitted.size)
         assertEquals(listOf("f1"), emitted.single().sourceFinalIds)
-        assertEquals(1_000L + 45_000L, emitted.single().foldDueAtUtcMs)
         assertTrue(segmenter.flush().isEmpty())
     }
 
@@ -222,67 +213,17 @@ class SemanticSegmenterTest {
                     kind = SegmentKind.TEXT,
                     sourceFinalIds = listOf("f1"),
                     gapReason = null,
-                    foldDueAtUtcMs = 1L,
                 ),
             )
         }
     }
 
     @Test
-    fun `配置变化只重算未到期段`() {
-        val segmenter = segmenter()
-        val notYetDue = textSegment("t1", finalizedAtUtcMs = 5_000L, foldDueAtUtcMs = 50_000L)
-        val alreadyDue = textSegment("t2", finalizedAtUtcMs = 1_000L, foldDueAtUtcMs = 2_000L)
-        val gapSegment = gap()
-
-        val recalculated = segmenter.recalculateFoldDue(
-            segments = listOf(notYetDue, alreadyDue, gapSegment),
-            delayMs = 20_000L,
-            nowUtcMs = 10_000L,
-        )
-
-        assertEquals(3, recalculated.size)
-        assertEquals(5_000L + 20_000L, recalculated[0].foldDueAtUtcMs, "未到期段按新配置重算")
-        assertEquals(2_000L, recalculated[1].foldDueAtUtcMs, "已到期段保留原到期事实")
-        assertSame(alreadyDue, recalculated[1])
-        assertSame(gapSegment, recalculated[2], "GAP 无 foldDueAt，不参与重算")
-    }
-
-    @Test
-    fun `更短的折叠延迟可以让未到期段立即到期`() {
-        val segmenter = segmenter()
-        val notYetDue = textSegment("t1", finalizedAtUtcMs = 5_000L, foldDueAtUtcMs = 50_000L)
-
-        val recalculated = segmenter.recalculateFoldDue(listOf(notYetDue), delayMs = 1_000L, nowUtcMs = 10_000L)
-
-        assertEquals(6_000L, recalculated.single().foldDueAtUtcMs)
-        assertTrue(recalculated.single().foldDueAtUtcMs!! <= 10_000L)
-    }
-
-    @Test
     fun `规则与参数必须合法`() {
         assertThrows(IllegalArgumentException::class.java) { SegmentationRules(minChars = 0) }
         assertThrows(IllegalArgumentException::class.java) { SegmentationRules(minChars = 10, maxChars = 9) }
-        assertThrows(IllegalArgumentException::class.java) { SegmentationRules(foldDelayMs = -1L) }
-        assertThrows(IllegalArgumentException::class.java) {
-            segmenter().recalculateFoldDue(emptyList(), delayMs = -1L, nowUtcMs = 0L)
-        }
+        assertThrows(IllegalArgumentException::class.java) { SegmentationRules(maxGapMs = -1L) }
     }
-
-    private fun textSegment(id: String, finalizedAtUtcMs: Long, foldDueAtUtcMs: Long): TranscriptSegment =
-        TranscriptSegment(
-            id = id,
-            sessionId = SESSION,
-            kind = SegmentKind.TEXT,
-            sourceFinalIds = listOf("$id-final"),
-            finalizedAtUtcMs = finalizedAtUtcMs,
-            foldDueAtUtcMs = foldDueAtUtcMs,
-            captureStartedMonoNs = 0L,
-            captureEndedMonoNs = 1_000_000L,
-            capturedStartMs = 0L,
-            capturedEndMs = 1L,
-            gapReason = null,
-        )
 
     private companion object {
         const val SESSION = "session-1"

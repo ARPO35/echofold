@@ -11,6 +11,8 @@
 ///   但 `settings` 不属于会话，模型安装由原生层管理，二者都不受级联影响。
 library;
 
+import 'dart:async';
+
 import 'package:drift/drift.dart';
 import 'package:drift/native.dart';
 import 'package:drift_flutter/drift_flutter.dart';
@@ -119,7 +121,6 @@ class Segments extends Table {
   /// 有序音频块 ID JSON 数组。
   TextColumn get chunkIds => text()();
   TextColumn get gapReason => text().nullable()();
-  IntColumn get foldDueAtUtc => integer().nullable()();
   TextColumn get defaultVersionId => text().nullable()();
 
   @override
@@ -218,6 +219,16 @@ class Jobs extends Table {
   IntColumn get attempts => integer().withDefault(const Constant(0))();
   TextColumn get errorCategory => text().nullable()();
 
+  /// 有序 `SemanticInput[]` JSON；claim 时据此重建批，写时与产物同事务。
+  TextColumn get inputs => text().withDefault(const Constant('[]'))();
+  IntColumn get capturedThroughMs => integer().withDefault(const Constant(0))();
+  TextColumn get endpointIdentity => text().withDefault(const Constant(''))();
+  BoolColumn get userInitiated =>
+      boolean().withDefault(const Constant(false))();
+  TextColumn get identityDependencies =>
+      text().withDefault(const Constant('[]'))();
+  IntColumn get readyAtUtc => integer().withDefault(const Constant(0))();
+
   @override
   Set<Column<Object>> get primaryKey => <Column<Object>>{id};
 }
@@ -283,7 +294,7 @@ class SpeakerEdits extends Table {
 }
 
 /// 生产数据库当前模式版本；任何列语义变化都必须递增并补迁移。
-const int echoDatabaseSchemaVersion = 2;
+const int echoDatabaseSchemaVersion = 3;
 
 /// drift 数据库入口。
 @DriftDatabase(
@@ -311,6 +322,30 @@ class EchoDatabase extends _$EchoDatabase {
   /// 测试用内存库；不会写盘，也不会跨进程共享。
   static EchoDatabase inMemory() => EchoDatabase(NativeDatabase.memory());
 
+  final StreamController<void> _semanticChanges = StreamController<void>.broadcast();
+  final StreamController<void> _titleChanges = StreamController<void>.broadcast();
+
+  /// 影响分层调度与阅读投影的已提交写入；只在事务提交后通知。
+  Stream<void> get semanticChanges => _semanticChanges.stream;
+
+  /// 标题行的已提交写入（首展标记、新标题）。
+  Stream<void> get titleChanges => _titleChanges.stream;
+
+  void notifySemanticChange() {
+    if (!_semanticChanges.isClosed) _semanticChanges.add(null);
+  }
+
+  void notifyTitleChange() {
+    if (!_titleChanges.isClosed) _titleChanges.add(null);
+  }
+
+  @override
+  Future<void> close() async {
+    await _semanticChanges.close();
+    await _titleChanges.close();
+    await super.close();
+  }
+
   @override
   int get schemaVersion => echoDatabaseSchemaVersion;
 
@@ -320,16 +355,40 @@ class EchoDatabase extends _$EchoDatabase {
           await m.createAll();
         },
         onUpgrade: (Migrator m, int from, int to) async {
-          if (from == 1 && to == 2) {
+          if (from < 1 || from > echoDatabaseSchemaVersion) {
+            throw StateError('不支持数据库迁移 $from → $to');
+          }
+          if (from == 1) {
+            // v1 → v2：补上人工说话人修订与事件恢复日志。
             await m.createTable(transcriptEvents);
             await m.createTable(speakerEdits);
-          } else {
-            throw StateError('不支持数据库迁移 $from → $to');
+          }
+          if (from <= 2) {
+            // v2 → v3：段删除旧折叠到期列；任务补持久化批计划字段。
+            await m.alterTable(TableMigration(segments));
+            await m.alterTable(
+              TableMigration(jobs, newColumns: <GeneratedColumn>[
+                jobs.inputs,
+                jobs.capturedThroughMs,
+                jobs.endpointIdentity,
+                jobs.userInitiated,
+                jobs.identityDependencies,
+                jobs.readyAtUtc,
+              ]),
+            );
+            await _supersedeUnplannedJobs();
           }
         },
         beforeOpen: (OpeningDetails details) async {
           // 级联删除依赖外键开关；PRAGMA 必须在事务外执行。
           await customStatement('PRAGMA foreign_keys = ON');
         },
+      );
+
+  /// 迁移后的旧任务没有持久化输入计划，不能假装可运行：撤销其活动状态，
+  /// 由 [SemanticStore] 从当前有效来源重建。
+  Future<void> _supersedeUnplannedJobs() => customStatement(
+        "UPDATE jobs SET state = 'SUPERSEDED', error_category = 'MIGRATION_NO_PLAN' "
+        "WHERE state IN ('QUEUED', 'RUNNING')",
       );
 }

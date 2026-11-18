@@ -145,18 +145,3 @@ internal class RecordingTranscriber(
         return outcome(request)
     }
 }
-
-/** 记录折叠到期回调的假实现。 */
-internal class RecordingFoldDueSink : FoldDueSink {
-    data class Call(
-        val segmentId: String,
-        val sourceFinalIds: List<String>,
-        val latestFinalizedAtUtcMs: Long,
-    )
-
-    val calls: MutableList<Call> = CopyOnWriteArrayList()
-
-    override fun onNewFinal(segmentId: String, sourceFinalIds: List<String>, latestFinalizedAtUtcMs: Long) {
-        calls += Call(segmentId, sourceFinalIds, latestFinalizedAtUtcMs)
-    }
-}
