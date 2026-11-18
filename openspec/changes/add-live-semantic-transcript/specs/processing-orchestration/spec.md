@@ -2,25 +2,31 @@
 
 ## ADDED Requirements
 
-### Requirement: 足够成段即预处理
+### Requirement: 层间攒批触发预处理
 
-系统 SHALL 在 FINAL 文字足够形成段落时立即创建校订与要点预处理任务，MUST NOT 把自动折叠延迟当作预处理延迟。
+系统 SHALL 按 semantic-zoom 攒批规则创建矫正与折叠任务：L1 批在未处理 L0 超过配置字数上限或最早等待超过配置时限时提交，L2/L3 批按各自字数与时限阈值提交，暂停或停止时冲刷全部未达阈值内容。任务创建与批触发 SHALL 同步发生，MUST NOT 为批已提交内容叠加独立视觉延迟，也 MUST NOT 把已提交 FINAL 无限期留在未处理状态。GAP MUST NOT 计入任何层字数，也不进入 LLM 任务输入；缺口前后有充分 FINAL 的段可独立成批。
 
 #### Scenario: 折叠设置为十分钟
 
 - **WHEN** 某段文字在一分钟内已经形成有效 FINAL 语义段
-- **THEN** 系统立即提交 L1/L2 预处理，而不是十分钟后才提交
-- **AND** 十分钟配置只影响视觉折叠到期时间
+- **THEN** 系统按 L1 攒批阈值（默认 50 字或 10 秒）提交矫正任务，而不是十分钟后才提交
+- **AND** 任何视觉折叠相关配置只影响折叠展示，不推迟批提交
+
+#### Scenario: 攒批阈值
+
+- **WHEN** 未处理 L0 字数达到上限，或最早未处理 L0 等待超过时限
+- **THEN** 系统立即提交覆盖全部未处理内容的批任务
+- **AND** 批内每个源段保持独立版本与来源，不因合批丢失逐段身份
 
 #### Scenario: 暂停或停止冲刷任务
 
-- **WHEN** 用户暂停或结束会话且仍有未处理 FINAL
-- **THEN** 系统把符合段落条件的内容送入有界队列
+- **WHEN** 用户暂停或结束会话且仍有未达阈值的 L0/L1/L2
+- **THEN** 系统把它们组成冲刷批送入有界队列
 - **AND** 任务可跨页面和界面重建继续，但不重复提交相同源版本
 
 ### Requirement: 手机直连 OpenAI-compatible BYOK
 
-系统 SHALL 由 Android 直接请求用户配置的 Base URL、API Key 和模型名所对应的 OpenAI-compatible 文本接口，首版 MUST NOT 依赖自建中继或远端 ASR。Base URL 及所有实际 LLM 请求 SHALL 使用 HTTPS；系统 MUST NOT 向明文 HTTP 端点发送请求、API Key 或 Authorization。遇到重定向时，系统 SHALL 先验证目标仍为 HTTPS；只要主机、端口或 scheme 与原目标不同，MUST NOT 转发 Authorization、API Key 或其他敏感请求头。对于跨域重定向，客户端 SHALL 拒绝继续请求并提示用户显式重新配置新端点，而不是静默接受。
+系统 SHALL 由 Android 直接请求用户配置的 Base URL、API Key 和模型所对应的 OpenAI-compatible 文本接口，首版 MUST NOT 依赖自建中继或远端 ASR。Base URL 及所有实际 LLM 请求 SHALL 使用 HTTPS；系统 MUST NOT 向明文 HTTP 端点发送请求、API Key 或 Authorization。遇到重定向时，系统 SHALL 先验证目标仍为 HTTPS；只要主机、端口或 scheme 与原目标不同，MUST NOT 转发 Authorization、API Key 或其他敏感请求头。对于跨域重定向，客户端 SHALL 拒绝继续请求并提示用户显式重新配置新端点，而不是静默接受。
 
 #### Scenario: 用户启用端点
 
@@ -52,21 +58,67 @@
 - **THEN** 录音、本地 ASR、原始文字、手动编辑和离线重识别继续工作
 - **AND** 系统不发起隐含的备选云端请求
 
+### Requirement: 模型列表与分层模型配置
+
+设置 SHALL 提供分层模型配置：矫正模型用于 L1 矫正任务，折叠模型用于 L2/L3 折叠任务及自动标题；未配置某角色时对应层任务 MUST NOT 发起，MUST NOT 静默改用另一角色的模型。模型列表 SHALL 支持通过端点 `/models` 等兼容接口自动获取，SHALL 支持手动添加；自动获取 SHALL 遵循与生成请求相同的 HTTPS 与重定向规则。
+
+#### Scenario: 自动获取模型列表
+
+- **WHEN** 用户请求获取模型列表且端点支持兼容查询
+- **THEN** 系统以当前密钥向该端点查询并把结果合并入候选列表，标记来源为自动获取
+- **AND** 查询遵守 HTTPS 与重定向规则，失败时保留既有列表并显示明确错误，不影响手动添加
+
+#### Scenario: 手动添加模型
+
+- **WHEN** 端点不支持模型列表查询或用户需要指定自定义模型名
+- **THEN** 用户可手动添加模型条目并用于任一角色配置
+- **AND** 手动条目与自动获取条目可区分，删除手动条目不触发自动重新获取
+
+#### Scenario: 分层模型配置
+
+- **WHEN** 用户分别配置矫正模型与折叠模型
+- **THEN** L1 任务使用矫正模型，L2/L3 与标题任务使用折叠模型，任务幂等键包含所用模型
+- **AND** 某一角色未配置时对应任务不发起，不静默改用另一角色模型或伪装成功
+
+#### Scenario: 明文 HTTP 端点或降级重定向
+
+- **WHEN** 用户配置 HTTP Base URL，或 HTTPS 端点返回指向 HTTP 的重定向
+- **THEN** 系统在发送离机文字和敏感请求头之前拒绝该请求并显示明确错误
+- **AND** 不把原 API Key、Authorization 或正文转发到降级目标
+
+#### Scenario: 跨域或跨端口重定向
+
+- **WHEN** 原 HTTPS 端点返回指向另一主机、端口或 scheme 的重定向
+- **THEN** 客户端丢弃 Authorization、API Key 和其他敏感请求头并拒绝自动继续
+- **AND** 用户看到新目标并显式重新配置前，不向新目标发送原任务正文或密钥
+
+#### Scenario: 同源 HTTPS 重定向
+
+- **WHEN** 重定向目标仍为同一主机和端口的 HTTPS
+- **THEN** 客户端可在严格路径与重定向次数限制内处理
+- **AND** 不得因重定向放宽原始来源版本、响应来源回显或 TLS 校验
+
+#### Scenario: 未配置或关闭 BYOK
+
+- **WHEN** 用户未配置或主动关闭 BYOK
+- **THEN** 录音、本地 ASR、原始文字、手动编辑和离线重识别继续工作
+- **AND** 系统不发起隐含的备选云端请求
+
 ### Requirement: 最小文字上下文与数据分类
 
 系统 SHALL 只发送当前任务必需的稳定文字、有限上下文和结构化指令，MUST NOT 发送音频、API Key 到非目标主机或无关会话全文。
 
-#### Scenario: 校订一个段落
+#### Scenario: 矫正一个批次
 
-- **WHEN** 创建 L1 校订请求
-- **THEN** 请求包含该段来源版本、必要相邻上下文和允许操作
+- **WHEN** 创建 L1 矫正请求
+- **THEN** 请求包含批内各段来源版本、必要相邻上下文和允许操作
 - **AND** 请求不包含音频路径、可下载音频 URL、其他无关会话或设备密钥
 
-#### Scenario: 生成会话摘要
+#### Scenario: 生成第二层折叠
 
-- **WHEN** 创建 L3 摘要请求
-- **THEN** 系统优先使用已验证 L2 与必要引用，控制最大字符/token 预算
-- **AND** 超出预算时按话题分批聚合而非无限截断证据映射
+- **WHEN** 创建 L3 折叠请求
+- **THEN** 系统使用已验证的 L2 批来源与必要引用，控制最大字符/token 预算
+- **AND** 超出预算时按段分批折叠而非无限截断证据映射
 
 ### Requirement: 结构化输出与客户端校验
 
@@ -131,7 +183,7 @@
 
 ### Requirement: 有界队列与优先级
 
-系统 SHALL 按音频与 ASR、实时 UI、用户操作、标题、L1/L2、L3 的优先级分配资源，并 SHALL 使用有界队列和背压避免无限积压。
+系统 SHALL 按音频与 ASR、实时 UI、用户操作、标题、L1/L2 批、L3 批的优先级分配资源，并 SHALL 使用有界队列和背压避免无限积压。
 
 #### Scenario: LLM 持续不可用
 
@@ -151,8 +203,8 @@
 
 #### Scenario: 标题生成成功
 
-- **WHEN** 会话已有足够 L1/L2 内容且 BYOK 可用
-- **THEN** 系统生成带 `sourceSetHash` 的标题版本；若从未完成首次展示，则其展示状态为 `pendingFirstReveal`
+- **WHEN** 会话已有足够 L1/L2 内容且折叠模型已配置可用
+- **THEN** 系统使用折叠模型生成带 `sourceSetHash` 的标题版本；若从未完成首次展示，则其展示状态为 `pendingFirstReveal`
 - **AND** 系统不直接在不可见列表项上消费首次动画
 
 #### Scenario: 首展前多代标题先后完成

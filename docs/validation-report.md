@@ -259,8 +259,30 @@ Android 使用已有 `/tmp/echofold-task10-central-mirror.init.gradle` 与 `--of
 
 APK 已在 NX712J 执行 `adb install -r` 成功，冷启动 `Status: ok`、3186ms。真实截图 `/tmp/echofold-current.png` 确认模型未接入说明、仅录音操作和三页导航显示；本轮未执行真实 ASR、音频采集回归或发布长测。所有完整项目验收保持未完成。后续按用户要求由主代理直接开发，不再委派子代理。
 
-后续核对发现 SherpaModelLayout 原来只读平铺目录，不能加载指定 IB-Robot bundle；已补固定 `artifacts/encoder`、`decoder`、`joiner`、`tokens` 四路径，并通过定向引擎测试。SessionAsrSink 不再提前拒绝 48kHz PCM，交由引擎按固定配置重采样；会话隔离与初始化失败测试通过。Flutter 新增 GAP/高世代切换回 generation 0 回归，4 项控制器测试通过，analyzer 无问题。
+后续核对发现 SherpaModelLayout 原来只读平铺目录，不能加载指定 IB-Robot bundle；已补固定 `artifacts/encoder`、`decoder`、`joiner`、`tokens` 四路径，并通过定向引擎测试。SessionAsrSink 不再提前拒绝 48kHz PCM，交由引擎按固定配置重采样；会话隔离与初始化失败测试通过。Flutter 新增 GAP/高世代切换回 generation 0 及 Health 先于 FINAL 的乱序证据保护回归，5 项控制器测试通过，analyzer 无问题。
 
 实际下载到临时目录的工件：官方 sherpa-onnx 1.13.6 AAR SHA-256 `0012d9a28f15bd6fb966b62b70a75da3990512fdccce28b83098248ce4be1698`；模型仓库提交 `ef45908b6d6d293fc4100797488e95b2b08662ba` 的 encoder/decoder/joiner 与 Hugging Face LFS 哈希相符，tokens SHA-256 `ad0df596d9cc60c90795409549ccf7d1c4f901bdc060dd6b2b067d9ef2fddfaf`。工件尚未安装或用于真实识别，不作为质量证据。
 
 定向 Gradle 测试首次因根分区无空间失败；将本项目 `app_shell/build` 原样迁到 `/tmp/echofold-build-20261115` 并在原处留软链接后重试成功，未删除用户数据或全局缓存。该构建目录是临时存储，系统清理 `/tmp` 后需重新构建。
+
+已确认 X-ASR 模型仓库当前提交 `ef45908b6d6d293fc4100797488e95b2b08662ba`，发布页说明采用 Apache-2.0。固定工件字节数及 SHA-256：encoder 155278641 / `7cbe8ee82e9124b30f7b4ca3df0d35b1e72ab7d45feed4143119b173e674de4e`；decoder 11309084 / `fd2ac10c5936a1411f7a68e669e8cfec882b17791dd2ca44ab9baf69bb8ab855`；joiner 2581422 / `82e88dad29301e29144565cd3b7347fa163f07ddb30ea60346b7c4c536adf4ba`；tokens 59240 / `ad0df596d9cc60c90795409549ccf7d1c4f901bdc060dd6b2b067d9ef2fddfaf`。SHA 来自该提交的 Hugging Face LFS metadata（tokens 为本机下载后 SHA-256）。模型保存在本机 `/tmp/echofold-xasr` 和 `/tmp/echofold-model-install`；官方 sherpa AAR 后续复制到 `app_shell/android/app/libs/sherpa-onnx-1.13.6.aar`，已参与本机构建，尚未用于真机识别。临时目录不能作为干净检出的依赖获取方案。
+
+## 2026-11-15 恢复开发：运行时与模型接线
+
+恢复时工作区包含上轮未提交的官方 AAR 依赖、反射签名修复、Flutter 乱序证据保护及文档修改。`adb` 不在 PATH，使用已有 SDK 的 `/home/lzx/dev/tools/android-sdk/platform-tools/adb devices -l` 返回空设备列表；USB 枚举也没有手机。本机 SDK 无 emulator 目录，用户目录无 AVD。本轮未安装工具或修改全局配置，ADB 命令启动了本机已有的调试守护进程。
+
+当前设备状态与上轮 NX712J 安装成功属于不同时间的证据，不以旧安装结果证明当前 APK 或模型可运行。本轮尚未取得 Android 模型初始化、实际语音识别、准确率、RTF 或发布长测证据；这些出口保持未完成。
+
+恢复后执行 `flutter test --no-pub test/recording/transcript_controller_test.dart`，5 项通过，包含 Health 先于迟到 FINAL、重复 FINAL 去重与会话世代切换。此结果仅证明当前转写控制器回归，不代表端侧 ASR 接线验收。
+
+设备连接补充：用户要求真机测试后，NX712J（ADB `D123060104D2`）重新枚举成功，读取到 SoC `SM8550`、Android 14、`MemTotal=11551084 kB`、`MemAvailable=4943136 kB`。四工件通过 ADB 复制到 `/sdcard/Download/echofold-model-20261115/artifacts/`，真机 `sha256sum` 与上述四个固定值逐一一致；`wc -c` 合计 `169228387` 字节。源工件准备前后，设备录音 `sessions.json` 与 `chunks.json` 拉取副本分别 `cmp` 一致。此步骤仅准备用户导入源，尚未将模型登记到应用安装仓库。随后 ADB 再次报告 `device 'D123060104D2' not found`，不能把短时连接或文件校验当作已完成应用识别测试。
+
+恢复期间补齐 AAR 固定获取脚本、SHA-256 Gradle 前置检查、Sherpa 与 ONNX Runtime 许可告知；脚本已校验并复用本机固定 1.13.6 AAR。修正 Kotlin DSL 对 `java.security` 的导入作用域后，Android 完整 `:app:assembleDebug` 成功（234 actionable tasks，38 executed）。本次 APK 增加经用户确认的手动模型导入入口与模型状态显示，但没有把识别器和模型租约接入录音会话 PCM 车道；Flutter 明确显示“当前录制链路仍为仅录音；模型导入不代表转写已启用”，未产生虚假的 ASR 事件。
+
+模型导入使用 SAF 选择单一 bundle 根目录，后台校验四工件大小与 SHA，通过用户确认的 MANUAL 验证及原子安装。APK 可编译，尚未完成设备上的 SAF 目录浏览与安装验收。NX712J 曾在线时，SD 卡中源工件的四个 SHA 和尺寸均正确，合计 169228387 字节；随后设备掉线，当前无法安装新 APK 或执行模型载入、真实语音及采集回归。此前录音索引前后相同，仅证明准备阶段未改动原录音数据。
+
+Flutter `test/recording/transcript_controller_test.dart` 5 项通过，包含 Health 先于迟到 FINAL 时仍保留证据。该控制器测试不能证明 APK 存在实时识别链路。Android 完整 debug APK 本机构建通过，但实时 ASR 端到端仍未完成。
+
+## 2026-11-16 开发续接：导出安全回归
+
+Markdown 导出对标题及转写/语义正文转义 Markdown 与 HTML 结构字符，并将换行规范化为 `<br>`；JSON 继续保留原始文字。定向执行 `flutter test --no-pub test/export/session_export_test.dart test/playback/playback_planner_test.dart`，9 项通过。首次因 `app_shell/build` 指向已清理的 `/tmp/echofold-build-20261115` 而失败；恢复该临时目标目录后，同一命令通过。Android SDK ADB 当前枚举为空，本条不包含新 APK 真机验证。实时 ASR 接线与端侧识别仍需独立完成和验收。
