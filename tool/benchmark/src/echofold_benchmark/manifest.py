@@ -1,4 +1,8 @@
-"""不可变数据集 manifest 的创建与校验。"""
+"""不可变数据集 manifest 的创建与校验。
+
+加载时同时校验整体自哈希和参考转写的原始 UTF-8 哈希；评分规范化不参与
+完整性校验。合法的空参考必须显式记录为空字符串，缺失转写不能冒充静音。
+"""
 
 from __future__ import annotations
 
@@ -101,12 +105,12 @@ def _read_reference_rows(path: Path) -> list[dict[str, Any]]:
     return rows
 
 
-def _string_field(row: dict[str, Any], field: str, *, allow_empty: bool = False) -> str:
+def _string_field(row: dict[str, Any], field: str) -> str:
     value = row.get(field)
     if not isinstance(value, str):
         raise ManifestError(f"字段 {field} 必须是字符串（样本 {row.get('sampleId')!r}）")
     value = value.strip()
-    if not value and not allow_empty:
+    if not value:
         raise ManifestError(f"字段 {field} 不能为空（样本 {row.get('sampleId')!r}）")
     return value
 
@@ -302,8 +306,11 @@ def freeze_manifest(
         seen_files.add(relative_file)
         audio_path = _resolve_audio_path(audio_root, relative_file)
 
-        text = _string_field(row, "text", allow_empty=True)
-        if not text and category != "silence":
+        # 转写原文直接冻结，空白和 Unicode 规范化仅在评分时处理。
+        text = row.get("text")
+        if not isinstance(text, str):
+            raise ManifestError(f"字段 text 必须是字符串（样本 {sample_id!r}）")
+        if not text.strip() and category != "silence":
             raise ManifestError(
                 f"样本 {sample_id} 的参考转写为空；仅 silence 类别允许空参考"
             )
@@ -430,8 +437,13 @@ def load_manifest(path: Path) -> dict[str, Any]:
         raise ManifestError("manifest 缺少 dataset.revision")
     if dataset.get("split") not in SPLITS:
         raise ManifestError("manifest 的 dataset.split 无效")
+    if type(dataset.get("sampleCount")) is not int or dataset["sampleCount"] != len(samples):
+        raise ManifestError("manifest 的 dataset.sampleCount 与 samples 不一致")
+    if dataset.get("categoryOrder") != list(CATEGORY_ORDER):
+        raise ManifestError("manifest 的 dataset.categoryOrder 与冻结类别顺序不一致")
 
     seen_ids: set[str] = set()
+    category_counts = {category: 0 for category in CATEGORY_ORDER}
     for sample in samples:
         if not isinstance(sample, dict):
             raise ManifestError("manifest.samples 含非对象项")
@@ -443,6 +455,7 @@ def load_manifest(path: Path) -> dict[str, Any]:
         seen_ids.add(sample_id)
         if sample.get("category") not in CATEGORY_ORDER:
             raise ManifestError(f"manifest 样本类别无效：{sample.get('category')!r}")
+        category_counts[sample["category"]] += 1
         if sample.get("language") not in LANGUAGES:
             raise ManifestError(f"manifest 样本语言无效：{sample.get('language')!r}")
         sha = sample.get("sha256")
@@ -451,8 +464,26 @@ def load_manifest(path: Path) -> dict[str, Any]:
         ref_sha = sample.get("referenceSha256")
         if not isinstance(ref_sha, str) or not SHA256_PATTERN.match(ref_sha):
             raise ManifestError(f"manifest 样本 {sample_id} 的 referenceSha256 非法")
+        reference = sample.get("reference")
+        if not isinstance(reference, str):
+            raise ManifestError(f"manifest 样本 {sample_id} 的 reference 必须是字符串")
+        if sha256_text(reference) != ref_sha:
+            raise ManifestError(
+                f"manifest 样本 {sample_id} 的 referenceSha256 与参考转写不一致"
+            )
+        if not reference.strip() and sample["category"] != "silence":
+            raise ManifestError(
+                f"manifest 样本 {sample_id} 的参考转写为空；仅 silence 类别允许空参考"
+            )
         if sample.get("referenceRevision") != revision:
             raise ManifestError(
                 f"manifest 样本 {sample_id} 的 referenceRevision 与 dataset.revision 不一致"
             )
+    stored_counts = dataset.get("categoryCounts")
+    if (
+        not isinstance(stored_counts, dict)
+        or stored_counts != category_counts
+        or any(type(count) is not int for count in stored_counts.values())
+    ):
+        raise ManifestError("manifest 的 dataset.categoryCounts 与 samples 不一致")
     return manifest

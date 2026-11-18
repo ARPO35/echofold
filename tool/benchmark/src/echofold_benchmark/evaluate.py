@@ -243,11 +243,14 @@ def _metric_summary(samples: list[dict[str, Any]]) -> dict[str, Any]:
             cer_edits += sample["cer"]["edits"]
             cer_units += sample["cer"]["refUnits"]
         elif sample["cer"]["status"] == "undefined-empty-reference":
+            # 单样本空参考的比率未定义，但插入仍计入语料级编辑数。
+            cer_edits += sample["cer"]["edits"]
             cer_undefined += 1
         if sample["wer"]["status"] == "measured":
             wer_edits += sample["wer"]["edits"]
             wer_units += sample["wer"]["refUnits"]
         elif sample["wer"]["status"] == "undefined-empty-reference":
+            wer_edits += sample["wer"]["edits"]
             wer_undefined += 1
     return {
         "cer": (cer_edits / cer_units) if cer_units else None,
@@ -834,12 +837,27 @@ def _score_device(
             )
         )
 
+    # 冻结集定义评测范围；未返回的样本也必须保留为缺失，不能缩小分母。
+    for sample_id, manifest_sample in samples_by_id.items():
+        if sample_id not in seen_ids:
+            scored_samples.append(
+                _score_sample(
+                    manifest_sample,
+                    {"sampleId": sample_id},
+                    punctuation_insensitive=punctuation_insensitive,
+                    manifest_sha256=manifest["manifestSha256"],
+                    revision=manifest["dataset"]["revision"],
+                    device_id=device_id,
+                )
+            )
+
     categories: dict[str, dict[str, Any]] = {}
     for category in manifest["dataset"]["categoryOrder"]:
         category_samples = [
             sample for sample in scored_samples if sample["category"] == category
         ]
         categories[category] = _aggregate(category_samples)
+
     overall = _aggregate(scored_samples)
     gate = _gate_device(
         device_id=device_id,

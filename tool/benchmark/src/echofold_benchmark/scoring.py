@@ -7,7 +7,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from typing import Sequence
 
 from .normalize import cer_characters, wer_tokens
@@ -23,7 +23,14 @@ class ErrorRate:
     status: str
 
     def to_dict(self) -> dict[str, object]:
-        return asdict(self)
+        return {
+            "rate": self.rate,
+            "edits": self.edits,
+            "refUnits": self.ref_units,
+            "hypUnits": self.hyp_units,
+            "insertions": self.insertions,
+            "status": self.status,
+        }
 
 
 def levenshtein(reference: Sequence[str], hypothesis: Sequence[str]) -> int:

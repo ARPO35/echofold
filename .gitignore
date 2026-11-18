@@ -1,6 +1,11 @@
 # 本机工具链记录，不入库
 packages.txt
 
+# Python 虚拟环境与缓存
+.venv/
+__pycache__/
+*.egg-info/
+
 # Gradle / Android
 .gradle/
 build/
