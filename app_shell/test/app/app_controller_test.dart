@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:echofold_app/app/app_contract.dart';
 import 'package:echofold_app/data/echo_database.dart';
 import 'package:echofold_app/data/semantic_store.dart';
 import 'package:echofold_app/data/transcript_store.dart';
