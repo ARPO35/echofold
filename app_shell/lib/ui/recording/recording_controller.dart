@@ -36,6 +36,16 @@ final class RecordingController extends ChangeNotifier {
   String modelMessage = '尚未读取本地模型状态';
   bool modelAvailable = false;
 
+  /// 最近一次成功命令确认的实际采集长度。
+  ///
+  /// IDLE 快照会在状态里把 `elapsedMs` 归零，但冲刷分层任务仍需要本次命令真正
+  /// 覆盖到的音频 offset；因此在应用快照前保存会话与进度，只由显式命令更新。
+  int? _confirmedCapturedMs;
+  String? _confirmedCapturedSessionId;
+
+  int? get confirmedCapturedMs => _confirmedCapturedMs;
+  String? get confirmedCapturedSessionId => _confirmedCapturedSessionId;
+
   Future<void> refreshModel() async {
     if (_disposed || _refreshingModel || _pending) return;
     _refreshingModel = true;
@@ -68,6 +78,36 @@ final class RecordingController extends ChangeNotifier {
         // 关闭系统目录选择器是正常取消，保留已确认的模型状态。
         if (error.code != 'IMPORT_CANCELLED') rethrow;
       }
+    });
+  }
+
+  /// 回滚到上一个已校验权重；源目录与哈希由原生复核。
+  Future<void> rollbackModel() async {
+    if (busy || _disposed) return;
+    await _perform(() async {
+      final Map<Object?, Object?> result =
+          await _platform.invoke(PlatformMethods.modelRollback);
+      if (!_disposed) _applyModel(result);
+    });
+  }
+
+  /// 删除未在使用中的导入模型；只改动应用私有的模型目录。
+  Future<void> deleteModel() async {
+    if (busy || _disposed) return;
+    await _perform(() async {
+      final Map<Object?, Object?> result =
+          await _platform.invoke(PlatformMethods.modelDelete);
+      if (!_disposed) _applyModel(result);
+    });
+  }
+
+  /// 重试此前失败的模型准备步骤。
+  Future<void> retryModel() async {
+    if (busy || _disposed) return;
+    await _perform(() async {
+      final Map<Object?, Object?> result =
+          await _platform.invoke(PlatformMethods.modelRetry);
+      if (!_disposed) _applyModel(result);
     });
   }
 
@@ -202,13 +242,30 @@ final class RecordingController extends ChangeNotifier {
 
   Future<void> _command(String command, bool allowed) async {
     if (!allowed) return;
+    final String? sessionId = _snapshot.sessionId;
     await _perform(() async {
       final Map<Object?, Object?> result = await _platform.invoke(
         PlatformMethods.recordingCommand,
         <String, Object?>{'commandId': const Uuid().v4(), 'command': command},
       );
-      if (!_disposed) _applySnapshot(result);
+      if (_disposed) return;
+      _recordCommandWatermark(result, sessionId);
+      _applySnapshot(result);
     });
+  }
+
+  /// 原生命令返回的是执行后的权威快照；在 IDLE 清零 `elapsedMs` 之前保留本次
+  /// 实际冲刷水位，供暂停/停止后的分层任务使用。无效命令不会走到这里。
+  void _recordCommandWatermark(Map<Object?, Object?> result, String? sessionId) {
+    final Object? captured = result['capturedMs'];
+    if (captured is! int || captured < 0) return;
+    final Object? returnedSession = result['sessionId'];
+    final String? effectiveSession = returnedSession is String && returnedSession.isNotEmpty
+        ? returnedSession
+        : sessionId;
+    if (effectiveSession == null || effectiveSession.isEmpty) return;
+    _confirmedCapturedMs = captured;
+    _confirmedCapturedSessionId = effectiveSession;
   }
 
   Future<void> openSettings() async {

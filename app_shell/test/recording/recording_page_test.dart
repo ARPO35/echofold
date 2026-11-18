@@ -15,6 +15,7 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'fake_recording_platform.dart';
+import 'app_test_harness.dart';
 
 const Key _main = Key('recording-main-action');
 const Key _dragButton = Key('recording-drag-button');
@@ -22,7 +23,17 @@ const Key _dragButton = Key('recording-drag-button');
 Future<void> _mount(WidgetTester tester, RecordingController controller,
     {bool reduceMotion = false, double textScale = 1, AsrEventBridge? asrBridge}) async {
   final database = EchoDatabase.inMemory();
-  addTearDown(database.close);
+  final app = buildTestAppController(
+    database: database,
+    recording: controller,
+    bridge: asrBridge ??
+        AsrEventBridge(eventStream: const Stream<Object?>.empty()),
+  );
+  addTearDown(() async {
+    await app.disposeController();
+    await database.close();
+  });
+  await app.initialize();
   await tester.pumpWidget(MaterialApp(
     builder: (BuildContext context, Widget? child) => MediaQuery(
       data: MediaQuery.of(context).copyWith(
@@ -31,8 +42,7 @@ Future<void> _mount(WidgetTester tester, RecordingController controller,
       ),
       child: child!,
     ),
-    home: RecordingPage(controller: controller, database: database,
-        asrBridge: asrBridge ?? AsrEventBridge(eventStream: const Stream<Object?>.empty())),
+    home: RecordingPage(app: app),
   ));
   await tester.pumpAndSettle();
 }
@@ -298,12 +308,15 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('尚未安装本地转写模型'), findsOneWidget);
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
     platform.modelAvailable = true;
     final Completer<void> modelStatusGate = Completer<void>();
     platform.modelStatusGate = modelStatusGate;
     // StreamSubscription.cancel 使用根 zone 的共享完成 Future；
     // 先让真实事件循环完成取消，再由 pump 执行测试 zone 中的后续重连。
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     await tester.pump();
     await tester.runAsync(() => Future<void>.delayed(Duration.zero));
