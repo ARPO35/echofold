@@ -7,14 +7,12 @@ library;
 import 'dart:async';
 
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 
 import '../../app/app_contract.dart' as contract;
 import '../../domain/models.dart';
 import '../motion/echo_motion.dart';
-import 'segment_edit_dialog.dart';
+import 'segment_actions.dart';
 import 'segment_labels.dart';
-import 'segment_menu.dart';
 import 'spring_fold.dart';
 
 /// 阅读段视图；和契约里的 [contract.SegmentView] 一一对应。
@@ -39,7 +37,7 @@ class _SegmentViewState extends State<SegmentView> {
 
   void _handleTap() {
     if (_segment.isGap) {
-      unawaited(_showGapDetails());
+      unawaited(showGapDetailsDialog(context, segment: _segment));
       return;
     }
     if (_segment.canExpand) {
@@ -49,7 +47,7 @@ class _SegmentViewState extends State<SegmentView> {
 
   void _handleDoubleTap() {
     if (_segment.isGap) {
-      unawaited(_showGapDetails());
+      unawaited(showGapDetailsDialog(context, segment: _segment));
       return;
     }
     if (_segment.isLocked) {
@@ -58,102 +56,12 @@ class _SegmentViewState extends State<SegmentView> {
     unawaited(_controller.collapseSegment(_segment.segment.id));
   }
 
-  Future<void> _handleLongPress() async {
-    final contract.SegmentView segment = _segment;
-    final SegmentMenuAction? action = await showSegmentMenu(
-      context,
-      isGap: segment.isGap,
-      copyLabel: _copyLabel(),
-      recordingActive: _controller.recording.state == SessionState.recording,
-    );
-    if (!mounted || action == null) {
-      return;
-    }
-    switch (action) {
-      case SegmentMenuAction.edit:
-        await _edit();
-      case SegmentMenuAction.play:
-        await _play();
-      case SegmentMenuAction.copy:
-        await _copy();
-      case SegmentMenuAction.rerecognize:
-        await _controller.rerecognizeSegment(segment.segment.id);
-    }
-  }
-
-  Future<void> _edit() async {
-    final SegmentEditResult? result = await showSegmentEditDialog(
+  void _handleLongPress() {
+    unawaited(showAppSegmentActions(
       context,
       segment: _segment,
-    );
-    if (!mounted || result == null) {
-      return;
-    }
-    if (result.deleteUserVersion) {
-      await _controller.deleteUserL1(_segment.segment.id);
-      return;
-    }
-    final String? text = result.text;
-    if (text != null) {
-      await _controller.editL1(_segment.segment.id, text);
-    }
-  }
-
-  Future<void> _play() async {
-    if (_controller.recording.state == SessionState.recording) {
-      await _controller.requestPlaybackWhileRecording(_segment.segment.id);
-      return;
-    }
-    await _controller.playSegment(_segment.segment.id);
-  }
-
-  Future<void> _copy() async {
-    final contract.SegmentView segment = _segment;
-    final String text =
-        segment.isGap ? TranscriptSegment.gapDisplayText : segment.visibleText;
-    await Clipboard.setData(ClipboardData(text: text));
-    await _controller.copySegment(segment.segment.id);
-    if (!mounted) {
-      return;
-    }
-    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-      SnackBar(content: Text('已复制${_copyLabel()}')),
-    );
-  }
-
-  String _copyLabel() {
-    if (_segment.isGap) {
-      return 'GAP 缺口（…）';
-    }
-    return semanticLayerLabel(_segment.visibleLayer);
-  }
-
-  Future<void> _showGapDetails() {
-    final TranscriptSegment segment = _segment.segment;
-    final GapReason? reason = segment.gapReason;
-    return showEchoDialog<void>(
-      context: context,
-      builder: (BuildContext context) => AlertDialog(
-        title: const Text('缺口详情'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: <Widget>[
-            Text('区间：${segmentRangeLabel(segment)}'),
-            const SizedBox(height: 4),
-            Text('原因：${reason == null ? '未知' : gapReasonLabel(reason)}'),
-            const SizedBox(height: 8),
-            const Text('缺口对应的音频证据仍保留，可回听或逐段重新识别。'),
-          ],
-        ),
-        actions: <Widget>[
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(),
-            child: const Text('关闭'),
-          ),
-        ],
-      ),
-    );
+      controller: _controller,
+    ));
   }
 
   @override
@@ -254,7 +162,8 @@ class _SegmentViewState extends State<SegmentView> {
           children: <Widget>[
             TextButton.icon(
               key: ValueKey<String>('gap-details-${segment.id}'),
-              onPressed: () => unawaited(_showGapDetails()),
+              onPressed: () =>
+                  unawaited(showGapDetailsDialog(context, segment: _segment)),
               icon: const Icon(Icons.info_outline, size: 16),
               label: Text(
                 '缺口 ${segmentRangeLabel(segment)} · '

@@ -20,10 +20,14 @@ class SpringFold extends StatefulWidget {
     super.key,
     required this.motion,
     required this.child,
+    this.onHeightChanged,
   });
 
   final EchoMotion motion;
   final Widget child;
+
+  /// 当前布局高度变化时回调；阅读区用它逐帧补偿锚点，避免折叠动画拖动阅读位置。
+  final VoidCallback? onHeightChanged;
 
   @override
   State<SpringFold> createState() => _SpringFoldState();
@@ -70,6 +74,7 @@ class _SpringFoldState extends State<SpringFold> with SingleTickerProviderStateM
       return;
     }
     setState(() => _height = next);
+    widget.onHeightChanged?.call();
   }
 
   void _handleChildHeight(double measured) {
@@ -139,11 +144,23 @@ class _SpringHeightBox extends SingleChildRenderObjectWidget {
 }
 
 class _RenderSpringHeight extends RenderProxyBox {
-  _RenderSpringHeight({required this.onChildHeight, this.height});
+  _RenderSpringHeight({required this.onChildHeight, double? height})
+      : _height = height;
 
   ValueChanged<double> onChildHeight;
-  double? height;
   double? _reportedHeight;
+
+  /// 当前布局高度；改变必须重新布局，否则子组件测到的新高度永远用不上。
+  double? get height => _height;
+  double? _height;
+
+  set height(double? value) {
+    if (_height == value) {
+      return;
+    }
+    _height = value;
+    markNeedsLayout();
+  }
 
   @override
   void performLayout() {
