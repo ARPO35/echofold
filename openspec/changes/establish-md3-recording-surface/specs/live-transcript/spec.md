@@ -1,9 +1,5 @@
 # Live Transcript
 
-本规格关联 [既有未归档 live-transcript](../../../add-live-semantic-transcript/specs/live-transcript/spec.md) 与 [audio-capture](../../../add-live-semantic-transcript/specs/audio-capture/spec.md)。主规格尚为空，因此本变更使用 `ADDED Requirements` 新增界面约束，不用 `MODIFIED Requirements` 假设主规格已经存在；既有证据、安全、阅读和页面保留契约继续有效。
-
-2026-11-16 最新范围取代旧版“中央展示仅录音能力/状态”和“设置展示未接入能力说明”的要求。用户已确认真机转写可用，但不构成全面验收；以下新增界面约束仍待实现与验收，历史证据保持原义。既有 GAP/阅读契约仅适用于真实内容，不授权在中央放置功能状态占位。
-
 ## ADDED Requirements
 
 ### Requirement: Material 3 录制界面主布局
