@@ -30,6 +30,7 @@ EVIDENCE_CLASSES = {
     "official": "官方证据",
     "third-party": "第三方证据",
 }
+DATA_SOURCES = ("device", "fixture")
 
 
 def _md(value: Any) -> str:
@@ -308,7 +309,12 @@ def build_report(
     evidence_path: Path | None = None,
     preregistration_path: Path | None = None,
     generated_at: str | None = None,
+    data_source: str = "device",
 ) -> str:
+    if data_source not in DATA_SOURCES:
+        raise ReportError(
+            f"数据来源标记非法：{data_source!r}；允许 {', '.join(DATA_SOURCES)}"
+        )
     score = _load_score(score_path)
     if preregistration_path is not None:
         preregistration = load_preregistration(preregistration_path)
@@ -365,6 +371,16 @@ def build_report(
         "> 规则：作者基准、官方/第三方证据和本项目实测分栏；本项目结果按设备分表，"
         "禁止跨设备平均、排名或用一台设备替代另一台。缺失数据一律标“待测”，不当作 0。"
     )
+    if data_source == "fixture":
+        lines.append(
+            "> 数据来源：**fixture**（合成/样例输入，仅用于验证评分与报告工具；"
+            "不是真机实测，不能作为发布或质量证据）"
+        )
+    else:
+        lines.append(
+            "> 数据来源：**device**（输入未标记 fixture，按真机运行处理；"
+            "本报告不补造输入未提供的实测）"
+        )
     lines.append("")
 
     lines.append("## 1. 作者基准")
@@ -417,12 +433,20 @@ def build_report(
         lines.append("待测（未录入官方或第三方证据）。")
     lines.append("")
 
-    lines.append("## 3. 本项目实测")
-    lines.append("")
-    lines.append(
-        "以下数据只来自本项目在指定设备、工件和协议下的运行；不同设备分表，"
-        "不计算跨设备平均值或排名。"
-    )
+    if data_source == "fixture":
+        lines.append("## 3. 输入运行结果（fixture，非实测）")
+        lines.append("")
+        lines.append(
+            "以下数据来自 **fixture** 输入，只证明评分与报告流程可复现；"
+            "不是设备实测，不得用于发布、排名或替换真机验收。"
+        )
+    else:
+        lines.append("## 3. 本项目实测")
+        lines.append("")
+        lines.append(
+            "以下数据只来自本项目在指定设备、工件和协议下的运行；不同设备分表，"
+            "不计算跨设备平均值或排名。"
+        )
     lines.append("")
     devices = score.get("devices") or []
     if not devices:
@@ -544,6 +568,10 @@ def build_report(
         lines.append("- 作者基准/官方/第三方证据未录入：待测。")
     if not prereg_info:
         lines.append("- 预注册未冻结：门槛与通过结论均为未冻结/待决策。")
+    if data_source == "fixture":
+        lines.append(
+            "- 本报告输入标记为 fixture：真机采集、模型效果与长测全部未覆盖，仍为待测。"
+        )
     lines.append(
         "- 30 分钟尖刺与两小时发布长测必须分别执行、分别报告；本报告不能替代任一未执行的长测。"
     )
@@ -558,12 +586,14 @@ def write_report(
     evidence_path: Path | None = None,
     preregistration_path: Path | None = None,
     generated_at: str | None = None,
+    data_source: str = "device",
 ) -> str:
     content = build_report(
         score_path=score_path,
         evidence_path=evidence_path,
         preregistration_path=preregistration_path,
         generated_at=generated_at,
+        data_source=data_source,
     )
     write_text_atomic(out, content)
     return content

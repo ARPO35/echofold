@@ -391,8 +391,9 @@ def freeze_manifest(
             ),
             "gap": "gapIntervals 缺失记为 null（待测）；空数组表示实测 0 个缺口",
             "command": (
-                "uv run echofold-benchmark score --manifest <manifest.json> "
-                "--system <run.json> --preregistration <preregistration.json>"
+                "uv run echofold-benchmark evaluate --manifest <manifest.json> "
+                "--prereg <preregistration.json> --results <run.json> "
+                "--output <report.md>"
             ),
         },
         "samples": samples,
