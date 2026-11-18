@@ -25,7 +25,15 @@ abstract final class PlatformMethods {
   static const String modelImport = 'model.import';
   static const String modelDelete = 'model.delete';
   static const String modelRollback = 'model.rollback';
+  static const String modelRetry = 'model.retry';
   static const String modelRerecognize = 'model.rerecognize';
+
+  /// 录音目录与音频导出：原生索引是录音权威，Flutter 不传路径、不反写 JSON。
+  static const String recordingsList = 'recordings.list';
+  static const String recordingsDelete = 'recordings.delete';
+  static const String recordingsAckDeletion = 'recordings.ackDeletion';
+  static const String recordingsExportAudio = 'recordings.exportAudio';
+  static const String recordingsCancelExport = 'recordings.cancelExport';
   static const String exportAudio = 'export.audio';
   static const String exportChunkPaths = 'export.chunkPaths';
   static const String diagnostics = 'diagnostics.summary';
@@ -45,4 +53,21 @@ abstract final class PlatformErrorCodes {
   static const String sealFailed = 'SEAL_FAILED';
   static const String exportFailed = 'EXPORT_FAILED';
   static const String unsupported = 'UNSUPPORTED';
+
+  /// 录音目录/会话冲突（删除、播放/导出与录音共用同一原生闸门）。
+  static const String sessionActive = 'SESSION_ACTIVE';
+  static const String sessionNotFound = 'SESSION_NOT_FOUND';
+
+  /// 音频导出稳定错误。
+  static const String exportBusy = 'EXPORT_BUSY';
+  static const String exportNoSpace = 'EXPORT_NO_SPACE';
+  static const String exportCancelled = 'EXPORT_CANCELLED';
+  static const String reencodeRequired = 'REENCODE_REQUIRED';
+  static const String recordingsUnavailable = 'RECORDINGS_UNAVAILABLE';
+
+  /// 模型生命周期稳定错误。
+  static const String modelInUse = 'MODEL_IN_USE';
+  static const String modelDeleteFailed = 'MODEL_DELETE_FAILED';
+  static const String modelRollbackFailed = 'MODEL_ROLLBACK_FAILED';
+  static const String modelRetryFailed = 'MODEL_RETRY_FAILED';
 }

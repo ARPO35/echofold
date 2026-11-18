@@ -7,6 +7,14 @@ import android.net.Uri
 import android.provider.Settings
 import android.os.Handler
 import android.os.Looper
+import com.echofold.app.recordings.AndroidChunkProbe
+import com.echofold.app.recordings.AndroidExportProductVerifier
+import com.echofold.app.recordings.AudioExportCoordinator
+import com.echofold.app.recordings.CaptureSessionAccess
+import com.echofold.app.recordings.DeletionTombstones
+import com.echofold.app.recordings.Media3AudioExporter
+import com.echofold.app.recordings.RecordingChannelException
+import com.echofold.app.recordings.RecordingSessionService
 import com.echofold.core.asr.AsrEvents
 import com.echofold.core.asr.AsrEventJson
 import com.echofold.capture.command.RecordingCommandType
@@ -28,6 +36,9 @@ class MainActivity : FlutterActivity() {
     private var modelImportResult: MethodChannel.Result? = null
     private lateinit var models: BuiltinLocalSpeechBundle
     private lateinit var rerecognition: RerecognitionBridge
+    private lateinit var recordings: RecordingSessionService
+    private lateinit var mediaExporter: Media3AudioExporter
+    private lateinit var exports: AudioExportCoordinator
     private var permissionResult: MethodChannel.Result? = null
     private var sessionListener: ((Map<String, Any?>) -> Unit)? = null
     private val commandResults = LinkedHashMap<String, MethodChannel.Result>()
@@ -65,6 +76,29 @@ class MainActivity : FlutterActivity() {
         SessionAsrRegistry.register(models.sessionFactory)
         // 启动预加载：立即异步初始化已选模型，不阻塞界面，不改变 available 判定。
         models.warmupAsync()
+        // 录音目录：删除/导出与录音共享同一进程内闸门；启动对账在后台执行，不阻塞界面。
+        recordings = RecordingSessionService(
+            recordingRoot,
+            DeletionTombstones(File(recordingRoot, "tombstones.json")),
+            AndroidChunkProbe(),
+            CaptureSessionAccess,
+            hasActiveTask = rerecognition::hasActiveTask,
+            mainPost = { runnable -> runOnUiThread(runnable) },
+        )
+        mediaExporter = Media3AudioExporter(applicationContext)
+        exports = AudioExportCoordinator(
+            recordingRoot,
+            File(cacheDir, "exports"),
+            mediaExporter,
+            AndroidExportProductVerifier(),
+            CaptureSessionAccess,
+            { runnable -> runOnUiThread(runnable) },
+        )
+        recordings.submit({ recordings.reconcile() }) { outcome ->
+            outcome.exceptionOrNull()?.let { error ->
+                android.util.Log.w("EchoFold", "录音启动对账失败：${error.message}", error)
+            }
+        }
         val messenger = flutterEngine.dartExecutor.binaryMessenger
         EventChannel(messenger, "com.echofold.app/asr_events").setStreamHandler(object : EventChannel.StreamHandler {
             override fun onListen(arguments: Any?, events: EventChannel.EventSink) {
@@ -101,7 +135,11 @@ class MainActivity : FlutterActivity() {
         MethodChannel(messenger, "com.echofold.app/platform").setMethodCallHandler { call, result ->
             if (rerecognition.handle(call, result)) return@setMethodCallHandler
             when (call.method) {
-                "model.status" -> result.success(models.status())
+                "model.status" -> try {
+                    result.success(models.status())
+                } catch (error: Exception) {
+                    result.error("MODEL_STATUS_FAILED", error.message ?: "模型状态不可读", null)
+                }
                 "model.import" -> {
                     if (modelImportResult != null) result.error("IMPORT_BUSY", "模型导入正在进行", null)
                     else {
@@ -119,6 +157,54 @@ class MainActivity : FlutterActivity() {
                     models.warmupAsync()
                     result.success(models.status())
                 } catch (error: Exception) { result.error("MODEL_SELECTION_FAILED", error.message, null) }
+                "model.delete" -> {
+                    val id = call.argument<String>("installationId")
+                    if (id.isNullOrBlank()) result.error("INVALID_ARGUMENT", "缺少 installationId", null)
+                    else try {
+                        result.success(models.deleteInstallation(id))
+                    } catch (error: Exception) { modelPlatformError(result, error, "MODEL_DELETE_FAILED") }
+                }
+                "model.rollback" -> try {
+                    val target = models.rollback(call.argument<String>("installationId"))
+                    result.success(models.status() + ("rolledBackInstallationId" to target.installationId))
+                } catch (error: Exception) { modelPlatformError(result, error, "MODEL_ROLLBACK_FAILED") }
+                "model.retry" -> try {
+                    models.retryWarmup()
+                    result.success(models.status())
+                } catch (error: Exception) { modelPlatformError(result, error, "MODEL_RETRY_FAILED") }
+                "recordings.list" -> try {
+                    result.success(recordings.list())
+                } catch (error: Exception) { recordingsPlatformError(result, error) }
+                "recordings.delete" -> {
+                    val sessionId = call.argument<String>("sessionId")
+                    if (sessionId.isNullOrBlank()) result.error("INVALID_ARGUMENT", "缺少 sessionId", null)
+                    else runRecordingWrite(result) { recordings.delete(sessionId) }
+                }
+                "recordings.ackDeletion" -> {
+                    val sessionId = call.argument<String>("sessionId")
+                    if (sessionId.isNullOrBlank()) result.error("INVALID_ARGUMENT", "缺少 sessionId", null)
+                    else runRecordingWrite(result) { recordings.ackDeletion(sessionId) }
+                }
+                "recordings.exportAudio" -> {
+                    val sessionId = call.argument<String>("sessionId")
+                    val exportId = call.argument<String>("exportId")
+                    val allowReencode = call.argument<Boolean>("allowReencode") ?: false
+                    if (sessionId.isNullOrBlank() || exportId.isNullOrBlank()) {
+                        result.error("INVALID_ARGUMENT", "缺少 sessionId 或 exportId", null)
+                    } else try {
+                        exports.export(sessionId, exportId, allowReencode) { outcome ->
+                            outcome.fold(
+                                { product -> try { result.success(product) } catch (_: Exception) { } },
+                                { error -> recordingsPlatformError(result, error) },
+                            )
+                        }
+                    } catch (error: Exception) { recordingsPlatformError(result, error) }
+                }
+                "recordings.cancelExport" -> {
+                    val exportId = call.argument<String>("exportId")
+                    if (exportId.isNullOrBlank()) result.error("INVALID_ARGUMENT", "缺少 exportId", null)
+                    else result.success(mapOf("exportId" to exportId, "cancelRequested" to exports.cancel(exportId)))
+                }
                 "recording.snapshot" -> result.success(RecordingBridge.snapshot)
                 "permission.microphone" -> requestMicrophone(result)
                 "app.settings" -> try {
@@ -199,6 +285,41 @@ class MainActivity : FlutterActivity() {
         startActivityForResult(intent, MODEL_TREE_REQUEST)
     }
 
+    /** 会改写索引的录音目录操作在同一后台线程串行执行，结果回主线程。 */
+    private fun runRecordingWrite(result: MethodChannel.Result, block: () -> Map<String, Any?>) {
+        try {
+            recordings.submit(block) { outcome ->
+                outcome.fold(
+                    { value -> try { result.success(value) } catch (_: Exception) { } },
+                    { error -> recordingsPlatformError(result, error) },
+                )
+            }
+        } catch (error: Exception) {
+            recordingsPlatformError(result, error)
+        }
+    }
+
+    private fun recordingsPlatformError(result: MethodChannel.Result, error: Throwable) {
+        val code = when (error) {
+            is RecordingChannelException -> error.code
+            is IllegalArgumentException -> "INVALID_ARGUMENT"
+            else -> "RECORDINGS_UNAVAILABLE"
+        }
+        try {
+            result.error(code, error.message ?: "录音目录操作失败", null)
+        } catch (_: Exception) {
+            // Activity 已销毁时结果通道不可用；错误已由原生状态与墓碑持久化保留。
+        }
+    }
+
+    private fun modelPlatformError(result: MethodChannel.Result, error: Throwable, fallback: String) {
+        val code = (error as? ModelOperationException)?.code ?: fallback
+        try {
+            result.error(code, error.message ?: "模型操作失败", models.status())
+        } catch (_: Exception) {
+        }
+    }
+
     private fun requestMicrophone(result: MethodChannel.Result) {
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
             result.success(mapOf("granted" to true, "permanentlyDenied" to false)); return
@@ -234,6 +355,9 @@ class MainActivity : FlutterActivity() {
             RecordingBridge.cancelPending(id, "ACTIVITY_DESTROYED", "录音页面已重建，请重新获取录音状态")
         }
         commandResults.clear()
+        if (::exports.isInitialized) exports.dispose()
+        if (::mediaExporter.isInitialized) mediaExporter.close()
+        if (::recordings.isInitialized) recordings.dispose()
         if (::rerecognition.isInitialized) rerecognition.close()
         if (::models.isInitialized) models.releaseClient()
         super.onDestroy()

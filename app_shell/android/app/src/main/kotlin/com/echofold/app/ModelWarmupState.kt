@@ -25,6 +25,14 @@ internal class ModelWarmupState {
     var phase: Phase = Phase.Idle(null)
         private set
 
+    /** 已加载完成的安装；没有就绪权重时为 `null`。 */
+    fun readyInstallationId(): String? = (phase as? Phase.Ready)?.installationId
+
+    val isLoading: Boolean get() = phase is Phase.Loading
+
+    /** 当前失败阶段；可查询原因，不代表可用性。 */
+    fun failure(): Phase.Failed? = phase as? Phase.Failed
+
     fun markIdle(message: String?) {
         phase = Phase.Idle(message)
     }

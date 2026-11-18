@@ -30,8 +30,9 @@ import java.util.zip.ZipOutputStream
 /** 固定 SenseVoiceSmall INT8、Silero VAD 与 ERes2Net 本地模型包。 */
 internal class BuiltinLocalSpeechBundle private constructor(private val context: Context) : java.io.Closeable {
     private val root = File(context.filesDir, "asr")
+    private val indexStore = FileModelIndexStore(File(root, "echofold-model-index.json"))
     val repository = ModelRepository(
-        FileModelIndexStore(File(root, "echofold-model-index.json")),
+        indexStore,
         ModelLeaseManager(FileLeaseStore(File(root, "echofold-model-leases.json"))),
     )
     private val installer = ModelInstaller(root, JdkHttpRangeClient(), android.os.Build.SUPPORTED_ABIS.first(), RUNTIME_VERSION)
@@ -45,7 +46,16 @@ internal class BuiltinLocalSpeechBundle private constructor(private val context:
     private var clients = 0
     private var closed = false
     private var rebuildReason = "initial"
+    private var runtimeGeneration = 0
+    private val recoveredLeases = java.util.concurrent.atomic.AtomicBoolean(false)
     private val warmup = ModelWarmupState()
+    private val lifecycle = ModelLifecycle(
+        repository, indexStore, warmup, MODEL_ID, MODEL_VERSION,
+        { ModelLifecycle.RuntimeView(runtimeInstallationId, runtimeGeneration, rebuildReason) },
+        { activeSessions },
+        { reason -> invalidateEngine(reason) },
+        { warmupAsync() },
+    )
     private val warmupExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { task ->
         Thread(task, "echofold-model-warmup").apply { isDaemon = true }
     }
@@ -58,23 +68,29 @@ internal class BuiltinLocalSpeechBundle private constructor(private val context:
             "modelId" to selected?.manifest?.modelId,
             "version" to selected?.manifest?.version,
             "source" to selected?.source?.name,
-            "models" to repository.list().map { model ->
-                mapOf("installationId" to model.installationId, "modelId" to model.modelId,
-                    "version" to model.modelVersion, "source" to model.source.name,
-                    "selected" to (model.installationId == selected?.installationId),
-                    "state" to model.state.name,
-                    "compatible" to (model.modelId == MODEL_ID && model.modelVersion == MODEL_VERSION))
-            },
+            "models" to repository.list().map { model -> lifecycle.modelEntry(model, selected) },
             "runtimeVersion" to RUNTIME_VERSION,
-            "warmState" to (warmup.toStatusMap() + ("rebuildReason" to rebuildReason)),
+            "warmState" to (warmup.toStatusMap() + ("rebuildReason" to rebuildReason) + ("generation" to runtimeGeneration)),
             "license" to LICENSE,
             "licenseUrls" to LICENSE_URLS,
             "bundleFiles" to FILES.keys.toList(),
             "bundleManifest" to FILES.map { (name, file) -> mapOf("file" to name, "size" to file.size, "sha256" to file.sha256) },
             "modelSources" to SOURCES,
             "message" to if (selected == null) "请导入 SenseVoiceSmall INT8 + Silero VAD + ERes2Net 新模型包；旧 X-ASR 文件保留，但不用于本路线。仍可仅录音。" else "SenseVoiceSmall INT8 本地模型包已安装；分人效果须真机验收。",
-        )
+        ) + lifecycle.readiness(selected)
     }
+
+    /** 删除安装：选中/租用中先 pending-delete，零引用后物理清理。 */
+    @Synchronized
+    fun deleteInstallation(installationId: String): Map<String, Any?> = lifecycle.delete(installationId)
+
+    /** 回滚到上一个兼容安装并预热；活动会话期间拒绝。 */
+    @Synchronized
+    fun rollback(installationId: String?): com.echofold.asr.repository.InstalledModel = lifecycle.rollback(installationId)
+
+    /** 重建运行时并重新预热当前选择；失败原因可经 status() 查询。 */
+    @Synchronized
+    fun retryWarmup(): Map<String, Any?> = lifecycle.retryWarmup()
 
     fun resolveModel(installationId: String): ModelRef {
         val selected = repository.find(installationId) ?: throw AsrEngineException("固定模型安装不存在")
@@ -96,6 +112,7 @@ internal class BuiltinLocalSpeechBundle private constructor(private val context:
             runtime = created
             runtimeInstallationId = model.installationId
             runtimeLeaseId = lease.leaseId
+            runtimeGeneration++
             return created
         } catch (error: Throwable) {
             repository.releaseLease(lease.leaseId)
@@ -156,6 +173,12 @@ internal class BuiltinLocalSpeechBundle private constructor(private val context:
 
     fun warmupAsync() {
         warmupExecutor.execute {
+            try {
+                recoverLeasesOnce()
+            } catch (error: Throwable) {
+                warmup.markFailed(null, "模型租约恢复失败：${error.message ?: error.javaClass.simpleName}")
+                return@execute
+            }
             val selected = repository.current()?.takeIf { it.modelId == MODEL_ID && it.modelVersion == MODEL_VERSION }
             if (selected == null) { warmup.markIdle("请导入新的本地语音模型包"); return@execute }
             warmup.markLoading(selected.installationId)
@@ -173,6 +196,22 @@ internal class BuiltinLocalSpeechBundle private constructor(private val context:
             } catch (error: Throwable) {
                 warmup.markFailed(selected.installationId, error.message ?: error.javaClass.simpleName)
             }
+        }
+    }
+
+    /**
+     * 进程重启后释放上一进程遗留的租约并收敛 pending-delete。
+     *
+     * 录音会话不跨进程存活，因此重启时没有任何租约仍有效；有活动会话时绝不释放，等它们结束后
+     * 下一次预热再执行。损坏的索引/租约文件向上抛，由预热状态真实暴露而不是静默当成空。
+     */
+    private fun recoverLeasesOnce() {
+        if (recoveredLeases.get()) return
+        synchronized(this) {
+            if (clients == 0 && activeSessions == 0) return
+            if (activeSessions > 0) return
+            check(recoveredLeases.compareAndSet(false, true)) { "模型租约恢复重复执行" }
+            repository.recover(emptySet())
         }
     }
 

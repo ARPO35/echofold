@@ -65,6 +65,10 @@ dependencies {
     implementation(project(":capture_android"))
     implementation(project(":asr_android"))
     implementation(files("libs/sherpa-onnx-1.13.6.aar"))
+    // 会话音频合并只走 Media3 Transformer 转封装/重编码，不私写 MP4 拼包器。
+    // 版本与 app 模块同版固定：升级时两行一起改，避免混用不同 media3 API。
+    implementation("androidx.media3:media3-transformer:1.9.3")
+    implementation("androidx.media3:media3-common:1.9.3")
 
     testImplementation(libs.junit.jupiter)
     testRuntimeOnly(libs.junit.platform.launcher)

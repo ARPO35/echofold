@@ -119,6 +119,8 @@ class RecordingForegroundService : Service() {
                 chunks = FileChunkRepository(File(root, "chunks.json"))
                 val sid = requestedSession
                 check(sessions.find(sid) == null) { "会话身份已存在，禁止覆写" }
+                // 与删除/导出共用同一进程内闸门；录音期间同一会话不得被删除或导出。
+                SessionAccess.beginRecording(sid)
                 val now = System.currentTimeMillis()
                 var publisher: SessionAsrEventPublisher? = null
                 if (!requestedOnlyRecording) SessionAsrRegistry.events.requireReadyForSession()
@@ -177,7 +179,7 @@ class RecordingForegroundService : Service() {
             }
             persist()
             if (result.accepted && result.status == SessionStatus.IDLE) {
-                sessionId = null
+                clearSessionAccess()
                 onlyRecording = true
             }
             publish()
@@ -200,7 +202,8 @@ class RecordingForegroundService : Service() {
                     releaseAsrBinding(error)
                     controller.reportStartupFailure()
                     try { persist() } catch (persistError: Exception) { error.addSuppressed(persistError) }
-                    sessionId = null
+                    (sessionId ?: requestedSession)?.let { SessionAccess.endRecording(it) }
+                    clearSessionAccess()
                     capturedMs = 0L
                     onlyRecording = true
                     errorCode = "PIPELINE_UNAVAILABLE"
@@ -242,6 +245,13 @@ class RecordingForegroundService : Service() {
     private fun persist() {
         val sid = sessionId ?: return
         if (::sessions.isInitialized) sessions.updateState(sid, controller.status, controller.dispatchState)
+    }
+
+    /** 释放录音闸门登记；只清除当前会话，不触碰其他会话的读租约。 */
+    private fun clearSessionAccess() {
+        val current = sessionId ?: return
+        sessionId = null
+        SessionAccess.endRecording(current)
     }
 
     private fun publish() {
@@ -316,7 +326,7 @@ class RecordingForegroundService : Service() {
             finally {
                 try { releaseAsrBinding() } catch (error: Exception) { fail(error) }
                 if (controller.status == SessionStatus.IDLE) {
-                    sessionId = null
+                    clearSessionAccess()
                     onlyRecording = true
                 }
                 publish()

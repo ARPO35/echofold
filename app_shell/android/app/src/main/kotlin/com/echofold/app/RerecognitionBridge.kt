@@ -43,6 +43,10 @@ internal class RerecognitionBridge(
         { task -> Thread(task, "echofold-rerecognition").apply { isDaemon = true } },
     )
 
+    /** 该会话是否仍有重识别任务在读取音频；删除/导出前用它避免与解码并发。 */
+    fun hasActiveTask(sessionId: String): Boolean =
+        synchronized(lock) { pending.keys.any { it.first == sessionId } }
+
     fun handle(call: MethodCall, result: MethodChannel.Result): Boolean {
         if (call.method != "model.rerecognize" && call.method != "model.cancelRerecognition") return false
         try {
