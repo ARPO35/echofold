@@ -527,54 +527,7 @@ class _TranscriptReaderState extends State<TranscriptReader> {
         return '⟳';
       default:
         return '';
-  List<Widget> _statusRows(TranscriptFlow flow, ThemeData theme) {
-    final List<Widget> rows = <Widget>[];
-    final contract.TranscriptReaderController controller = _controller;
-    for (final contract.SegmentView segment in flow.segments) {
-      final String id = segment.segment.id;
-      if (segment.rerecognizing) {
-        rows.add(Padding(
-          key: ValueKey<String>('reading-progress-$id'),
-          padding: const EdgeInsets.only(top: 6),
-          child: const LinearProgressIndicator(),
-        ));
-      }
-      final contract.AppFailure? failure = segment.rerecognitionFailure;
-      if (failure != null) {
-        rows.add(Padding(
-          padding: const EdgeInsets.only(top: 6),
-          child: Text(
-            '重新识别失败：${failure.message}（${failure.code}）',
-            key: ValueKey<String>('reading-rerecognition-failure-$id'),
-            style: theme.textTheme.bodySmall
-                ?.copyWith(color: theme.colorScheme.error),
-          ),
-        ));
-      }
-      if (segment.processingFailed && controller is contract.EchoAppController) {
-        final contract.EchoAppController app = controller;
-        rows.add(Padding(
-          padding: const EdgeInsets.only(top: 6),
-          child: Row(
-            children: <Widget>[
-              Icon(Icons.error_outline,
-                  size: 16, color: theme.colorScheme.onSurfaceVariant),
-              const SizedBox(width: 6),
-              Expanded(
-                child: Text('处理失败，仍保留原始文字',
-                    style: theme.textTheme.bodySmall),
-              ),
-              TextButton(
-                key: ValueKey<String>('segment-retry-processing-$id'),
-                onPressed: () => unawaited(app.retryProcessing(id)),
-                child: const Text('重试'),
-              ),
-            ],
-          ),
-        ));
-      }
     }
-    return rows;
   }
 
   Widget _buildFlow(BuildContext context, TranscriptFlow flow) {

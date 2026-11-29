@@ -96,7 +96,8 @@ List<TranscriptFlow> groupTranscriptFlows(List<contract.SegmentView> segments) {
     // 分隔空格计入长度上限，保证拆分后正文长度仍不超过上限。
     if (current.isNotEmpty &&
         (_startsNewFlow(current.last, segment) ||
-            buffer.length + segment.visibleText.length > transcriptFlowMaxUnits)) {
+            buffer.length + 1 + segment.visibleText.length >
+                transcriptFlowMaxUnits)) {
       flush();
     }
     if (current.isNotEmpty) {
