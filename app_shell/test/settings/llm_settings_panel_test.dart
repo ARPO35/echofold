@@ -60,7 +60,13 @@ void main() {
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
     await tester.pumpWidget(
-      MaterialApp(home: Scaffold(body: LlmSettingsPanel(settings: settings))),
+      MaterialApp(
+        home: Scaffold(
+          body: SingleChildScrollView(
+            child: LlmSettingsPanel(settings: settings),
+          ),
+        ),
+      ),
     );
     await tester.pumpAndSettle();
   }
@@ -122,6 +128,7 @@ void main() {
       find.byKey(const Key('llm-threshold-l1-chars')),
       '51',
     );
+    await tester.ensureVisible(find.byKey(const Key('llm-save')));
     await tester.tap(find.byKey(const Key('llm-save')));
     await tester.pumpAndSettle();
 
@@ -141,6 +148,7 @@ void main() {
     await tester.enterText(find.byKey(const Key('llm-base-url')), 'https://api.test/v1');
     await tester.enterText(find.byKey(const Key('llm-api-key')), 'k1');
     await tester.enterText(find.byKey(const Key('llm-threshold-l1-chars')), '0');
+    await tester.ensureVisible(find.byKey(const Key('llm-save')));
     await tester.tap(find.byKey(const Key('llm-save')));
     await tester.pumpAndSettle();
 
@@ -155,6 +163,7 @@ void main() {
 
     await tester.enterText(find.byKey(const Key('llm-base-url')), 'http://api.test/v1');
     await tester.enterText(find.byKey(const Key('llm-api-key')), 'k1');
+    await tester.ensureVisible(find.byKey(const Key('llm-save')));
     await tester.tap(find.byKey(const Key('llm-save')));
     await tester.pumpAndSettle();
 
@@ -184,6 +193,21 @@ void main() {
     );
   });
 
+  testWidgets('配置不完整时列出缺失项，完整后显示已生效', (WidgetTester tester) async {
+    await mount(tester);
+    final Text before =
+        tester.widget<Text>(find.byKey(const Key('llm-effective-status')));
+    expect(before.data, contains('AI 处理未生效'));
+    expect(before.data, contains('未启用分层 LLM 处理'));
+    expect(before.data, contains('未保存 API Key'));
+
+    await seedIdentity();
+    await tester.pumpAndSettle();
+    final Text after =
+        tester.widget<Text>(find.byKey(const Key('llm-effective-status')));
+    expect(after.data, contains('AI 处理已生效'));
+  });
+
   testWidgets('更换主机后撤销文字离机同意', (WidgetTester tester) async {
     await seedIdentity();
     await mount(tester);
@@ -201,6 +225,7 @@ void main() {
         tester.widget<CheckboxListTile>(find.byKey(const Key('llm-consent')));
     expect(consentAfter.value, isFalse);
 
+    await tester.ensureVisible(find.byKey(const Key('llm-save')));
     await tester.tap(find.byKey(const Key('llm-save')));
     await tester.pumpAndSettle();
     expect(settings.state.value.baseUrl, 'https://b.test/v1');

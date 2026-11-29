@@ -205,9 +205,12 @@ class _LlmSettingsPanelState extends State<LlmSettingsPanel> {
       valueListenable: widget.settings.state,
       builder: (BuildContext context, ByokUiState state, Widget? _) {
         final List<DropdownMenuItem<String>> roleItems = _roleItems(state);
-        return ListView(
+        // 不自带滚动：由宿主页面统一滚动，避免嵌套一个固定高度的 ListView。
+        return Padding(
           padding: const EdgeInsets.all(16),
-          children: <Widget>[
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
             Text('LLM', style: theme.textTheme.titleMedium),
             const SizedBox(height: 8),
             SwitchListTile(
@@ -374,9 +377,43 @@ class _LlmSettingsPanelState extends State<LlmSettingsPanel> {
               onPressed: _saving ? null : _save,
               child: Text(_saving ? '保存中…' : '保存'),
             ),
-          ],
+            const SizedBox(height: 12),
+            _effectiveStatus(theme, state),
+            ],
+          ),
         );
       },
+    );
+  }
+
+  /// 生效状态与缺失项：配置不完整时调度器静默不发请求，这里把原因显式列出。
+  Widget _effectiveStatus(ThemeData theme, ByokUiState state) {
+    final List<String> missing = <String>[
+      if (!state.enabled) '未启用分层 LLM 处理',
+      if (state.baseUrl.isEmpty) '未填写 Base URL',
+      if (!state.hasKey) '未保存 API Key',
+      if (!state.hostConsentGranted) '未勾选离机发送同意',
+      if ((state.correctionModel ?? '').isEmpty &&
+          (state.foldingModel ?? '').isEmpty)
+        '未选择矫正或折叠模型',
+    ];
+    final String text;
+    if (missing.isNotEmpty) {
+      text = 'AI 处理未生效：${missing.join('；')}。保存后才会开始请求。';
+    } else if ((state.correctionModel ?? '').isEmpty) {
+      text = 'AI 处理已生效，但未配置矫正模型：折叠与标题依赖矫正结果，'
+          '只配折叠模型时不会有任何请求。';
+    } else {
+      text = 'AI 处理已生效：转写攒批超过阈值后自动请求，结果出现在阅读页。';
+    }
+    return Text(
+      text,
+      key: const Key('llm-effective-status'),
+      style: theme.textTheme.bodySmall?.copyWith(
+        color: missing.isEmpty
+            ? theme.colorScheme.primary
+            : theme.colorScheme.error,
+      ),
     );
   }
 
