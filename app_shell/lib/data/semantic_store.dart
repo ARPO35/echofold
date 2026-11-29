@@ -449,25 +449,54 @@ final class SemanticStore {
   }
 
   /// 已排队/在跑，或有源未变的终态失败（等待显式重试）时，该输入不再重复安排。
+  ///
+  /// 标题任务覆盖整批 L1 来源，仍按整批 [matchesSources] 比较；其他层的任务可能
+  /// 分组覆盖多个段，[job.sourceVersions] 含整组输入来源，不能拿单个输入的核心
+  /// 来源去整批匹配。改为逐段对齐：任务里同 segmentId 的输入来源必须完全相等，
+  /// 且来源集尾部的身份依赖仍是当前说话人版本。
   bool _blockedByJobs(
     SemanticSnapshot snapshot,
     ProcessingStage stage,
     List<SourceVersionRef> core,
     List<SemanticInput> inputs,
   ) {
-    final Set<String> segments =
-        inputs.map((SemanticInput input) => input.segmentId).toSet();
     for (final SemanticJobRecord job in snapshot.jobs) {
       if (job.layer != stage.persistedLayer) continue;
-      if (!job.inputs.any((SemanticInput input) => segments.contains(input.segmentId))) {
-        continue;
-      }
-      if (!matchesSources(job.sourceVersions, core, snapshot.speakerVersions)) {
-        continue;
+      if (stage == ProcessingStage.title) {
+        if (!matchesSources(job.sourceVersions, core, snapshot.speakerVersions)) {
+          continue;
+        }
+      } else {
+        bool sameSources = true;
+        for (final SemanticInput input in inputs) {
+          final SemanticInput? stored = _jobInputOf(job, input.segmentId);
+          if (stored == null || stored.source != input.source) {
+            sameSources = false;
+            break;
+          }
+        }
+        if (!sameSources) continue;
+        bool sameIdentity = true;
+        for (final SourceVersionRef dependency
+            in job.sourceVersions.skip(job.inputs.length)) {
+          if (snapshot.speakerVersions[dependency.sourceId] != dependency.versionId) {
+            sameIdentity = false;
+            break;
+          }
+        }
+        if (!sameIdentity) continue;
       }
       if (job.isActive || job.isFailed) return true;
     }
     return false;
+  }
+
+  /// 任务内覆盖 [segmentId] 的输入；分组任务按段对齐时使用。
+  SemanticInput? _jobInputOf(SemanticJobRecord job, String segmentId) {
+    for (final SemanticInput input in job.inputs) {
+      if (input.segmentId == segmentId) return input;
+    }
+    return null;
   }
 
   bool _inputsStillCurrent(SemanticSnapshot snapshot, SemanticBatch batch) {

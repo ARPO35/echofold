@@ -475,6 +475,36 @@ void main() {
     expect((await store.claimNext())!.idempotencyKey, 'fail-1');
   });
 
+  test('分组 L1 任务的多个输入各自被阻塞，失败后仍不重复安排', () async {
+    await transcript.append(finalEvent(seq: 1, finalId: 'f1', text: '第一段。'));
+    await transcript.append(finalEvent(seq: 2, finalId: 'f2', text: '第二段。', start: 1000, end: 2000));
+    final List<SemanticInput> inputs = await store.pending('s', ProcessingStage.l1);
+    expect(inputs.map((SemanticInput input) => input.segmentId).toList(), <String>['f1', 'f2']);
+
+    // 真机分组批：一个任务覆盖两个输入，来源集顺序为 f1、f2。
+    await store.enqueue(batchFor(ProcessingStage.l1, inputs, key: 'grouped'));
+    expect(
+      await store.pending('s', ProcessingStage.l1),
+      isEmpty,
+      reason: '排队中的分组任务必须阻塞组内每个输入',
+    );
+
+    final SemanticBatch claimed = (await store.claimNext())!;
+    expect(claimed.idempotencyKey, 'grouped');
+    expect(
+      await store.pending('s', ProcessingStage.l1),
+      isEmpty,
+      reason: '运行中的分组任务仍须阻塞组内每个输入',
+    );
+
+    await store.fail(claimed, 'HTTP_503');
+    expect(
+      await store.pending('s', ProcessingStage.l1),
+      isEmpty,
+      reason: '终态失败等待显式重试，不得重新排空',
+    );
+  });
+
   test('recoverJobs 把未提交的 RUNNING 还原为 QUEUED', () async {
     await transcript.append(finalEvent(seq: 1, finalId: 'f1'));
     final List<SemanticInput> inputs = await store.pending('s', ProcessingStage.l1);
