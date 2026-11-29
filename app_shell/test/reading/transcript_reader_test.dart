@@ -85,8 +85,8 @@ void main() {
     ]);
     await tester.pump();
 
-    const String full = 'SQLite数据库';
-    // 同一流直接拼接，不补空格，也不按 FINAL 断行。
+    const String full = 'SQLite数据 库';
+    // 同一流以单个空格分隔，不按 FINAL 断行。
     expect(_plain(_flowText(tester, 'a')), full);
     expect(find.byKey(const ValueKey<String>('reading-flow-a')), findsOneWidget);
     expect(find.byKey(const ValueKey<String>('reading-flow-b')), findsNothing);
@@ -154,7 +154,7 @@ void main() {
       layers['b']!.view('b'),
     ]);
     await tester.pumpWidget(_app(controller, reduceMotion: true));
-    expect(_plain(_flowText(tester, 'a')), 'SQLite数据库');
+    expect(_plain(_flowText(tester, 'a')), 'SQLite数据 库');
     final RenderParagraph paragraph = tester.renderObject<RenderParagraph>(
       find.descendant(
         of: find.byKey(const ValueKey<String>('reading-flow-text-a')),
@@ -163,7 +163,8 @@ void main() {
     );
     final Offset target = paragraph.localToGlobal(
       paragraph.getOffsetForCaret(
-        const TextPosition(offset: 8),
+        // 后一段正文首字符：前一段 8 个单元 + 1 个分隔空格。
+        const TextPosition(offset: 9),
         Rect.zero,
       ),
     );
@@ -329,12 +330,12 @@ void main() {
       textSegment(id: 'b', text: '库', startMs: 1000, endMs: 2000),
     ]);
     await tester.pump();
-    expect(_shown(_flowText(tester, 'a')), 'SQLite数据库');
+    expect(_shown(_flowText(tester, 'a')), 'SQLite数据 库');
 
     await tester.pumpWidget(_app(controller));
-    expect(_shown(_flowText(tester, 'a')), 'SQLite数据库');
+    expect(_shown(_flowText(tester, 'a')), 'SQLite数据 库');
     await tester.pump(const Duration(milliseconds: 24));
-    expect(_shown(_flowText(tester, 'a')), 'SQLite数据库');
+    expect(_shown(_flowText(tester, 'a')), 'SQLite数据 库');
   });
 
   testWidgets('减少动态效果直接完整', (tester) async {
@@ -419,8 +420,8 @@ void main() {
       );
     }
 
-    // '甲' + '乙' 之后就是 c 的起点。
-    final double before = caretAt(2).dy;
+    // '甲' + ' ' + '乙' + ' ' 之后就是 c 的起点。
+    final double before = caretAt(4).dy;
 
     controller.publish(segments: <SegmentView>[
       textSegment(id: 'a', text: '甲' * 200),
@@ -429,7 +430,7 @@ void main() {
     ]);
     await tester.pumpAndSettle();
     // 上方文字变长后，可见的 c 行仍停在原位置。
-    expect((caretAt(201).dy - before).abs(), lessThan(1.0));
+    expect((caretAt(203).dy - before).abs(), lessThan(1.0));
   });
 
   testWidgets('自由阅读时背景追加不抢阅读位置', (tester) async {
