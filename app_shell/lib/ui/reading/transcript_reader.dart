@@ -1,7 +1,7 @@
 /// 实时阅读流：连续排版与逐层折叠。
 ///
-/// - 同一流内相邻段直接拼接文字，不补空格也不加换行；可见层级、
-///   折叠状态、未恢复 GAP 与原文显式断行处开新流。GAP 单独居中一行。
+/// - 同一流内相邻正文段以单个空格分隔拼接；可见层级、折叠状态、未恢复 GAP
+///   与原文显式断行处开新流。GAP 单独居中一行。失败提示行内加粗紧跟该段正文。
 /// - Partial 是唯一可替换的尾部；FINAL 到达即完整显示，无字素渐显。
 /// - 自由阅读下新内容不抢位置，用首个可见段的文字锚点补偿布局变化。
 library;
@@ -160,7 +160,13 @@ class _TranscriptReaderState extends State<TranscriptReader> {
           before.visibleText != after.visibleText ||
           before.visibleLayer != after.visibleLayer ||
           before.isFolded != after.isFolded ||
-          before.manualExpanded != after.manualExpanded) {
+          before.manualExpanded != after.manualExpanded ||
+          before.processingFailed != after.processingFailed ||
+          before.rerecognizing != after.rerecognizing ||
+          before.rerecognitionFailure?.code !=
+              after.rerecognitionFailure?.code ||
+          before.rerecognitionFailure?.message !=
+              after.rerecognitionFailure?.message) {
         return false;
       }
     }
@@ -484,13 +490,43 @@ class _TranscriptReaderState extends State<TranscriptReader> {
     }
   }
 
+  /// 失败标记颜色；行内加粗，不参与段起点偏移计算。
+  static const Color _failureColor = Color(0xFFFF5252);
+
   List<InlineSpan> _spans(TranscriptFlow flow) {
-    return <InlineSpan>[
-      for (final contract.SegmentView segment in flow.segments)
-        TextSpan(text: segment.visibleText),
-    ];
+    final List<InlineSpan> spans = <InlineSpan>[];
+    for (int index = 0; index < flow.segments.length; index++) {
+      final contract.SegmentView segment = flow.segments[index];
+      if (index > 0) {
+        // 与 TranscriptFlow.text 的分隔空格保持一致。
+        spans.add(const TextSpan(text: ' '));
+      }
+      spans.add(TextSpan(text: segment.visibleText));
+      final String symbol = _failureSymbol(flow.failures[segment.segment.id]);
+      if (symbol.isNotEmpty) {
+        spans.add(TextSpan(
+          text: symbol,
+          style: const TextStyle(
+            fontWeight: FontWeight.bold,
+            color: _failureColor,
+          ),
+        ));
+      }
+    }
+    return spans;
   }
 
+  /// 失败标记：0 处理失败、1 重新识别失败、2 重新识别中。
+  String _failureSymbol(int? code) {
+    switch (code) {
+      case 0:
+        return '⚠';
+      case 1:
+        return '⟳⚠';
+      case 2:
+        return '⟳';
+      default:
+        return '';
   List<Widget> _statusRows(TranscriptFlow flow, ThemeData theme) {
     final List<Widget> rows = <Widget>[];
     final contract.TranscriptReaderController controller = _controller;
@@ -588,7 +624,6 @@ class _TranscriptReaderState extends State<TranscriptReader> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
           hit,
-          ..._statusRows(flow, theme),
         ],
       ),
     );

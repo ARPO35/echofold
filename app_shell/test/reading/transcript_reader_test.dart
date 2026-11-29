@@ -96,6 +96,52 @@ void main() {
     expect(_shown(_flowText(tester, 'a')), full);
   });
 
+  testWidgets('失败提示行内加粗紧跟正文，不再独占一行', (tester) async {
+    final controller = FakeReaderController();
+    addTearDown(controller.dispose);
+    controller.publish(sessionId: 's', segments: <SegmentView>[
+      textSegment(id: 'a', text: '甲', processingFailed: true),
+      textSegment(
+        id: 'b',
+        text: '乙',
+        startMs: 1000,
+        endMs: 2000,
+        rerecognitionFailure: const AppFailure(code: 'asr', message: '失败'),
+      ),
+      textSegment(id: 'c', text: '丙', startMs: 2000, endMs: 3000, rerecognizing: true),
+    ]);
+    await tester.pumpWidget(_app(controller, reduceMotion: true));
+
+    final RichText rich = _flowText(tester, 'a');
+    expect(_plain(rich), '甲⚠ 乙⟳⚠ 丙⟳');
+    final List<TextSpan> marks = <TextSpan>[];
+    rich.text.visitChildren((InlineSpan span) {
+      if (span is TextSpan && span.style?.fontWeight == FontWeight.bold) {
+        marks.add(span);
+      }
+      return true;
+    });
+    expect(
+      marks.map((TextSpan span) => span.text).toList(),
+      <String>['⚠', '⟳⚠', '⟳'],
+    );
+    expect(marks.first.style?.color, const Color(0xFFFF5252));
+    // 正文与标记同段连排，不产生独立失败行、重试按钮或进度条。
+    expect(
+      find.byKey(const ValueKey<String>('reading-rerecognition-failure-b')),
+      findsNothing,
+    );
+    expect(
+      find.byKey(const ValueKey<String>('segment-retry-processing-a')),
+      findsNothing,
+    );
+    expect(
+      find.byKey(const ValueKey<String>('reading-progress-c')),
+      findsNothing,
+    );
+    expect(find.byType(LinearProgressIndicator), findsNothing);
+  });
+
   testWidgets('点击按命中文字偏移选择段', (tester) async {
     final Map<String, FakeLayer> layers = <String, FakeLayer>{
       'a': FakeLayer(l1: 'SQLite数据'),

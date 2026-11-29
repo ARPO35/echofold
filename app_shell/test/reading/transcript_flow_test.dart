@@ -9,19 +9,21 @@ import 'package:flutter_test/flutter_test.dart';
 import 'reading_fakes.dart';
 
 void main() {
-  test('同说话人相邻段直接拼接，文字偏移可定位段', () {
+  test('同说话人相邻段以单个空格分隔，文字偏移可定位段', () {
     final List<TranscriptFlow> flows = groupTranscriptFlows(<SegmentView>[
       textSegment(id: 'a', text: 'SQLite数据'),
       textSegment(id: 'b', text: '库', startMs: 1000, endMs: 2000),
     ]);
     expect(flows.length, 1);
     final TranscriptFlow flow = flows.single;
-    expect(flow.text, 'SQLite数据库');
+    expect(flow.text, 'SQLite数据 库');
     expect(flow.starts['a'], 0);
-    expect(flow.starts['b'], 'SQLite数据'.length);
+    expect(flow.starts['b'], 'SQLite数据'.length + 1);
     expect(flow.segmentIdAt(0), 'a');
     expect(flow.segmentIdAt('SQLite数据'.length - 1), 'a');
-    expect(flow.segmentIdAt('SQLite数据'.length), 'b');
+    // 分隔空格归前一段，空格之后才命中后一段。
+    expect(flow.segmentIdAt('SQLite数据'.length), 'a');
+    expect(flow.segmentIdAt(flow.starts['b']!), 'b');
     expect(flow.segmentIdAt(999), 'b');
   });
 
@@ -57,9 +59,19 @@ void main() {
     expect(flows.length, greaterThan(1));
     for (final TranscriptFlow flow in flows) {
       expect(flow.text.length, lessThanOrEqualTo(transcriptFlowMaxUnits));
+      // 流内以单个空格分隔，分词后与原文一致。
+      expect(
+        flow.text,
+        flow.segments
+            .map((SegmentView segment) => segment.visibleText)
+            .join(' '),
+      );
     }
     expect(
-      flows.map((TranscriptFlow flow) => flow.text).join(),
+      flows
+          .expand((TranscriptFlow flow) => flow.segments)
+          .map((SegmentView segment) => segment.visibleText)
+          .join(),
       segments.map((SegmentView segment) => segment.visibleText).join(),
     );
   });
@@ -92,7 +104,35 @@ void main() {
         textSegment(id: 'empty', text: ''),
         textSegment(id: 'b', text: '乙'),
       ]).single.text,
-      '甲乙',
+      '甲 乙',
     );
+  });
+
+  test('失败标记按段聚合，同段取最大优先级', () {
+    final List<TranscriptFlow> flows = groupTranscriptFlows(<SegmentView>[
+      textSegment(id: 'a', text: '甲', processingFailed: true),
+      textSegment(
+        id: 'b',
+        text: '乙',
+        startMs: 1000,
+        endMs: 2000,
+        rerecognitionFailure: const AppFailure(code: 'asr', message: '失败'),
+      ),
+      textSegment(id: 'c', text: '丙', startMs: 2000, endMs: 3000, rerecognizing: true),
+    ]);
+    final TranscriptFlow flow = flows.single;
+    expect(flow.hasAnyFailure, isTrue);
+    expect(flow.failures, <String, int>{'a': 0, 'b': 1, 'c': 2});
+
+    // 同一段落多个失败只保留最大码：重新识别中优先于处理失败。
+    final TranscriptFlow merged = groupTranscriptFlows(<SegmentView>[
+      textSegment(
+        id: 'a',
+        text: '甲',
+        processingFailed: true,
+        rerecognizing: true,
+      ),
+    ]).single;
+    expect(merged.failures, <String, int>{'a': 2});
   });
 }

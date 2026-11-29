@@ -1,7 +1,7 @@
 /// 连续排版的分流规则。
 ///
-/// 同一流内相邻段的 [contract.SegmentView.visibleText] 直接拼接，不补空格也不加
-/// 换行；可见层级、折叠状态、未恢复 GAP 与原文显式断行都会开始新的流。
+/// 同一流内相邻正文段以单个空格分隔拼接，不加换行；可见层级、折叠状态、
+/// 未恢复 GAP 与原文显式断行都会开始新的流。
 /// Partial 不进入流，作为可替换尾部单独渲染。
 library;
 
@@ -17,19 +17,25 @@ final class TranscriptFlow {
     required this.starts,
     required this.visibleLayer,
     required this.isGapMarker,
+    required this.failures,
   });
 
   /// 首段 ID；同时用于组件键与调试标签。
   final String id;
   final List<contract.SegmentView> segments;
 
-  /// 段文字直接拼接，不含任何分隔符。
+  /// 段文字以单个空格分隔拼接。
   final String text;
 
-  /// 段 ID → 在 [text] 中的 UTF-16 起点。
+  /// 段 ID → 在 [text] 中的 UTF-16 起点（分隔空格之后、正文首字符处）。
   final Map<String, int> starts;
+
+  /// 段 ID → 失败标记码：0 处理失败、1 重新识别失败、2 重新识别中。
+  final Map<String, int> failures;
   final SemanticLayer visibleLayer;
   final bool isGapMarker;
+
+  bool get hasAnyFailure => failures.isNotEmpty;
 
   contract.SegmentView get first => segments.first;
 
@@ -62,6 +68,7 @@ List<TranscriptFlow> groupTranscriptFlows(List<contract.SegmentView> segments) {
   final List<contract.SegmentView> current = <contract.SegmentView>[];
   final StringBuffer buffer = StringBuffer();
   final Map<String, int> starts = <String, int>{};
+  final Map<String, int> failures = <String, int>{};
 
   void flush() {
     if (current.isEmpty) {
@@ -72,32 +79,56 @@ List<TranscriptFlow> groupTranscriptFlows(List<contract.SegmentView> segments) {
       segments: List<contract.SegmentView>.unmodifiable(current),
       text: buffer.toString(),
       starts: Map<String, int>.unmodifiable(Map<String, int>.of(starts)),
+      failures: Map<String, int>.unmodifiable(Map<String, int>.of(failures)),
       visibleLayer: current.first.visibleLayer,
       isGapMarker: isGapMarker(current.first),
     ));
     current.clear();
     buffer.clear();
     starts.clear();
+    failures.clear();
   }
 
   for (final contract.SegmentView segment in segments) {
     if (segment.visibleText.isEmpty) {
       continue;
     }
+    // 分隔空格计入长度上限，保证拆分后正文长度仍不超过上限。
     if (current.isNotEmpty &&
         (_startsNewFlow(current.last, segment) ||
             buffer.length + segment.visibleText.length > transcriptFlowMaxUnits)) {
       flush();
     }
+    if (current.isNotEmpty) {
+      buffer.write(' ');
+    }
     starts[segment.segment.id] = buffer.length;
     buffer.write(segment.visibleText);
     current.add(segment);
+    final int? failure = _failureCode(segment);
+    if (failure != null) {
+      failures[segment.segment.id] = failure;
+    }
     if (isGapMarker(segment)) {
       flush();
     }
   }
   flush();
   return List<TranscriptFlow>.unmodifiable(flows);
+}
+
+/// 段内失败标记码：0 处理失败、1 重新识别失败、2 重新识别中；同段取最大者。
+int? _failureCode(contract.SegmentView segment) {
+  if (segment.rerecognizing) {
+    return 2;
+  }
+  if (segment.rerecognitionFailure != null) {
+    return 1;
+  }
+  if (segment.processingFailed) {
+    return 0;
+  }
+  return null;
 }
 
 bool _startsNewFlow(
