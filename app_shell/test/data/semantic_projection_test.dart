@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:drift/drift.dart' show QueryRow;
 import 'package:echofold_app/app/app_contract.dart';
 import 'package:echofold_app/data/echo_database.dart';
+import 'package:echofold_app/data/semantic_projection.dart';
 import 'package:echofold_app/data/semantic_store.dart';
 import 'package:echofold_app/data/transcript_store.dart';
 import 'package:echofold_app/domain/models.dart';
@@ -186,5 +187,154 @@ void main() {
     await subscription.cancel();
     expect(frames.last.single.visibleLayer, SemanticLayer.l1);
     expect(frames.last.single.visibleText, '校订文字。');
+  });
+
+  test('预建索引与全表扫描的段视图逐字段一致', () async {
+    final SemanticProjection projection = SemanticProjection(database);
+    Future<void> runStage(
+      ProcessingStage stage,
+      String key, {
+      bool commit = true,
+      bool fail = false,
+    }) async {
+      final List<SemanticInput> inputs = await store.pending('s', stage);
+      expect(inputs, isNotEmpty, reason: '阶段 $key 应有待处理输入');
+      await store.enqueue(SemanticBatch(
+        sessionId: 's',
+        layer: stage,
+        inputs: inputs,
+        model: 'm',
+        promptVersion: 'p',
+        idempotencyKey: key,
+        userInitiated: false,
+        endpointIdentity: 'https://api.example.com',
+      ));
+      final SemanticBatch claimed = (await store.claimNext())!;
+      if (fail) {
+        await store.fail(claimed, 'TIMEOUT');
+      } else if (commit) {
+        await store.commit(
+          claimed,
+          <SemanticOutput>[
+            for (int index = 0; index < inputs.length; index++)
+              SemanticOutput(
+                segmentId: inputs[index].segmentId,
+                text: '${stage.name}:${inputs[index].text}',
+                citations: stage == ProcessingStage.l1
+                    ? const <SemanticCitation>[]
+                    : <SemanticCitation>[
+                        SemanticCitation(sourceIndex: index, start: 0, end: 1),
+                      ],
+              ),
+          ],
+        );
+      }
+    }
+
+    for (int index = 1; index <= 4; index++) {
+      await transcript.append(
+        finalEvent(seq: index, finalId: 'f$index', text: '第$index段。', start: index * 1000, end: index * 1000 + 900),
+      );
+    }
+    await runStage(ProcessingStage.l1, 'l1-batch');
+    await runStage(ProcessingStage.l2, 'l2-batch');
+
+    // f1 重识别后 L1/L2 失效：新 L1 提交，L2 重新排队并停在处理中。
+    await transcript.saveRecognition(
+      segmentId: 'f1',
+      text: '第一段重识别。',
+      modelId: 'm',
+      modelVersion: '1',
+      start: 0,
+      end: 900,
+      createdAt: 2000,
+    );
+    await runStage(ProcessingStage.l1, 'l1-refix');
+    await runStage(ProcessingStage.l2, 'l2-refix', commit: false);
+
+    // f3 的 L1 任务失败，f4 的任务排队未领取。
+    await transcript.saveRecognition(
+      segmentId: 'f3',
+      text: '第三段重识别。',
+      modelId: 'm',
+      modelVersion: '1',
+      start: 3000,
+      end: 3900,
+      createdAt: 3000,
+    );
+    await runStage(ProcessingStage.l1, 'l1-fail', fail: true);
+    await transcript.saveRecognition(
+      segmentId: 'f4',
+      text: '第四段重识别。',
+      modelId: 'm',
+      modelVersion: '1',
+      start: 4000,
+      end: 4900,
+      createdAt: 4000,
+    );
+    final List<SemanticInput> queued = await store.pending('s', ProcessingStage.l1);
+    await store.enqueue(SemanticBatch(
+      sessionId: 's',
+      layer: ProcessingStage.l1,
+      inputs: queued,
+      model: 'm',
+      promptVersion: 'p',
+      idempotencyKey: 'l1-queued',
+      userInitiated: false,
+      endpointIdentity: 'https://api.example.com',
+    ));
+
+    final SemanticSnapshot snapshot = await projection.load('s');
+    expect(snapshot.chains.length, 4);
+    expect(snapshot.artifacts.length, greaterThan(snapshot.chains.length), reason: '同一段同层有多份产物');
+
+    // 按规格定义在测试侧独立建索引：产物按段+层、任务按输入覆盖段，保持原序。
+    final Map<String, Map<int, List<SemanticArtifactRecord>>> artifactsIndex =
+        <String, Map<int, List<SemanticArtifactRecord>>>{};
+    for (final SemanticArtifactRecord artifact in snapshot.artifacts) {
+      final String? segmentId = artifact.segmentId;
+      if (segmentId == null) continue;
+      final Map<int, List<SemanticArtifactRecord>> byLayer =
+          artifactsIndex[segmentId] ??= <int, List<SemanticArtifactRecord>>{};
+      (byLayer[artifact.layer] ??= <SemanticArtifactRecord>[]).add(artifact);
+    }
+    final Map<String, List<SemanticJobRecord>> jobsIndex = <String, List<SemanticJobRecord>>{};
+    for (final SemanticJobRecord job in snapshot.jobs) {
+      final Set<String> covered = <String>{};
+      for (final SemanticInput input in job.inputs) {
+        if (!covered.add(input.segmentId)) continue;
+        (jobsIndex[input.segmentId] ??= <SemanticJobRecord>[]).add(job);
+      }
+    }
+
+    final List<SegmentView> plain = projection.segmentViews(snapshot);
+    final List<SegmentView> indexed = projection.segmentViews(
+      snapshot,
+      artifactsIndex: artifactsIndex,
+      jobsIndex: jobsIndex,
+    );
+
+    expect(indexed.length, plain.length);
+    for (int index = 0; index < plain.length; index++) {
+      final SegmentView left = indexed[index];
+      final SegmentView right = plain[index];
+      expect(left.segment.id, right.segment.id);
+      expect(left.segment.ordinal, right.segment.ordinal);
+      expect(left.l0Text, right.l0Text);
+      expect(left.l1Text, right.l1Text);
+      expect(left.l2Text, right.l2Text);
+      expect(left.l3Text, right.l3Text);
+      expect(left.visibleText, right.visibleText);
+      expect(left.visibleLayer, right.visibleLayer);
+      expect(left.isFolded, right.isFolded);
+      expect(left.manualExpanded, right.manualExpanded);
+      expect(left.pendingProcessing, right.pendingProcessing);
+      expect(left.processingFailed, right.processingFailed);
+    }
+
+    // 样本确实覆盖处理中、失败与折叠态，回归才有意义。
+    expect(plain.where((SegmentView view) => view.pendingProcessing), isNotEmpty);
+    expect(plain.where((SegmentView view) => view.processingFailed), isNotEmpty);
+    expect(plain.where((SegmentView view) => view.isFolded), isNotEmpty);
   });
 }

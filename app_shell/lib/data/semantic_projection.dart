@@ -242,7 +242,11 @@ final class SemanticProjection {
 
   final EchoDatabase database;
 
-  Future<SemanticSnapshot> load(String sessionId) async {
+  Future<SemanticSnapshot> load(String sessionId) async =>
+      (await _loadWithIndexes(sessionId)).snapshot;
+
+  /// 一次读取同时产出快照与索引：阅读视图直接复用，避免二次建表。
+  Future<_LoadedProjection> _loadWithIndexes(String sessionId) async {
     final List<QueryRow> segmentRows = await database.customSelect(
       'SELECT id, session_id, ordinal, kind, source_final_ids, captured_start_ms, '
       'captured_end_ms, chunk_ids, gap_reason, default_version_id FROM segments '
@@ -329,6 +333,8 @@ final class SemanticProjection {
         ),
     ];
 
+    final _ProjectionIndexes indexes = _buildIndexes(artifacts, jobs);
+
     final List<SemanticChain> chains = <SemanticChain>[];
     for (final QueryRow row in segmentRows) {
       final TranscriptSegment segment = TranscriptSegment(
@@ -356,27 +362,49 @@ final class SemanticProjection {
           versions: versionsBySegment[segment.id] ?? const <_VersionRecord>[],
           finalTexts: finalTexts,
           artifacts: artifacts,
+          artifactsIndex: indexes.artifacts,
           speakerVersions: speakerVersions,
         ),
       );
     }
 
-    return SemanticSnapshot(
-      sessionId: sessionId,
-      chains: chains,
-      artifacts: artifacts,
-      jobs: jobs,
-      speakerVersions: speakerVersions,
+    return _LoadedProjection(
+      snapshot: SemanticSnapshot(
+        sessionId: sessionId,
+        chains: chains,
+        artifacts: artifacts,
+        jobs: jobs,
+        speakerVersions: speakerVersions,
+      ),
+      indexes: indexes,
     );
   }
 
   /// 阅读段投影；`manualExpanded` 由阅读控制器维护，投影固定为 false。
-  List<SegmentView> segmentViews(SemanticSnapshot snapshot) => <SegmentView>[
-        for (final SemanticChain chain in snapshot.chains) _segmentView(chain, snapshot),
-      ];
+  ///
+  /// 传入预建索引时不再全表扫描产物/任务；不传则就地建索引（行为一致）。
+  List<SegmentView> segmentViews(
+    SemanticSnapshot snapshot, {
+    Map<String, Map<int, List<SemanticArtifactRecord>>>? artifactsIndex,
+    Map<String, List<SemanticJobRecord>>? jobsIndex,
+  }) {
+    final _ProjectionIndexes indexes = artifactsIndex != null && jobsIndex != null
+        ? _ProjectionIndexes(artifacts: artifactsIndex, jobs: jobsIndex)
+        : _buildIndexes(snapshot.artifacts, snapshot.jobs);
+    return <SegmentView>[
+      for (final SemanticChain chain in snapshot.chains)
+        _segmentView(chain, snapshot, jobsIndex: indexes.jobs),
+    ];
+  }
 
-  Future<List<SegmentView>> segmentViewsFor(String sessionId) async =>
-      segmentViews(await load(sessionId));
+  Future<List<SegmentView>> segmentViewsFor(String sessionId) async {
+    final _LoadedProjection loaded = await _loadWithIndexes(sessionId);
+    return segmentViews(
+      loaded.snapshot,
+      artifactsIndex: loaded.indexes.artifacts,
+      jobsIndex: loaded.indexes.jobs,
+    );
+  }
 
   Stream<List<SegmentView>> watchSegmentViews(String sessionId) => watchQueries(
         () => segmentViewsFor(sessionId),
@@ -389,6 +417,7 @@ final class SemanticProjection {
     required Map<String, String> finalTexts,
     required List<SemanticArtifactRecord> artifacts,
     required Map<String, String> speakerVersions,
+    Map<String, Map<int, List<SemanticArtifactRecord>>>? artifactsIndex,
   }) {
     _VersionRecord? l0;
     for (final _VersionRecord version in versions) {
@@ -424,12 +453,22 @@ final class SemanticProjection {
         defaultVersion.layer == SemanticLayer.l1.level;
     final _VersionRecord? userL1 = userTookOver ? defaultVersion : null;
 
+    // 有索引时只看本段本层产物；无索引时保持全表扫描的旧行为。
+    final Map<int, List<SemanticArtifactRecord>> segmentArtifacts =
+        artifactsIndex?[segment.id] ?? const <int, List<SemanticArtifactRecord>>{};
+    final bool artifactsIndexed = artifactsIndex != null;
+    List<SemanticArtifactRecord> layerArtifacts(ProcessingStage stage) =>
+        artifactsIndexed
+            ? (segmentArtifacts[stage.persistedLayer] ??
+                const <SemanticArtifactRecord>[])
+            : artifacts;
+
     SemanticArtifactRecord? aiL1;
     SemanticArtifactRecord? aiL2;
     SemanticArtifactRecord? aiL3;
     if (l0Source != null && !userTookOver) {
       aiL1 = _latestReady(
-        artifacts,
+        layerArtifacts(ProcessingStage.l1),
         segment.id,
         ProcessingStage.l1,
         <SourceVersionRef>[l0Source],
@@ -453,7 +492,7 @@ final class SemanticProjection {
     final int? l1ReadyAt = userL1?.createdAtUtcMs ?? aiL1?.createdAtUtcMs;
     if (l1Source != null) {
       aiL2 = _latestReady(
-        artifacts,
+        layerArtifacts(ProcessingStage.l2),
         segment.id,
         ProcessingStage.l2,
         <SourceVersionRef>[l1Source],
@@ -469,7 +508,7 @@ final class SemanticProjection {
           );
     if (l2Source != null) {
       aiL3 = _latestReady(
-        artifacts,
+        layerArtifacts(ProcessingStage.l3),
         segment.id,
         ProcessingStage.l3,
         <SourceVersionRef>[l2Source],
@@ -515,7 +554,11 @@ final class SemanticProjection {
     return latest;
   }
 
-  SegmentView _segmentView(SemanticChain chain, SemanticSnapshot snapshot) {
+  SegmentView _segmentView(
+    SemanticChain chain,
+    SemanticSnapshot snapshot, {
+    Map<String, List<SemanticJobRecord>>? jobsIndex,
+  }) {
     final TranscriptSegment segment = chain.segment;
     final String l0Text =
         segment.isGap ? TranscriptSegment.gapDisplayText : (chain.l0Text ?? '');
@@ -538,8 +581,11 @@ final class SemanticProjection {
     bool pending = false;
     bool failed = false;
     if (next != null) {
+      final List<SemanticJobRecord> segmentJobs = jobsIndex == null
+          ? snapshot.jobs
+          : (jobsIndex[segment.id] ?? const <SemanticJobRecord>[]);
       SemanticJobRecord? latest;
-      for (final SemanticJobRecord job in snapshot.jobs) {
+      for (final SemanticJobRecord job in segmentJobs) {
         if (job.layer != next.persistedLayer || !job.covers(segment.id)) continue;
         if (latest == null || job.updatedAtUtcMs > latest.updatedAtUtcMs) latest = job;
       }
@@ -561,6 +607,34 @@ final class SemanticProjection {
     );
   }
 
+  /// 一次性预建分段索引：产物按段+层、任务按覆盖段分组，均保持查询原序。
+  _ProjectionIndexes _buildIndexes(
+    List<SemanticArtifactRecord> artifacts,
+    List<SemanticJobRecord> jobs,
+  ) {
+    final Map<String, Map<int, List<SemanticArtifactRecord>>> artifactsBySegmentLayer =
+        <String, Map<int, List<SemanticArtifactRecord>>>{};
+    for (final SemanticArtifactRecord artifact in artifacts) {
+      final String? segmentId = artifact.segmentId;
+      if (segmentId == null) continue;
+      final Map<int, List<SemanticArtifactRecord>> byLayer =
+          artifactsBySegmentLayer[segmentId] ??= <int, List<SemanticArtifactRecord>>{};
+      (byLayer[artifact.layer] ??= <SemanticArtifactRecord>[]).add(artifact);
+    }
+
+    final Map<String, List<SemanticJobRecord>> jobsBySegment =
+        <String, List<SemanticJobRecord>>{};
+    for (final SemanticJobRecord job in jobs) {
+      final Set<String> covered = <String>{};
+      for (final SemanticInput input in job.inputs) {
+        if (!covered.add(input.segmentId)) continue;
+        (jobsBySegment[input.segmentId] ??= <SemanticJobRecord>[]).add(job);
+      }
+    }
+
+    return _ProjectionIndexes(artifacts: artifactsBySegmentLayer, jobs: jobsBySegment);
+  }
+
   static List<String> _stringList(String json) => (jsonDecode(json) as List)
       .map((Object? value) => value! as String)
       .toList(growable: false);
@@ -570,6 +644,25 @@ final class SemanticProjection {
 
   static List<SemanticInput> _parsedInputs(String json) =>
       (jsonDecode(json) as List).map(SemanticInput.fromJson).toList(growable: false);
+}
+
+/// 一次投影读取的预建索引：避免每段再扫全表产物/任务。
+final class _ProjectionIndexes {
+  const _ProjectionIndexes({required this.artifacts, required this.jobs});
+
+  /// segmentId → layer → 该段该层全部产物（保持 created_at_utc,id 原序）。
+  final Map<String, Map<int, List<SemanticArtifactRecord>>> artifacts;
+
+  /// segmentId → 覆盖该段的全部任务（保持 updated_at_utc,id 原序）。
+  final Map<String, List<SemanticJobRecord>> jobs;
+}
+
+/// 一次读取的快照与其索引。
+final class _LoadedProjection {
+  const _LoadedProjection({required this.snapshot, required this.indexes});
+
+  final SemanticSnapshot snapshot;
+  final _ProjectionIndexes indexes;
 }
 
 /// 一条版本（只读）。
