@@ -532,12 +532,11 @@ final class SemanticStore {
     int generatedAtUtcMs,
   ) async {
     await database.customStatement(
-      'INSERT INTO titles (session_id, placeholder, pending_first_reveal, latest_title, '
+      'INSERT INTO titles (session_id, placeholder, latest_title, '
       'latest_version_id, source_versions, source_set_hash, generated_at_utc) '
       "VALUES (?, (SELECT COALESCE(placeholder_title, '录音') FROM sessions WHERE id = ?), "
-      '1, ?, ?, ?, ?, ?) '
+      '?, ?, ?, ?, ?) '
       'ON CONFLICT(session_id) DO UPDATE SET '
-      'pending_first_reveal = CASE WHEN titles.revealed_at_utc IS NULL THEN 1 ELSE 0 END, '
       'latest_title = excluded.latest_title, '
       'latest_version_id = excluded.latest_version_id, '
       'source_versions = excluded.source_versions, '
@@ -572,7 +571,7 @@ final class SemanticStore {
       if (artifact.layer == ProcessingStage.title.persistedLayer) {
         await database.customStatement(
           'UPDATE titles SET latest_title = NULL, latest_version_id = NULL, '
-          'pending_first_reveal = 0, source_versions = NULL, source_set_hash = NULL, '
+          'source_versions = NULL, source_set_hash = NULL, '
           'generated_at_utc = NULL WHERE session_id = ? AND latest_version_id = ?',
           <Object?>[sessionId, artifact.id],
         );

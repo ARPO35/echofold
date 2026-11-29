@@ -29,7 +29,7 @@ import 'recording_controller.dart';
 import 'transcript_controller.dart';
 
 final class RecordingAppController extends EchoAppController
-    implements LocalTranscriptActions, RecordingAdmin {
+    implements RecordingAdmin {
   RecordingAppController({
     required this.database,
     required RecordingController recording,
@@ -346,23 +346,6 @@ final class RecordingAppController extends EchoAppController
     if (_exportFailure == null && _pendingExport == null) return;
     _exportFailure = null;
     _pendingExport = null;
-    _notify();
-  }
-
-  // ---- LocalTranscriptActions ----
-
-  @override
-  Map<String, String> get speakers => _transcript.speakers;
-
-  @override
-  Future<void> renameSpeaker(String speakerId, String name) async {
-    await _transcript.renameSpeaker(speakerId, name);
-    _notify();
-  }
-
-  @override
-  Future<void> assignSpeaker(String segmentId, String? speakerId) async {
-    await _transcript.assignSpeaker(segmentId, speakerId);
     _notify();
   }
 
@@ -699,23 +682,6 @@ final class RecordingAppController extends EchoAppController
   }
 
   @override
-  Future<void> markTitleRevealed({
-    required String sessionId,
-    required String versionId,
-  }) async {
-    await _titlesStore.markTitleRevealed(
-        sessionId: sessionId, versionId: versionId);
-    final TitlePresentation? current = _titles[sessionId];
-    if (current != null && current.latestVersionId == versionId) {
-      _titles[sessionId] = current.reveal(
-          versionId: versionId,
-          revealedAtUtcMs: DateTime.now().millisecondsSinceEpoch);
-      _recomputeSessions();
-    }
-    _notify();
-  }
-
-  @override
   Future<void> refreshDiagnostics() async {
     try {
       _diagnostics = _mapDiagnostics(await diagnosticsPort.collect());
@@ -809,7 +775,6 @@ final class RecordingAppController extends EchoAppController
           TitlePresentation(
             sessionId: entry.sessionId,
             placeholder: formatSessionDate(entry.createdAtUtcMs),
-            pendingFirstReveal: false,
           );
       cards.add(SessionCardView(
         session: SessionRecord(
@@ -824,8 +789,6 @@ final class RecordingAppController extends EchoAppController
           audioBytes: entry.audioBytes,
         ),
         title: title,
-        titleNeedsAnimation:
-            title.needsFirstReveal && title.latestVersionId != null,
       ));
     }
     cards.sort((SessionCardView a, SessionCardView b) =>
@@ -836,20 +799,16 @@ final class RecordingAppController extends EchoAppController
   TitlePresentation _titleFromRow(QueryRow row) => TitlePresentation(
         sessionId: row.read<String>('session_id'),
         placeholder: row.read<String>('placeholder'),
-        pendingFirstReveal: row.read<bool>('pending_first_reveal'),
         latestTitle: row.readNullable<String>('latest_title'),
         latestVersionId: row.readNullable<String>('latest_version_id'),
-        revealedAtUtcMs: row.readNullable<int>('revealed_at_utc'),
         generatedAtUtcMs: row.readNullable<int>('generated_at_utc'),
       );
 
   TitlePresentation _presentation(TitleRow row) => TitlePresentation(
         sessionId: row.sessionId,
         placeholder: row.placeholder,
-        pendingFirstReveal: row.pendingFirstReveal,
         latestTitle: row.latestTitle,
         latestVersionId: row.latestVersionId,
-        revealedAtUtcMs: row.revealedAtUtc,
         generatedAtUtcMs: row.generatedAtUtc,
       );
 

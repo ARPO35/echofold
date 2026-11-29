@@ -228,7 +228,7 @@ void main() {
       session: snapshot.session,
       title: const TitlePresentation(
         sessionId: 'other', placeholder: '外部标题',
-        latestTitle: '外部标题', pendingFirstReveal: false,
+        latestTitle: '外部标题',
       ),
       chunks: <AudioChunkRecord>[
         ...snapshot.chunks,

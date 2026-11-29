@@ -242,11 +242,8 @@ class Titles extends Table {
   TextColumn get sessionId =>
       text().references(Sessions, #id, onDelete: KeyAction.cascade)();
   TextColumn get placeholder => text()();
-  BoolColumn get pendingFirstReveal =>
-      boolean().withDefault(const Constant(false))();
   TextColumn get latestTitle => text().nullable()();
   TextColumn get latestVersionId => text().nullable()();
-  IntColumn get revealedAtUtc => integer().nullable()();
 
   /// 有序 `SourceVersionRef[]` JSON；尚未生成标题时为 NULL。
   TextColumn get sourceVersions => text().nullable()();
@@ -294,7 +291,7 @@ class SpeakerEdits extends Table {
 }
 
 /// 生产数据库当前模式版本；任何列语义变化都必须递增并补迁移。
-const int echoDatabaseSchemaVersion = 3;
+const int echoDatabaseSchemaVersion = 4;
 
 /// drift 数据库入口。
 @DriftDatabase(
@@ -377,6 +374,10 @@ class EchoDatabase extends _$EchoDatabase {
               ]),
             );
             await _supersedeUnplannedJobs();
+          }
+          if (from <= 3) {
+            // v3 → v4：去除伪流式首展标记，标题不再需要 revealed 状态。
+            await m.alterTable(TableMigration(titles));
           }
         },
         beforeOpen: (OpeningDetails details) async {

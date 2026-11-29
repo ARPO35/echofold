@@ -81,12 +81,10 @@ final class SessionCardView {
   const SessionCardView({
     required this.session,
     required this.title,
-    required this.titleNeedsAnimation,
   });
 
   final SessionRecord session;
   final TitlePresentation title;
-  final bool titleNeedsAnimation;
 }
 
 /// 阅读段展示。
@@ -429,11 +427,6 @@ abstract class EchoAppController extends TranscriptReaderController {
   Future<void> retryPlaceholder();
 
   Future<void> setOnlyRecording(bool onlyRecording);
-
-  Future<void> markTitleRevealed({
-    required String sessionId,
-    required String versionId,
-  });
 
   Future<void> refreshDiagnostics();
 

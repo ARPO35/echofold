@@ -191,8 +191,6 @@ String exportSessionJson(SessionExportSnapshot snapshot) {
         : <String, Object?>{
             'latestTitle': title.latestTitle,
             'latestVersionId': title.latestVersionId,
-            'pendingFirstReveal': title.pendingFirstReveal,
-            'revealedAtUtcMs': title.revealedAtUtcMs,
             'generatedAtUtcMs': title.generatedAtUtcMs,
             'sourceVersions': title.sourceSet?.toJson(),
             'sourceSetHash': title.sourceSet?.hash,

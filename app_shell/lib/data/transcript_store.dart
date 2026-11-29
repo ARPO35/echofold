@@ -135,22 +135,4 @@ final class TranscriptStore {
             .get(),
         <Stream<void>>[database.semanticChanges, database.titleChanges],
       );
-
-  /// 数据库内 CAS 的首次展示标记：版本不匹配、已展示或不存在时不消耗资格。
-  Future<void> markTitleRevealed({
-    required String sessionId,
-    required String versionId,
-  }) async {
-    final int updated = await database.customUpdate(
-      'UPDATE titles SET revealed_at_utc = ?, pending_first_reveal = 0 '
-      'WHERE session_id = ? AND latest_version_id = ? AND revealed_at_utc IS NULL '
-      'AND latest_title IS NOT NULL',
-      variables: <Variable<Object>>[
-        Variable<int>(DateTime.now().millisecondsSinceEpoch),
-        Variable<String>(sessionId),
-        Variable<String>(versionId),
-      ],
-    );
-    if (updated > 0) database.notifyTitleChange();
-  }
 }

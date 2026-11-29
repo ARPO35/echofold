@@ -537,7 +537,7 @@ void main() {
     ).getSingle();
     expect(alive.read<String>('state'), 'READY');
     final QueryRow title = await database.customSelect(
-      'SELECT latest_title, latest_version_id, revealed_at_utc FROM titles',
+      'SELECT latest_title, latest_version_id FROM titles',
     ).getSingle();
     expect(title.readNullable<String>('latest_title'), isNull, reason: 'L1 集变化后旧标题不再有效');
     expect(title.readNullable<String>('latest_version_id'), isNull);
@@ -557,7 +557,7 @@ void main() {
     expect(versions.read<int>('n'), 1);
   });
 
-  test('标题批覆盖后不再待批，首展 CAS 不改写无效标记', () async {
+  test('标题批覆盖后不再待批，更新只替换内容', () async {
     await transcript.append(finalEvent(seq: 1, finalId: 'f1'));
     await transcript.append(finalEvent(seq: 2, finalId: 'f2', text: '第二段。', start: 1000, end: 2000));
     await process(
@@ -588,35 +588,11 @@ void main() {
     expect(await store.pending('s', ProcessingStage.title), isEmpty);
 
     QueryRow row = await database.customSelect(
-      'SELECT latest_title, latest_version_id, pending_first_reveal, revealed_at_utc FROM titles',
+      'SELECT latest_title, latest_version_id FROM titles',
     ).getSingle();
     expect(row.read<String>('latest_title'), '会话标题');
-    expect(row.read<bool>('pending_first_reveal'), isTrue);
-    final String versionId = row.read<String>('latest_version_id');
 
-    await transcript.markTitleRevealed(sessionId: 's', versionId: 'other-version');
-    row = await database.customSelect(
-      'SELECT pending_first_reveal, revealed_at_utc FROM titles',
-    ).getSingle();
-    expect(row.read<bool>('pending_first_reveal'), isTrue);
-    expect(row.readNullable<int>('revealed_at_utc'), isNull, reason: '版本不匹配不消耗资格');
-
-    final List<List<TitleRow>> frames = <List<TitleRow>>[];
-    final StreamSubscription<List<TitleRow>> subscription =
-        transcript.watchTitles().listen(frames.add);
-    await Future<void>.delayed(const Duration(milliseconds: 20));
-    await transcript.markTitleRevealed(sessionId: 's', versionId: versionId);
-    await Future<void>.delayed(const Duration(milliseconds: 20));
-    await subscription.cancel();
-    row = await database.customSelect(
-      'SELECT pending_first_reveal, revealed_at_utc FROM titles',
-    ).getSingle();
-    expect(row.read<bool>('pending_first_reveal'), isFalse);
-    expect(row.readNullable<int>('revealed_at_utc'), isNotNull);
-    expect(frames.length, greaterThanOrEqualTo(2));
-    expect(frames.last.single.revealedAtUtc, isNotNull);
-
-    // 已展示后新标题只更新内容，不重播首次展示。
+    // 新标题只更新内容。
     await transcript.append(finalEvent(seq: 3, finalId: 'f3', text: '第三段。', start: 2000, end: 3000));
     await process(
       ProcessingStage.l1,
@@ -641,10 +617,9 @@ void main() {
       isTrue,
     );
     row = await database.customSelect(
-      'SELECT latest_title, pending_first_reveal FROM titles',
+      'SELECT latest_title FROM titles',
     ).getSingle();
     expect(row.read<String>('latest_title'), '更新的标题');
-    expect(row.read<bool>('pending_first_reveal'), isFalse);
   });
 
   test('说话人身份版本参与任务来源，变化即作废排队任务', () async {

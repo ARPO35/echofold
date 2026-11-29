@@ -640,33 +640,26 @@ final class ArtifactCitation {
   }
 }
 
-/// 标题展示状态；首次展示与后续更新严格分离。
+/// 标题展示状态。
 final class TitlePresentation {
   const TitlePresentation({
     required this.sessionId,
     required this.placeholder,
-    required this.pendingFirstReveal,
     this.latestTitle,
     this.latestVersionId,
-    this.revealedAtUtcMs,
     this.sourceSet,
     this.generatedAtUtcMs,
   });
 
   final String sessionId;
   final String placeholder;
-  final bool pendingFirstReveal;
   final String? latestTitle;
   final String? latestVersionId;
-  final int? revealedAtUtcMs;
   final SourceSet? sourceSet;
   final int? generatedAtUtcMs;
 
   String get displayTitle => latestTitle ?? placeholder;
 
-  bool get needsFirstReveal => latestTitle != null && revealedAtUtcMs == null;
-
-  /// 未 revealed 时，新有效标题继承唯一首次展示资格；已 revealed 后不再获得。
   TitlePresentation withLatestTitle({
     required String title,
     required String versionId,
@@ -676,23 +669,9 @@ final class TitlePresentation {
       TitlePresentation(
         sessionId: sessionId,
         placeholder: placeholder,
-        pendingFirstReveal: revealedAtUtcMs == null || pendingFirstReveal,
         latestTitle: title,
         latestVersionId: versionId,
-        revealedAtUtcMs: revealedAtUtcMs,
         sourceSet: sources,
-        generatedAtUtcMs: generatedAtUtcMs,
-      );
-
-  TitlePresentation reveal({required String versionId, required int revealedAtUtcMs}) =>
-      TitlePresentation(
-        sessionId: sessionId,
-        placeholder: placeholder,
-        pendingFirstReveal: false,
-        latestTitle: latestTitle,
-        latestVersionId: latestTitle == null ? latestVersionId : versionId,
-        revealedAtUtcMs: revealedAtUtcMs,
-        sourceSet: sourceSet,
         generatedAtUtcMs: generatedAtUtcMs,
       );
 }

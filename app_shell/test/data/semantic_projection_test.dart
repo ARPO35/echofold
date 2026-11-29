@@ -187,44 +187,4 @@ void main() {
     expect(frames.last.single.visibleLayer, SemanticLayer.l1);
     expect(frames.last.single.visibleText, '校订文字。');
   });
-
-  test('标题首次展示标记只由数据库 CAS 消费一次', () async {
-    await transcript.append(finalEvent(seq: 1, finalId: 'f1'));
-    expect(await commitL1('f1', '甲。'), isTrue);
-    final List<SemanticInput> titleInputs = await store.pending('s', ProcessingStage.title);
-    final SemanticBatch batch = SemanticBatch(
-      sessionId: 's',
-      layer: ProcessingStage.title,
-      inputs: titleInputs,
-      model: 'm',
-      promptVersion: 'p',
-      idempotencyKey: 'title-1',
-      userInitiated: false,
-      endpointIdentity: 'https://api.example.com',
-    );
-    await store.enqueue(batch);
-    final SemanticBatch claimed = (await store.claimNext())!;
-    expect(
-      await store.commit(
-        claimed,
-        <SemanticOutput>[
-          SemanticOutput(
-            segmentId: 's',
-            text: '标题',
-            citations: const <SemanticCitation>[SemanticCitation(sourceIndex: 0, start: 0, end: 1)],
-          ),
-        ],
-      ),
-      isTrue,
-    );
-
-    final List<TitleRow> titles = await transcript.watchTitles().first;
-    expect(titles.single.latestTitle, '标题');
-    expect(titles.single.pendingFirstReveal, isTrue);
-    await transcript.markTitleRevealed(sessionId: 's', versionId: titles.single.latestVersionId!);
-    await transcript.markTitleRevealed(sessionId: 's', versionId: titles.single.latestVersionId!);
-    final List<TitleRow> after = await transcript.watchTitles().first;
-    expect(after.single.pendingFirstReveal, isFalse);
-    expect(after.single.revealedAtUtc, isNotNull);
-  });
 }

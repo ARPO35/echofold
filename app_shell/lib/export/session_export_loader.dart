@@ -86,8 +86,8 @@ final class SessionExportLoader {
     ).get();
 
     final List<QueryRow> titleRows = await database.customSelect(
-      'SELECT placeholder, pending_first_reveal, latest_title, latest_version_id, '
-      'revealed_at_utc, source_versions, source_set_hash, generated_at_utc '
+      'SELECT placeholder, latest_title, latest_version_id, '
+      'source_versions, source_set_hash, generated_at_utc '
       'FROM titles WHERE session_id = ?',
       variables: <Variable<Object>>[Variable<String>(sessionId)],
     ).get();
@@ -269,10 +269,8 @@ final class SessionExportLoader {
     return TitlePresentation(
       sessionId: sessionId,
       placeholder: row.read<String>('placeholder'),
-      pendingFirstReveal: row.read<bool>('pending_first_reveal'),
       latestTitle: row.readNullable<String>('latest_title'),
       latestVersionId: row.readNullable<String>('latest_version_id'),
-      revealedAtUtcMs: row.readNullable<int>('revealed_at_utc'),
       sourceSet: sourceVersions == null ? null : _sourceSet(sourceVersions, sourceHash),
       generatedAtUtcMs: row.readNullable<int>('generated_at_utc'),
     );

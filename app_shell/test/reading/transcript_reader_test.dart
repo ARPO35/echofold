@@ -74,7 +74,7 @@ Future<void> _doubleTap(WidgetTester tester, Finder finder) async {
 }
 
 void main() {
-  testWidgets('相邻 FINAL 直接拼接并逐字素渐显', (tester) async {
+  testWidgets('相邻 FINAL 直接拼接并立即完整显示', (tester) async {
     final controller = FakeReaderController();
     addTearDown(controller.dispose);
     controller.publish(sessionId: 's', segments: const <SegmentView>[]);
@@ -90,19 +90,8 @@ void main() {
     expect(_plain(_flowText(tester, 'a')), full);
     expect(find.byKey(const ValueKey<String>('reading-flow-a')), findsOneWidget);
     expect(find.byKey(const ValueKey<String>('reading-flow-b')), findsNothing);
-    final String first = _shown(_flowText(tester, 'a'));
-    expect(full.startsWith(first), isTrue);
-    expect(first.length, lessThan(full.length));
-
-    // 逐帧只显示严格前缀，未显示字素仍占最终几何位置。
-    for (int frame = 0; frame < 6; frame++) {
-      await tester.pump(const Duration(milliseconds: 24));
-      final String shown = _shown(_flowText(tester, 'a'));
-      expect(full.startsWith(shown), isTrue);
-      expect(shown.length, lessThan(full.length));
-      expect(_plain(_flowText(tester, 'a')), full);
-    }
-    await tester.pump(const Duration(milliseconds: 600));
+    // 无字素渐显：首帧即完整显示。
+    expect(_shown(_flowText(tester, 'a')), full);
     await tester.pumpAndSettle();
     expect(_shown(_flowText(tester, 'a')), full);
   });
@@ -166,46 +155,14 @@ void main() {
     expect(_plain(_flowText(tester, 'gap')), '恢复的一句');
   });
 
-  testWidgets('说话人身份变化处断流', (tester) async {
-    final controller = FakeReaderController();
-    addTearDown(controller.dispose);
-    controller.publish(sessionId: 's', segments: <SegmentView>[
-      textSegment(id: 'a', text: '甲说'),
-      textSegment(
-        id: 'b',
-        text: '乙说',
-        startMs: 1000,
-        endMs: 2000,
-        speakerIds: const <String>['speaker-2'],
-        speakerLabels: const <String>['讲者乙'],
-      ),
-    ]);
-    await tester.pumpWidget(_app(controller, reduceMotion: true));
-    expect(_plain(_flowText(tester, 'a')), '甲说');
-    expect(_plain(_flowText(tester, 'b')), '乙说');
-  });
-
-  testWidgets('本地动作路径保留改名、归属、证据与重识别', (tester) async {
+  testWidgets('本地动作路径保留证据与重识别', (tester) async {
     final controller = FakeLocalController();
     addTearDown(controller.dispose);
     controller.segments = <SegmentView>[textSegment(id: 'a', text: '原始文字')];
     controller.publish(sessionId: 's', segments: controller.segments);
     await tester.pumpWidget(_app(controller, reduceMotion: true));
     expect(find.text('原始文字'), findsOneWidget);
-    expect(find.text('混合音频 · 无逐词归属'), findsNothing);
-
-    await tester.tap(find.widgetWithText(ActionChip, 'speaker-1'));
-    await tester.pumpAndSettle();
-    await tester.enterText(find.byType(TextField), '讲者甲');
-    await tester.tap(find.widgetWithText(FilledButton, '保存'));
-    await tester.pumpAndSettle();
-    expect(controller.renames, <(String, String)>[('speaker-1', '讲者甲')]);
-
-    await tester.tap(find.byTooltip('纠正说话人'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('重叠'));
-    await tester.pumpAndSettle();
-    expect(controller.assignments, <(String, String?)>[('a', '__OVERLAP__')]);
+    expect(find.byType(ActionChip), findsNothing);
 
     await tester.longPress(find.text('原始文字'));
     await tester.pumpAndSettle();
@@ -346,14 +303,13 @@ void main() {
     expect(_shown(_flowText(tester, 'a')), '直接完整的一句话');
   });
 
-  testWidgets('Partial 到 FINAL 从共同前缀接续，不重复显示', (tester) async {
+  testWidgets('Partial 到 FINAL 直接替换，完整显示不重复', (tester) async {
     final controller = FakeReaderController();
     addTearDown(controller.dispose);
     controller.publish(sessionId: 's', segments: const <SegmentView>[]);
     await tester.pumpWidget(_app(controller));
     controller.publish(partialText: 'SQLite数据');
     await tester.pump();
-    await tester.pump(const Duration(milliseconds: 400));
     final Finder partial =
         find.byKey(const ValueKey<String>('reading-partial-text'));
     expect(partial, findsOneWidget);
@@ -368,25 +324,9 @@ void main() {
     );
     await tester.pump();
     expect(_plain(_flowText(tester, 'a')), 'SQLite数据库索引');
-    // 已显示的 Partial 前缀直接成为 FINAL 的前缀，只有新增字素需要渐显。
-    final String afterFinal = _shown(_flowText(tester, 'a'));
-    expect(afterFinal.startsWith('SQLite数据'), isTrue);
-    expect(afterFinal.length, lessThan('SQLite数据库索引'.length));
-    await tester.pump(const Duration(milliseconds: 60));
+    // FINAL 立即完整替换 Partial，无渐显。
     expect(_shown(_flowText(tester, 'a')), 'SQLite数据库索引');
-
-    // 迟到身份重排只改归属，不重播文字。
-    controller.publish(segments: <SegmentView>[
-      textSegment(
-        id: 'a',
-        text: 'SQLite数据库索引',
-        speakerIds: const <String>['speaker-9'],
-        speakerLabels: const <String>['迟到讲者'],
-      ),
-    ]);
-    await tester.pump();
-    expect(_shown(_flowText(tester, 'a')), 'SQLite数据库索引');
-    await tester.pump(const Duration(milliseconds: 100));
+    await tester.pumpAndSettle();
     expect(_shown(_flowText(tester, 'a')), 'SQLite数据库索引');
   });
 

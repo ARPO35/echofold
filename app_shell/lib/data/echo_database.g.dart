@@ -5923,20 +5923,6 @@ class $TitlesTable extends Titles with TableInfo<$TitlesTable, TitleRow> {
     type: DriftSqlType.string,
     requiredDuringInsert: true,
   );
-  static const VerificationMeta _pendingFirstRevealMeta =
-      const VerificationMeta('pendingFirstReveal');
-  @override
-  late final GeneratedColumn<bool> pendingFirstReveal = GeneratedColumn<bool>(
-    'pending_first_reveal',
-    aliasedName,
-    false,
-    type: DriftSqlType.bool,
-    requiredDuringInsert: false,
-    defaultConstraints: GeneratedColumn.constraintIsAlways(
-      'CHECK ("pending_first_reveal" IN (0, 1))',
-    ),
-    defaultValue: const Constant(false),
-  );
   static const VerificationMeta _latestTitleMeta = const VerificationMeta(
     'latestTitle',
   );
@@ -5957,17 +5943,6 @@ class $TitlesTable extends Titles with TableInfo<$TitlesTable, TitleRow> {
     aliasedName,
     true,
     type: DriftSqlType.string,
-    requiredDuringInsert: false,
-  );
-  static const VerificationMeta _revealedAtUtcMeta = const VerificationMeta(
-    'revealedAtUtc',
-  );
-  @override
-  late final GeneratedColumn<int> revealedAtUtc = GeneratedColumn<int>(
-    'revealed_at_utc',
-    aliasedName,
-    true,
-    type: DriftSqlType.int,
     requiredDuringInsert: false,
   );
   static const VerificationMeta _sourceVersionsMeta = const VerificationMeta(
@@ -6007,10 +5982,8 @@ class $TitlesTable extends Titles with TableInfo<$TitlesTable, TitleRow> {
   List<GeneratedColumn> get $columns => [
     sessionId,
     placeholder,
-    pendingFirstReveal,
     latestTitle,
     latestVersionId,
-    revealedAtUtc,
     sourceVersions,
     sourceSetHash,
     generatedAtUtc,
@@ -6046,15 +6019,6 @@ class $TitlesTable extends Titles with TableInfo<$TitlesTable, TitleRow> {
     } else if (isInserting) {
       context.missing(_placeholderMeta);
     }
-    if (data.containsKey('pending_first_reveal')) {
-      context.handle(
-        _pendingFirstRevealMeta,
-        pendingFirstReveal.isAcceptableOrUnknown(
-          data['pending_first_reveal']!,
-          _pendingFirstRevealMeta,
-        ),
-      );
-    }
     if (data.containsKey('latest_title')) {
       context.handle(
         _latestTitleMeta,
@@ -6070,15 +6034,6 @@ class $TitlesTable extends Titles with TableInfo<$TitlesTable, TitleRow> {
         latestVersionId.isAcceptableOrUnknown(
           data['latest_version_id']!,
           _latestVersionIdMeta,
-        ),
-      );
-    }
-    if (data.containsKey('revealed_at_utc')) {
-      context.handle(
-        _revealedAtUtcMeta,
-        revealedAtUtc.isAcceptableOrUnknown(
-          data['revealed_at_utc']!,
-          _revealedAtUtcMeta,
         ),
       );
     }
@@ -6126,10 +6081,6 @@ class $TitlesTable extends Titles with TableInfo<$TitlesTable, TitleRow> {
         DriftSqlType.string,
         data['${effectivePrefix}placeholder'],
       )!,
-      pendingFirstReveal: attachedDatabase.typeMapping.read(
-        DriftSqlType.bool,
-        data['${effectivePrefix}pending_first_reveal'],
-      )!,
       latestTitle: attachedDatabase.typeMapping.read(
         DriftSqlType.string,
         data['${effectivePrefix}latest_title'],
@@ -6137,10 +6088,6 @@ class $TitlesTable extends Titles with TableInfo<$TitlesTable, TitleRow> {
       latestVersionId: attachedDatabase.typeMapping.read(
         DriftSqlType.string,
         data['${effectivePrefix}latest_version_id'],
-      ),
-      revealedAtUtc: attachedDatabase.typeMapping.read(
-        DriftSqlType.int,
-        data['${effectivePrefix}revealed_at_utc'],
       ),
       sourceVersions: attachedDatabase.typeMapping.read(
         DriftSqlType.string,
@@ -6166,10 +6113,8 @@ class $TitlesTable extends Titles with TableInfo<$TitlesTable, TitleRow> {
 class TitleRow extends DataClass implements Insertable<TitleRow> {
   final String sessionId;
   final String placeholder;
-  final bool pendingFirstReveal;
   final String? latestTitle;
   final String? latestVersionId;
-  final int? revealedAtUtc;
 
   /// 有序 `SourceVersionRef[]` JSON；尚未生成标题时为 NULL。
   final String? sourceVersions;
@@ -6178,10 +6123,8 @@ class TitleRow extends DataClass implements Insertable<TitleRow> {
   const TitleRow({
     required this.sessionId,
     required this.placeholder,
-    required this.pendingFirstReveal,
     this.latestTitle,
     this.latestVersionId,
-    this.revealedAtUtc,
     this.sourceVersions,
     this.sourceSetHash,
     this.generatedAtUtc,
@@ -6191,15 +6134,11 @@ class TitleRow extends DataClass implements Insertable<TitleRow> {
     final map = <String, Expression>{};
     map['session_id'] = Variable<String>(sessionId);
     map['placeholder'] = Variable<String>(placeholder);
-    map['pending_first_reveal'] = Variable<bool>(pendingFirstReveal);
     if (!nullToAbsent || latestTitle != null) {
       map['latest_title'] = Variable<String>(latestTitle);
     }
     if (!nullToAbsent || latestVersionId != null) {
       map['latest_version_id'] = Variable<String>(latestVersionId);
-    }
-    if (!nullToAbsent || revealedAtUtc != null) {
-      map['revealed_at_utc'] = Variable<int>(revealedAtUtc);
     }
     if (!nullToAbsent || sourceVersions != null) {
       map['source_versions'] = Variable<String>(sourceVersions);
@@ -6217,16 +6156,12 @@ class TitleRow extends DataClass implements Insertable<TitleRow> {
     return TitlesCompanion(
       sessionId: Value(sessionId),
       placeholder: Value(placeholder),
-      pendingFirstReveal: Value(pendingFirstReveal),
       latestTitle: latestTitle == null && nullToAbsent
           ? const Value.absent()
           : Value(latestTitle),
       latestVersionId: latestVersionId == null && nullToAbsent
           ? const Value.absent()
           : Value(latestVersionId),
-      revealedAtUtc: revealedAtUtc == null && nullToAbsent
-          ? const Value.absent()
-          : Value(revealedAtUtc),
       sourceVersions: sourceVersions == null && nullToAbsent
           ? const Value.absent()
           : Value(sourceVersions),
@@ -6247,10 +6182,8 @@ class TitleRow extends DataClass implements Insertable<TitleRow> {
     return TitleRow(
       sessionId: serializer.fromJson<String>(json['sessionId']),
       placeholder: serializer.fromJson<String>(json['placeholder']),
-      pendingFirstReveal: serializer.fromJson<bool>(json['pendingFirstReveal']),
       latestTitle: serializer.fromJson<String?>(json['latestTitle']),
       latestVersionId: serializer.fromJson<String?>(json['latestVersionId']),
-      revealedAtUtc: serializer.fromJson<int?>(json['revealedAtUtc']),
       sourceVersions: serializer.fromJson<String?>(json['sourceVersions']),
       sourceSetHash: serializer.fromJson<String?>(json['sourceSetHash']),
       generatedAtUtc: serializer.fromJson<int?>(json['generatedAtUtc']),
@@ -6262,10 +6195,8 @@ class TitleRow extends DataClass implements Insertable<TitleRow> {
     return <String, dynamic>{
       'sessionId': serializer.toJson<String>(sessionId),
       'placeholder': serializer.toJson<String>(placeholder),
-      'pendingFirstReveal': serializer.toJson<bool>(pendingFirstReveal),
       'latestTitle': serializer.toJson<String?>(latestTitle),
       'latestVersionId': serializer.toJson<String?>(latestVersionId),
-      'revealedAtUtc': serializer.toJson<int?>(revealedAtUtc),
       'sourceVersions': serializer.toJson<String?>(sourceVersions),
       'sourceSetHash': serializer.toJson<String?>(sourceSetHash),
       'generatedAtUtc': serializer.toJson<int?>(generatedAtUtc),
@@ -6275,24 +6206,18 @@ class TitleRow extends DataClass implements Insertable<TitleRow> {
   TitleRow copyWith({
     String? sessionId,
     String? placeholder,
-    bool? pendingFirstReveal,
     Value<String?> latestTitle = const Value.absent(),
     Value<String?> latestVersionId = const Value.absent(),
-    Value<int?> revealedAtUtc = const Value.absent(),
     Value<String?> sourceVersions = const Value.absent(),
     Value<String?> sourceSetHash = const Value.absent(),
     Value<int?> generatedAtUtc = const Value.absent(),
   }) => TitleRow(
     sessionId: sessionId ?? this.sessionId,
     placeholder: placeholder ?? this.placeholder,
-    pendingFirstReveal: pendingFirstReveal ?? this.pendingFirstReveal,
     latestTitle: latestTitle.present ? latestTitle.value : this.latestTitle,
     latestVersionId: latestVersionId.present
         ? latestVersionId.value
         : this.latestVersionId,
-    revealedAtUtc: revealedAtUtc.present
-        ? revealedAtUtc.value
-        : this.revealedAtUtc,
     sourceVersions: sourceVersions.present
         ? sourceVersions.value
         : this.sourceVersions,
@@ -6309,18 +6234,12 @@ class TitleRow extends DataClass implements Insertable<TitleRow> {
       placeholder: data.placeholder.present
           ? data.placeholder.value
           : this.placeholder,
-      pendingFirstReveal: data.pendingFirstReveal.present
-          ? data.pendingFirstReveal.value
-          : this.pendingFirstReveal,
       latestTitle: data.latestTitle.present
           ? data.latestTitle.value
           : this.latestTitle,
       latestVersionId: data.latestVersionId.present
           ? data.latestVersionId.value
           : this.latestVersionId,
-      revealedAtUtc: data.revealedAtUtc.present
-          ? data.revealedAtUtc.value
-          : this.revealedAtUtc,
       sourceVersions: data.sourceVersions.present
           ? data.sourceVersions.value
           : this.sourceVersions,
@@ -6338,10 +6257,8 @@ class TitleRow extends DataClass implements Insertable<TitleRow> {
     return (StringBuffer('TitleRow(')
           ..write('sessionId: $sessionId, ')
           ..write('placeholder: $placeholder, ')
-          ..write('pendingFirstReveal: $pendingFirstReveal, ')
           ..write('latestTitle: $latestTitle, ')
           ..write('latestVersionId: $latestVersionId, ')
-          ..write('revealedAtUtc: $revealedAtUtc, ')
           ..write('sourceVersions: $sourceVersions, ')
           ..write('sourceSetHash: $sourceSetHash, ')
           ..write('generatedAtUtc: $generatedAtUtc')
@@ -6353,10 +6270,8 @@ class TitleRow extends DataClass implements Insertable<TitleRow> {
   int get hashCode => Object.hash(
     sessionId,
     placeholder,
-    pendingFirstReveal,
     latestTitle,
     latestVersionId,
-    revealedAtUtc,
     sourceVersions,
     sourceSetHash,
     generatedAtUtc,
@@ -6367,10 +6282,8 @@ class TitleRow extends DataClass implements Insertable<TitleRow> {
       (other is TitleRow &&
           other.sessionId == this.sessionId &&
           other.placeholder == this.placeholder &&
-          other.pendingFirstReveal == this.pendingFirstReveal &&
           other.latestTitle == this.latestTitle &&
           other.latestVersionId == this.latestVersionId &&
-          other.revealedAtUtc == this.revealedAtUtc &&
           other.sourceVersions == this.sourceVersions &&
           other.sourceSetHash == this.sourceSetHash &&
           other.generatedAtUtc == this.generatedAtUtc);
@@ -6379,10 +6292,8 @@ class TitleRow extends DataClass implements Insertable<TitleRow> {
 class TitlesCompanion extends UpdateCompanion<TitleRow> {
   final Value<String> sessionId;
   final Value<String> placeholder;
-  final Value<bool> pendingFirstReveal;
   final Value<String?> latestTitle;
   final Value<String?> latestVersionId;
-  final Value<int?> revealedAtUtc;
   final Value<String?> sourceVersions;
   final Value<String?> sourceSetHash;
   final Value<int?> generatedAtUtc;
@@ -6390,10 +6301,8 @@ class TitlesCompanion extends UpdateCompanion<TitleRow> {
   const TitlesCompanion({
     this.sessionId = const Value.absent(),
     this.placeholder = const Value.absent(),
-    this.pendingFirstReveal = const Value.absent(),
     this.latestTitle = const Value.absent(),
     this.latestVersionId = const Value.absent(),
-    this.revealedAtUtc = const Value.absent(),
     this.sourceVersions = const Value.absent(),
     this.sourceSetHash = const Value.absent(),
     this.generatedAtUtc = const Value.absent(),
@@ -6402,10 +6311,8 @@ class TitlesCompanion extends UpdateCompanion<TitleRow> {
   TitlesCompanion.insert({
     required String sessionId,
     required String placeholder,
-    this.pendingFirstReveal = const Value.absent(),
     this.latestTitle = const Value.absent(),
     this.latestVersionId = const Value.absent(),
-    this.revealedAtUtc = const Value.absent(),
     this.sourceVersions = const Value.absent(),
     this.sourceSetHash = const Value.absent(),
     this.generatedAtUtc = const Value.absent(),
@@ -6415,10 +6322,8 @@ class TitlesCompanion extends UpdateCompanion<TitleRow> {
   static Insertable<TitleRow> custom({
     Expression<String>? sessionId,
     Expression<String>? placeholder,
-    Expression<bool>? pendingFirstReveal,
     Expression<String>? latestTitle,
     Expression<String>? latestVersionId,
-    Expression<int>? revealedAtUtc,
     Expression<String>? sourceVersions,
     Expression<String>? sourceSetHash,
     Expression<int>? generatedAtUtc,
@@ -6427,11 +6332,8 @@ class TitlesCompanion extends UpdateCompanion<TitleRow> {
     return RawValuesInsertable({
       if (sessionId != null) 'session_id': sessionId,
       if (placeholder != null) 'placeholder': placeholder,
-      if (pendingFirstReveal != null)
-        'pending_first_reveal': pendingFirstReveal,
       if (latestTitle != null) 'latest_title': latestTitle,
       if (latestVersionId != null) 'latest_version_id': latestVersionId,
-      if (revealedAtUtc != null) 'revealed_at_utc': revealedAtUtc,
       if (sourceVersions != null) 'source_versions': sourceVersions,
       if (sourceSetHash != null) 'source_set_hash': sourceSetHash,
       if (generatedAtUtc != null) 'generated_at_utc': generatedAtUtc,
@@ -6442,10 +6344,8 @@ class TitlesCompanion extends UpdateCompanion<TitleRow> {
   TitlesCompanion copyWith({
     Value<String>? sessionId,
     Value<String>? placeholder,
-    Value<bool>? pendingFirstReveal,
     Value<String?>? latestTitle,
     Value<String?>? latestVersionId,
-    Value<int?>? revealedAtUtc,
     Value<String?>? sourceVersions,
     Value<String?>? sourceSetHash,
     Value<int?>? generatedAtUtc,
@@ -6454,10 +6354,8 @@ class TitlesCompanion extends UpdateCompanion<TitleRow> {
     return TitlesCompanion(
       sessionId: sessionId ?? this.sessionId,
       placeholder: placeholder ?? this.placeholder,
-      pendingFirstReveal: pendingFirstReveal ?? this.pendingFirstReveal,
       latestTitle: latestTitle ?? this.latestTitle,
       latestVersionId: latestVersionId ?? this.latestVersionId,
-      revealedAtUtc: revealedAtUtc ?? this.revealedAtUtc,
       sourceVersions: sourceVersions ?? this.sourceVersions,
       sourceSetHash: sourceSetHash ?? this.sourceSetHash,
       generatedAtUtc: generatedAtUtc ?? this.generatedAtUtc,
@@ -6474,17 +6372,11 @@ class TitlesCompanion extends UpdateCompanion<TitleRow> {
     if (placeholder.present) {
       map['placeholder'] = Variable<String>(placeholder.value);
     }
-    if (pendingFirstReveal.present) {
-      map['pending_first_reveal'] = Variable<bool>(pendingFirstReveal.value);
-    }
     if (latestTitle.present) {
       map['latest_title'] = Variable<String>(latestTitle.value);
     }
     if (latestVersionId.present) {
       map['latest_version_id'] = Variable<String>(latestVersionId.value);
-    }
-    if (revealedAtUtc.present) {
-      map['revealed_at_utc'] = Variable<int>(revealedAtUtc.value);
     }
     if (sourceVersions.present) {
       map['source_versions'] = Variable<String>(sourceVersions.value);
@@ -6506,10 +6398,8 @@ class TitlesCompanion extends UpdateCompanion<TitleRow> {
     return (StringBuffer('TitlesCompanion(')
           ..write('sessionId: $sessionId, ')
           ..write('placeholder: $placeholder, ')
-          ..write('pendingFirstReveal: $pendingFirstReveal, ')
           ..write('latestTitle: $latestTitle, ')
           ..write('latestVersionId: $latestVersionId, ')
-          ..write('revealedAtUtc: $revealedAtUtc, ')
           ..write('sourceVersions: $sourceVersions, ')
           ..write('sourceSetHash: $sourceSetHash, ')
           ..write('generatedAtUtc: $generatedAtUtc, ')
@@ -12141,10 +12031,8 @@ typedef $$JobsTableProcessedTableManager =
 typedef $$TitlesTableCreateCompanionBuilder = TitlesCompanion Function({
   required String sessionId,
   required String placeholder,
-  Value<bool> pendingFirstReveal,
   Value<String?> latestTitle,
   Value<String?> latestVersionId,
-  Value<int?> revealedAtUtc,
   Value<String?> sourceVersions,
   Value<String?> sourceSetHash,
   Value<int?> generatedAtUtc,
@@ -12153,10 +12041,8 @@ typedef $$TitlesTableCreateCompanionBuilder = TitlesCompanion Function({
 typedef $$TitlesTableUpdateCompanionBuilder = TitlesCompanion Function({
   Value<String> sessionId,
   Value<String> placeholder,
-  Value<bool> pendingFirstReveal,
   Value<String?> latestTitle,
   Value<String?> latestVersionId,
-  Value<int?> revealedAtUtc,
   Value<String?> sourceVersions,
   Value<String?> sourceSetHash,
   Value<int?> generatedAtUtc,
@@ -12199,11 +12085,6 @@ class $$TitlesTableFilterComposer
     builder: (column) => ColumnFilters(column),
   );
 
-  ColumnFilters<bool> get pendingFirstReveal => $composableBuilder(
-    column: $table.pendingFirstReveal,
-    builder: (column) => ColumnFilters(column),
-  );
-
   ColumnFilters<String> get latestTitle => $composableBuilder(
     column: $table.latestTitle,
     builder: (column) => ColumnFilters(column),
@@ -12211,11 +12092,6 @@ class $$TitlesTableFilterComposer
 
   ColumnFilters<String> get latestVersionId => $composableBuilder(
     column: $table.latestVersionId,
-    builder: (column) => ColumnFilters(column),
-  );
-
-  ColumnFilters<int> get revealedAtUtc => $composableBuilder(
-    column: $table.revealedAtUtc,
     builder: (column) => ColumnFilters(column),
   );
 
@@ -12272,11 +12148,6 @@ class $$TitlesTableOrderingComposer
     builder: (column) => ColumnOrderings(column),
   );
 
-  ColumnOrderings<bool> get pendingFirstReveal => $composableBuilder(
-    column: $table.pendingFirstReveal,
-    builder: (column) => ColumnOrderings(column),
-  );
-
   ColumnOrderings<String> get latestTitle => $composableBuilder(
     column: $table.latestTitle,
     builder: (column) => ColumnOrderings(column),
@@ -12284,11 +12155,6 @@ class $$TitlesTableOrderingComposer
 
   ColumnOrderings<String> get latestVersionId => $composableBuilder(
     column: $table.latestVersionId,
-    builder: (column) => ColumnOrderings(column),
-  );
-
-  ColumnOrderings<int> get revealedAtUtc => $composableBuilder(
-    column: $table.revealedAtUtc,
     builder: (column) => ColumnOrderings(column),
   );
 
@@ -12345,11 +12211,6 @@ class $$TitlesTableAnnotationComposer
     builder: (column) => column,
   );
 
-  GeneratedColumn<bool> get pendingFirstReveal => $composableBuilder(
-    column: $table.pendingFirstReveal,
-    builder: (column) => column,
-  );
-
   GeneratedColumn<String> get latestTitle => $composableBuilder(
     column: $table.latestTitle,
     builder: (column) => column,
@@ -12357,11 +12218,6 @@ class $$TitlesTableAnnotationComposer
 
   GeneratedColumn<String> get latestVersionId => $composableBuilder(
     column: $table.latestVersionId,
-    builder: (column) => column,
-  );
-
-  GeneratedColumn<int> get revealedAtUtc => $composableBuilder(
-    column: $table.revealedAtUtc,
     builder: (column) => column,
   );
 
@@ -12434,10 +12290,8 @@ class $$TitlesTableTableManager
               ({
                 Value<String> sessionId = const Value.absent(),
                 Value<String> placeholder = const Value.absent(),
-                Value<bool> pendingFirstReveal = const Value.absent(),
                 Value<String?> latestTitle = const Value.absent(),
                 Value<String?> latestVersionId = const Value.absent(),
-                Value<int?> revealedAtUtc = const Value.absent(),
                 Value<String?> sourceVersions = const Value.absent(),
                 Value<String?> sourceSetHash = const Value.absent(),
                 Value<int?> generatedAtUtc = const Value.absent(),
@@ -12445,10 +12299,8 @@ class $$TitlesTableTableManager
               }) => TitlesCompanion(
                 sessionId: sessionId,
                 placeholder: placeholder,
-                pendingFirstReveal: pendingFirstReveal,
                 latestTitle: latestTitle,
                 latestVersionId: latestVersionId,
-                revealedAtUtc: revealedAtUtc,
                 sourceVersions: sourceVersions,
                 sourceSetHash: sourceSetHash,
                 generatedAtUtc: generatedAtUtc,
@@ -12458,10 +12310,8 @@ class $$TitlesTableTableManager
               ({
                 required String sessionId,
                 required String placeholder,
-                Value<bool> pendingFirstReveal = const Value.absent(),
                 Value<String?> latestTitle = const Value.absent(),
                 Value<String?> latestVersionId = const Value.absent(),
-                Value<int?> revealedAtUtc = const Value.absent(),
                 Value<String?> sourceVersions = const Value.absent(),
                 Value<String?> sourceSetHash = const Value.absent(),
                 Value<int?> generatedAtUtc = const Value.absent(),
@@ -12469,10 +12319,8 @@ class $$TitlesTableTableManager
               }) => TitlesCompanion.insert(
                 sessionId: sessionId,
                 placeholder: placeholder,
-                pendingFirstReveal: pendingFirstReveal,
                 latestTitle: latestTitle,
                 latestVersionId: latestVersionId,
-                revealedAtUtc: revealedAtUtc,
                 sourceVersions: sourceVersions,
                 sourceSetHash: sourceSetHash,
                 generatedAtUtc: generatedAtUtc,

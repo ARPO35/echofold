@@ -1,21 +1,15 @@
-/// 实时阅读流：连续排版、字素渐显与逐层折叠。
+/// 实时阅读流：连续排版与逐层折叠。
 ///
-/// - 同一流内相邻段直接拼接文字，不补空格也不加换行；说话人身份、可见层级、
+/// - 同一流内相邻段直接拼接文字，不补空格也不加换行；可见层级、
 ///   折叠状态、未恢复 GAP 与原文显式断行处开新流。GAP 单独居中一行。
-/// - Partial 是唯一可替换的尾部；FINAL 到达时从已显示的共同前缀接续，迟到身份
-///   重排不改文字，因此不重播。
-/// - 渐显由单个视口 Ticker 按 24ms/字素推进；未显示字素以透明样式保留最终几何
-///   尺寸，跟随、锚点与滚动都不等动画完成。隐藏页、屏外、已恢复内容与减少动态
-///   效果立即完整。
+/// - Partial 是唯一可替换的尾部；FINAL 到达即完整显示，无字素渐显。
 /// - 自由阅读下新内容不抢位置，用首个可见段的文字锚点补偿布局变化。
 library;
 
 import 'dart:async';
 
-import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
-import 'package:flutter/scheduler.dart';
 
 import '../../app/app_contract.dart' as contract;
 import '../../domain/models.dart';
@@ -23,7 +17,6 @@ import '../motion/echo_motion.dart';
 import 'segment_actions.dart';
 import 'segment_labels.dart';
 import 'spring_fold.dart';
-import 'text_reveal.dart';
 import 'transcript_flow.dart';
 
 /// 阅读区。
@@ -43,33 +36,19 @@ class TranscriptReader extends StatefulWidget {
   State<TranscriptReader> createState() => _TranscriptReaderState();
 }
 
-class _TranscriptReaderState extends State<TranscriptReader>
-    with SingleTickerProviderStateMixin {
-  /// Partial 在渐显状态里的保留键；段 ID 不会是它。
-  static const String _partialKey = 'live-partial';
-
-  /// 透明占位样式：保留排版，但不显示文字。
-  static const TextStyle _hidden = TextStyle(color: Color(0x00000000));
-
+class _TranscriptReaderState extends State<TranscriptReader> {
   final ScrollController _scroll = ScrollController();
   final GlobalKey _viewportKey = GlobalKey();
   final Map<String, GlobalKey> _flowKeys = <String, GlobalKey>{};
   final Map<String, GlobalKey> _gapKeys = <String, GlobalKey>{};
-  final TranscriptReveal _reveal = TranscriptReveal();
-  late final Ticker _ticker = createTicker(_tick);
 
   List<TranscriptFlow> _flows = const <TranscriptFlow>[];
   Map<String, TranscriptFlow> _flowOfSegment = const <String, TranscriptFlow>{};
   contract.TranscriptUiState _last = const contract.TranscriptUiState.empty();
   EchoMotion _motion = EchoMotion.standard;
-  bool _tickerEnabled = true;
   bool _userScrolling = false;
-  bool _synced = false;
   bool _disposed = false;
 
-  /// 上一帧已显示的 Partial 前缀，用于 FINAL 接续。
-  String _partialPrefix = '';
-  int _revealedInRun = 0;
   _Hit? _doubleTapHit;
   _Hit? _longPressHit;
 
@@ -81,31 +60,18 @@ class _TranscriptReaderState extends State<TranscriptReader>
 
   bool get _followBottom => _last.mode == contract.ReadingMode.followBottom;
 
-  bool get _tickerPermitted =>
-      widget.active && _tickerEnabled && !_motion.reduceMotion;
-
-  bool get _shouldAnimate => _tickerPermitted && _synced && _followBottom;
-
   @override
   void initState() {
     super.initState();
     _controller.addListener(_handleControllerChanged);
     _last = _controller.transcript;
     _setFlows(_last.segments);
-    _syncReveal(sessionChanged: true);
-    _synced = true;
   }
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
     _motion = EchoMotion.of(context);
-    _tickerEnabled = TickerMode.valuesOf(context).enabled;
-    if (!_tickerEnabled || _motion.reduceMotion) {
-      _stopTicker();
-      _reveal.revealAll();
-      _syncPartialPrefix();
-    }
   }
 
   @override
@@ -115,14 +81,7 @@ class _TranscriptReaderState extends State<TranscriptReader>
       oldWidget.controller.removeListener(_handleControllerChanged);
       widget.controller.addListener(_handleControllerChanged);
       _resetSession();
-      _synced = false;
       _handleControllerChanged();
-    }
-    if (oldWidget.active != widget.active) {
-      // 离开页面时补齐未显示内容；回到页面时已存在内容立即完整，不补播。
-      _stopTicker();
-      _reveal.revealAll();
-      _syncPartialPrefix();
     }
   }
 
@@ -130,10 +89,6 @@ class _TranscriptReaderState extends State<TranscriptReader>
   void dispose() {
     _disposed = true;
     _controller.removeListener(_handleControllerChanged);
-    if (_ticker.isActive) {
-      _ticker.stop();
-    }
-    _ticker.dispose();
     _scroll.dispose();
     super.dispose();
   }
@@ -143,8 +98,6 @@ class _TranscriptReaderState extends State<TranscriptReader>
     _gapKeys.clear();
     _flows = const <TranscriptFlow>[];
     _flowOfSegment = const <String, TranscriptFlow>{};
-    _reveal.reset();
-    _partialPrefix = '';
   }
 
   void _handleControllerChanged() {
@@ -169,8 +122,6 @@ class _TranscriptReaderState extends State<TranscriptReader>
     if (sessionChanged || segmentsChanged) {
       _setFlows(next.segments);
     }
-    _syncReveal(sessionChanged: sessionChanged);
-    _synced = true;
     if (!mounted) {
       return;
     }
@@ -209,9 +160,7 @@ class _TranscriptReaderState extends State<TranscriptReader>
           before.visibleText != after.visibleText ||
           before.visibleLayer != after.visibleLayer ||
           before.isFolded != after.isFolded ||
-          before.manualExpanded != after.manualExpanded ||
-          !listEquals(before.speakerIds, after.speakerIds) ||
-          !listEquals(before.speakerLabels, after.speakerLabels)) {
+          before.manualExpanded != after.manualExpanded) {
         return false;
       }
     }
@@ -231,104 +180,6 @@ class _TranscriptReaderState extends State<TranscriptReader>
     final Set<String> alive = <String>{for (final TranscriptFlow flow in flows) flow.id};
     _flowKeys.removeWhere((String key, _) => !alive.contains(key));
     _gapKeys.removeWhere((String key, _) => !alive.contains(key));
-  }
-
-  void _syncReveal({required bool sessionChanged}) {
-    final bool animateNew = _shouldAnimate && !sessionChanged;
-    final List<RevealInput> inputs = <RevealInput>[];
-    for (final TranscriptFlow flow in _flows) {
-      if (flow.isGapMarker) {
-        continue;
-      }
-      for (final contract.SegmentView segment in flow.segments) {
-        final String id = segment.segment.id;
-        final String text = segment.visibleText;
-        final bool known = _reveal.isKnown(id);
-        final int inherit = !known &&
-                _partialPrefix.isNotEmpty &&
-                text.startsWith(_partialPrefix)
-            ? _partialPrefix.characters.length
-            : 0;
-        inputs.add(RevealInput(
-          id,
-          text,
-          inheritPrefix: inherit,
-          animate: known ? (animateNew && _segmentOnScreen(id)) : animateNew,
-        ));
-      }
-    }
-    final String? partial = _last.livePartialText;
-    final bool hasPartial = partial != null && partial.isNotEmpty;
-    if (hasPartial) {
-      inputs.add(RevealInput(_partialKey, partial, animate: animateNew));
-    }
-    _reveal.sync(inputs);
-    _syncPartialPrefix();
-    if (_reveal.hasPending && _tickerPermitted) {
-      _startTicker();
-    } else {
-      _stopTicker();
-    }
-  }
-
-  void _syncPartialPrefix() {
-    final String? partial = _last.livePartialText;
-    _partialPrefix = partial == null || partial.isEmpty
-        ? ''
-        : _reveal.shownText(_partialKey);
-  }
-
-  void _startTicker() {
-    if (_ticker.isActive) {
-      return;
-    }
-    _revealedInRun = 0;
-    _ticker.start();
-  }
-
-  void _stopTicker() {
-    if (_ticker.isActive) {
-      _ticker.stop();
-    }
-  }
-
-  void _tick(Duration elapsed) {
-    if (_disposed || !mounted) {
-      return;
-    }
-    final int stepUs = _reveal.step.inMicroseconds;
-    final int target = elapsed.inMicroseconds ~/ stepUs + 1;
-    if (target <= _revealedInRun) {
-      return;
-    }
-    final int count = target - _revealedInRun;
-    _revealedInRun = target;
-    final bool changed = _reveal.advance(count);
-    _syncPartialPrefix();
-    if (!_reveal.hasPending) {
-      _stopTicker();
-    }
-    if (changed) {
-      setState(() {});
-    }
-  }
-
-  /// 段当前是否在视口内；只用于判断“屏外更新立即完整”。
-  bool _segmentOnScreen(String segmentId) {
-    final TranscriptFlow? flow = _flowOfSegment[segmentId];
-    final RenderBox? viewport = _viewportBox();
-    if (flow == null || viewport == null || flow.isGapMarker) {
-      return false;
-    }
-    final RenderParagraph? paragraph = _paragraphOf(flow.id);
-    final int? start = flow.starts[segmentId];
-    if (paragraph == null || start == null || !paragraph.attached) {
-      return false;
-    }
-    final double top = paragraph.localToGlobal(Offset.zero).dy +
-        paragraph.getOffsetForCaret(TextPosition(offset: start), Rect.zero).dy;
-    final double viewportTop = viewport.localToGlobal(Offset.zero).dy;
-    return top < viewportTop + viewport.size.height && top + 24 > viewportTop;
   }
 
   RenderBox? _viewportBox() {
@@ -634,74 +485,10 @@ class _TranscriptReaderState extends State<TranscriptReader>
   }
 
   List<InlineSpan> _spans(TranscriptFlow flow) {
-    final List<InlineSpan> spans = <InlineSpan>[];
-    for (final contract.SegmentView segment in flow.segments) {
-      final String text = segment.visibleText;
-      final String shown = _reveal.shownText(segment.segment.id);
-      if (shown.isEmpty) {
-        spans.add(TextSpan(text: text, style: _hidden));
-        continue;
-      }
-      if (shown.length >= text.length) {
-        spans.add(TextSpan(text: text));
-        continue;
-      }
-      spans.add(TextSpan(text: shown));
-      spans.add(TextSpan(text: text.substring(shown.length), style: _hidden));
-    }
-    return spans;
-  }
-
-  bool _showsSpeakerHeader(TranscriptFlow flow) {
-    if (flow.isGapMarker || _controller is! contract.LocalTranscriptActions) {
-      return false;
-    }
-    final contract.SegmentView segment = flow.first;
-    return segment.speakerIds.isNotEmpty || segment.speakerLabels.isNotEmpty;
-  }
-
-  Widget _speakerHeader(TranscriptFlow flow) {
-    final contract.LocalTranscriptActions controller =
-        _controller as contract.LocalTranscriptActions;
-    final contract.SegmentView segment = flow.first;
-    final Map<String, String> speakers = controller.speakers;
-    return Padding(
-      padding: const EdgeInsets.only(top: 6, bottom: 2),
-      child: Wrap(
-        spacing: 8,
-        runSpacing: 4,
-        crossAxisAlignment: WrapCrossAlignment.center,
-        children: <Widget>[
-          for (final String id in segment.speakerIds)
-            ActionChip(
-              key: ValueKey<String>('reading-speaker-$id-${flow.id}'),
-              label: Text(speakers[id] ?? id),
-              tooltip: '说话人改名',
-              onPressed: () => unawaited(showRenameSpeakerDialog(
-                context,
-                controller: controller,
-                speakerId: id,
-              )),
-            ),
-          for (final String label in segment.speakerLabels.where((String label) =>
-              !segment.speakerIds
-                  .any((String id) => (speakers[id] ?? id) == label)))
-            Chip(label: Text(label)),
-          if (segment.speakerLabels.length > 1) const Text('混合音频 · 无逐词归属'),
-          if (segment.speakerManual) const Text('人工纠正'),
-          IconButton(
-            key: ValueKey<String>('reading-assign-${flow.id}'),
-            tooltip: '纠正说话人',
-            icon: const Icon(Icons.edit_outlined),
-            onPressed: () => unawaited(showAssignSpeakerDialog(
-              context,
-              controller: controller,
-              segment: segment,
-            )),
-          ),
-        ],
-      ),
-    );
+    return <InlineSpan>[
+      for (final contract.SegmentView segment in flow.segments)
+        TextSpan(text: segment.visibleText),
+    ];
   }
 
   List<Widget> _statusRows(TranscriptFlow flow, ThemeData theme) {
@@ -800,7 +587,6 @@ class _TranscriptReaderState extends State<TranscriptReader>
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
-          if (_showsSpeakerHeader(flow)) _speakerHeader(flow),
           hit,
           ..._statusRows(flow, theme),
         ],
@@ -857,7 +643,6 @@ class _TranscriptReaderState extends State<TranscriptReader>
   Widget _buildPartial(BuildContext context, contract.TranscriptUiState state) {
     final ThemeData theme = Theme.of(context);
     final String text = state.livePartialText!;
-    final String shown = _reveal.shownText(_partialKey);
     final String? startMs = state.livePartialStartMs?.toString();
     final String range =
         startMs != null && state.livePartialEndMs != null
@@ -897,11 +682,7 @@ class _TranscriptReaderState extends State<TranscriptReader>
           const SizedBox(height: 6),
           Text.rich(
             key: const ValueKey<String>('reading-partial-text'),
-            TextSpan(children: <InlineSpan>[
-              if (shown.isNotEmpty) TextSpan(text: shown),
-              if (shown.length < text.length)
-                TextSpan(text: text.substring(shown.length), style: _hidden),
-            ]),
+            TextSpan(text: text),
             style: style,
           ),
         ],

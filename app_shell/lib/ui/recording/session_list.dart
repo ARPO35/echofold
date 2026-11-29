@@ -1,8 +1,6 @@
 /// 录音列表：原生目录 + Drift 标题/转写的联合视图。
 ///
-/// 标题首展资格只在条目真正与视口相交时启动；动画完成、且版本仍是当前版本时
-/// 才通过 CAS 标记 revealed。换页、离开、版本更新或减少动态效果都有明确路径：
-/// 前者不记，后者首帧可见即记。
+/// 标题在生成后立即完整展示，无首展动画与 revealed CAS 标记。
 library;
 
 import 'dart:async';
@@ -34,17 +32,10 @@ class SessionListPanel extends StatefulWidget {
 }
 
 class _SessionListPanelState extends State<SessionListPanel> {
-  final GlobalKey _viewportKey = GlobalKey();
-  final Map<String, GlobalKey> _itemKeys = <String, GlobalKey>{};
-  final Map<String, String> _marking = <String, String>{};
-  final Set<String> _marked = <String>{};
-  bool _checkScheduled = false;
-
   @override
   void initState() {
     super.initState();
     widget.app.addListener(_onAppChanged);
-    _scheduleCheck();
   }
 
   @override
@@ -54,11 +45,6 @@ class _SessionListPanelState extends State<SessionListPanel> {
       oldWidget.app.removeListener(_onAppChanged);
       widget.app.addListener(_onAppChanged);
     }
-    if (!widget.active) {
-      // 离开页面：未完成的动画不产生 revealed，回到页面后重新开始。
-      _marking.clear();
-    }
-    _scheduleCheck();
   }
 
   @override
@@ -70,80 +56,6 @@ class _SessionListPanelState extends State<SessionListPanel> {
   void _onAppChanged() {
     if (!mounted) return;
     setState(() {});
-    _scheduleCheck();
-  }
-
-  void _scheduleCheck() {
-    if (_checkScheduled) return;
-    _checkScheduled = true;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      _checkScheduled = false;
-      if (!mounted) return;
-      _checkVisibility();
-    });
-  }
-
-  void _checkVisibility() {
-    if (!widget.active) return;
-    final RenderBox? viewport =
-        _viewportKey.currentContext?.findRenderObject() as RenderBox?;
-    if (viewport == null || !viewport.hasSize) return;
-    final Rect viewportRect = viewport.localToGlobal(Offset.zero) & viewport.size;
-    if (viewportRect.height <= 0) return;
-    for (final SessionCardView card in widget.app.sessions) {
-      if (!card.titleNeedsAnimation) continue;
-      final String? version = card.title.latestVersionId;
-      if (version == null) continue;
-      final GlobalKey? key = _itemKeys[card.session.id];
-      final RenderBox? box = key?.currentContext?.findRenderObject() as RenderBox?;
-      if (box == null || !box.hasSize) continue;
-      final Rect itemRect = box.localToGlobal(Offset.zero) & box.size;
-      final Rect visible = itemRect.intersect(viewportRect);
-      if (visible.height <= 2) continue;
-      _startReveal(card, version);
-    }
-  }
-
-  void _startReveal(SessionCardView card, String version) {
-    final String id = card.session.id;
-    final String token = '$id:$version';
-    if (_marked.contains(token) || _marking[id] == version) return;
-    final EchoMotion motion = EchoMotion.of(context);
-    if (motion.reduceMotion) {
-      // 减少动态效果：首帧实际可见即完成，不排动画。
-      _marking[id] = version;
-      unawaited(_complete(id, version));
-      return;
-    }
-    setState(() => _marking[id] = version);
-    unawaited(Future<void>.delayed(motion.base).then((_) => _complete(id, version)));
-  }
-
-  Future<void> _complete(String sessionId, String version) async {
-    if (!mounted) return;
-    if (_marking[sessionId] != version) return;
-    SessionCardView? current;
-    for (final SessionCardView card in widget.app.sessions) {
-      if (card.session.id == sessionId) {
-        current = card;
-        break;
-      }
-    }
-    if (!widget.active ||
-        current == null ||
-        !current.titleNeedsAnimation ||
-        current.title.latestVersionId != version) {
-      // 换页、离开或版本变化：不消费旧的首次展示资格；新版本下一帧自行开始。
-      if (mounted) setState(() => _marking.remove(sessionId));
-      _scheduleCheck();
-      return;
-    }
-    await widget.app.markTitleRevealed(sessionId: sessionId, versionId: version);
-    if (!mounted) return;
-    setState(() {
-      _marking.remove(sessionId);
-      _marked.add('$sessionId:$version');
-    });
   }
 
   Future<void> _delete(SessionCardView card) async {
@@ -225,25 +137,18 @@ class _SessionListPanelState extends State<SessionListPanel> {
         for (final SessionCardView card in sessions) _card(card),
       ]);
     }
-    return NotificationListener<ScrollNotification>(
-      onNotification: (ScrollNotification _) {
-        _scheduleCheck();
-        return false;
-      },
-      child: SingleChildScrollView(
-        key: _viewportKey,
-        padding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: <Widget>[
-            Text('录音列表', style: text.headlineLarge),
-            const SizedBox(height: 8),
-            Text('原生目录是音频权威；标题与转写按已提交版本展示。',
-                style: text.bodySmall?.copyWith(color: colors.onSurfaceVariant)),
-            const SizedBox(height: 20),
-            body,
-          ],
-        ),
+    return SingleChildScrollView(
+      padding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Text('录音列表', style: text.headlineLarge),
+          const SizedBox(height: 8),
+          Text('原生目录是音频权威；标题与转写按已提交版本展示。',
+              style: text.bodySmall?.copyWith(color: colors.onSurfaceVariant)),
+          const SizedBox(height: 20),
+          body,
+        ],
       ),
     );
   }
@@ -251,33 +156,9 @@ class _SessionListPanelState extends State<SessionListPanel> {
   Widget _card(SessionCardView card) {
     final SessionRecord session = card.session;
     final String id = session.id;
-    final GlobalKey key = _itemKeys.putIfAbsent(id, () => GlobalKey());
     final bool selected = widget.app.selectedSessionId == id;
-    final bool marking = _marking[id] == card.title.latestVersionId;
-    final EchoMotion motion = EchoMotion.of(context);
     final ColorScheme colors = Theme.of(context).colorScheme;
-    final Widget title = card.titleNeedsAnimation
-        ? TweenAnimationBuilder<double>(
-            key: ValueKey<String>(
-                'title-reveal-$id:${card.title.latestVersionId}:${marking ? 'run' : 'idle'}'),
-            tween: Tween<double>(begin: marking ? 0 : 1, end: 1),
-            duration: marking ? motion.base : Duration.zero,
-            curve: motion.fadeCurve,
-            builder: (BuildContext context, double value, Widget? child) =>
-                Opacity(
-              opacity: value,
-              child: Transform.translate(
-                offset: Offset(0, (1 - value) * motion.titleShift),
-                child: child,
-              ),
-            ),
-            child: Text(card.title.displayTitle,
-                maxLines: 2, overflow: TextOverflow.ellipsis),
-          )
-        : Text(card.title.displayTitle,
-            maxLines: 2, overflow: TextOverflow.ellipsis);
     return Padding(
-      key: key,
       padding: const EdgeInsets.only(bottom: 10),
       child: Material(
         color: selected ? colors.secondaryContainer : colors.surfaceContainerLow,
@@ -285,7 +166,8 @@ class _SessionListPanelState extends State<SessionListPanel> {
         clipBehavior: Clip.antiAlias,
         child: ListTile(
         onTap: () => widget.app.selectSession(id),
-        title: title,
+        title: Text(card.title.displayTitle,
+            maxLines: 2, overflow: TextOverflow.ellipsis),
         subtitle: Text(
           '${_stateLabel(session.state)} · ${formatDuration(session.durationMs)} · '
           '${_bytes(session.audioBytes)}${session.gapCount > 0 ? ' · 缺口 ${session.gapCount}' : ''}'
