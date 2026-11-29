@@ -1,6 +1,5 @@
 package com.echofold.app
 
-import com.echofold.asr.engine.LocalSpeechSegment
 import com.echofold.core.asr.engine.AsrConfig
 import com.echofold.core.asr.engine.AsrEngine
 import com.echofold.core.asr.engine.ModelRef
@@ -52,7 +51,7 @@ class RerecognitionBridgeTest {
                         // 模拟推理期间切换当前活动模型；固定租约不能跟着切换。
                         selected = selected.copy(modelVersion = "new-v3")
                     }
-                    override fun flushSegment() { callback(LocalSpeechSegment("真实引擎回调", 5, 15, 0, 10_000_000)) }
+                    override fun flushSegment() { callback("真实引擎回调") }
                     override fun close() { closed = true }
                 }
             },

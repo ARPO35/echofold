@@ -128,13 +128,9 @@ class _RecordingPageState extends State<RecordingPage>
         builder: (BuildContext context) => AlertDialog(
           title: const Text('导入本地模型'),
           content: const Text(
-              '请选择包含 model.int8.onnx、tokens.txt、silero_vad.onnx、speaker.onnx 的模型目录。'
-              'SenseVoiceSmall INT8 + Silero VAD + ERes2Net 全部在手机本地运行，不上传音频。'
-              '将核验固定文件大小和 SHA-256；源目录不变。手动导入不代表发布者签名。'
-              'SenseVoice 使用 FunASR Model License 1.1'
-              '（https://github.com/modelscope/FunASR/blob/main/MODEL_LICENSE），'
-              'Silero 使用 MIT，ERes2Net 使用 Apache-2.0；请遵守各模型许可。'
-              '旧 X-ASR 包不能用于此路线。'),
+              '请选择包含 artifacts/ 的 X-ASR 模型根目录。固定四文件共约 169 MB，导入另需约 510 MB 暂存空间。'
+              '将核验固定文件大小和 SHA-256；源目录保持不变。手动导入不代表发布者签名。'
+              'X-ASR 权重使用 Apache-2.0 许可，全部在手机本地运行，不上传音频。'),
           actions: <Widget>[
             EchoPress(
               child: TextButton(
@@ -719,11 +715,7 @@ class _RecordingPageState extends State<RecordingPage>
           if (admin == null)
             Text('设置实例尚未装配。', style: text.bodyMedium)
           else
-            // LlmSettingsPanel 自带 ListView；嵌入页面滚动时必须给出有限高度。
-            SizedBox(
-              height: 640,
-              child: LlmSettingsPanel(settings: admin.llmSettings),
-            ),
+            LlmSettingsPanel(settings: admin.llmSettings),
           const SizedBox(height: 28),
           Text('隐私', style: text.titleMedium),
           const SizedBox(height: 8),

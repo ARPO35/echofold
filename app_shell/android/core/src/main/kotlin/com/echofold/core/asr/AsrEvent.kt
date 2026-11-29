@@ -10,7 +10,6 @@ enum class AsrEventKind(val wireName: String) {
     FINAL("final"),
     HEALTH("health"),
     GAP("gap"),
-    SPEAKER("speaker"),
 }
 
 /** 稳定事件 ID 的构造规则：`sessionId:generation:kind:seq`。 */
@@ -126,9 +125,10 @@ sealed interface AsrEvent {
         val capturedStartMs: Long,
         val capturedEndMs: Long,
         val chunkIds: List<String>,
-        override val eventId: String = AsrEventIds.of(sessionId, generation, AsrEventKind.FINAL, seq),
+        // 固定识别模型身份；重识别据此拒绝与原证据不一致的模型。
         val modelId: String? = null,
         val modelVersion: String? = null,
+        override val eventId: String = AsrEventIds.of(sessionId, generation, AsrEventKind.FINAL, seq),
     ) : AsrEvent {
         override val kind: AsrEventKind get() = AsrEventKind.FINAL
 
@@ -150,35 +150,6 @@ sealed interface AsrEvent {
                 require(chunkId.isNotBlank()) { "chunkIds 元素不能为空白字符串" }
                 require(seen.add(chunkId)) { "chunkIds 不能包含重复值：$chunkId" }
             }
-        }
-    }
-
-    /** 可修订的说话人区间，独立于不可变的文字证据。 */
-    @Serializable
-    @SerialName("speaker")
-    data class Speaker(
-        override val sessionId: String,
-        override val generation: Long,
-        override val seq: Long,
-        val capturedStartMs: Long,
-        val capturedEndMs: Long,
-        val speakerId: String?,
-        val status: String,
-        val revision: Long,
-        val confidence: Double?,
-        val modelId: String,
-        val modelVersion: String,
-        override val eventId: String = AsrEventIds.of(sessionId, generation, AsrEventKind.SPEAKER, seq),
-    ) : AsrEvent {
-        override val kind: AsrEventKind get() = AsrEventKind.SPEAKER
-        init {
-            requireSessionEvent(sessionId, generation, seq, eventId, kind)
-            require(capturedStartMs >= 0 && capturedEndMs > capturedStartMs)
-            require(status in setOf("CONFIRMED", "PENDING", "OVERLAP"))
-            require(if (status == "CONFIRMED") !speakerId.isNullOrBlank() else speakerId == null)
-            require(revision >= 0)
-            require(confidence == null || confidence.isFinite() && confidence in 0.0..1.0)
-            require(modelId.isNotBlank() && modelVersion.isNotBlank())
         }
     }
 

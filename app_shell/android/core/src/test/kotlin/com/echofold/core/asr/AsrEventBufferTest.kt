@@ -38,28 +38,4 @@ class AsrEventBufferTest {
         assertEquals(480L, payload["capturedEndMs"])
         assertFalse(payload.containsKey("text"))
     }
-    @Test fun `speaker区间独立序列化且不能伪造确认身份`() {
-        val speaker = AsrEvent.Speaker("session", 2, 8, 100, 900,
-            "speaker-2", "CONFIRMED", 3, 0.8, "sensevoice", "1.0.0")
-        assertEquals(speaker, AsrEventJson.decode(AsrEventJson.encode(speaker)))
-        val payload = AsrEventJson.toChannelMap(speaker)
-        assertEquals("speaker", payload["kind"])
-        assertEquals("session:2:speaker:8", payload["eventId"])
-        assertFalse(payload.containsKey("text"))
-        assertThrows(IllegalArgumentException::class.java) { speaker.copy(speakerId = null) }
-        assertThrows(IllegalArgumentException::class.java) { speaker.copy(status = "PENDING") }
-        assertThrows(IllegalArgumentException::class.java) { speaker.copy(confidence = Double.NaN) }
-    }
-
-    @Test fun `标签无法驱逐已经接受的FINAL`() {
-        val buffer = AsrEventBuffer(1)
-        val final = AsrEvent.Final("session", 0, 0, "final", "证据", 1, 0, 1, 0, 1, listOf("chunk"))
-        assertTrue(buffer.offer(final))
-        assertFalse(buffer.offer(AsrEvent.Speaker("session", 0, 1, 0, 1,
-            null, "PENDING", 1, null, "sensevoice", "1")))
-        val delivered = mutableListOf<AsrEvent>()
-        buffer.deliver { delivered.add(it) }
-        assertEquals(listOf(final), delivered)
-    }
-
 }

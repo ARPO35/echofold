@@ -34,7 +34,7 @@ import java.util.UUID
 class MainActivity : FlutterActivity() {
     private var visible = false
     private var modelImportResult: MethodChannel.Result? = null
-    private lateinit var models: BuiltinLocalSpeechBundle
+    private lateinit var models: BuiltinXAsrBundle
     private lateinit var rerecognition: RerecognitionBridge
     private lateinit var recordings: RecordingSessionService
     private lateinit var mediaExporter: Media3AudioExporter
@@ -65,7 +65,7 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
-        models = BuiltinLocalSpeechBundle.acquire(applicationContext)
+        models = BuiltinXAsrBundle.acquire(applicationContext)
         val recordingRoot = File(filesDir, "recording")
         rerecognition = RerecognitionBridge(
             { FileSessionStore(File(recordingRoot, "sessions.json")) },

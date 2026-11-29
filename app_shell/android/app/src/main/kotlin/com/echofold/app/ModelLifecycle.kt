@@ -103,7 +103,7 @@ internal class ModelLifecycle(
             if (installationId != null) {
                 val model = repository.find(installationId)
                     ?: throw ModelOperationException("MODEL_ROLLBACK_FAILED", "模型安装不存在：$installationId")
-                if (!compatible(model)) throw ModelOperationException("MODEL_ROLLBACK_FAILED", "只能回滚到兼容的本地语音模型包")
+                if (!compatible(model)) throw ModelOperationException("MODEL_ROLLBACK_FAILED", "只能回滚到兼容的 X-ASR 模型")
                 if (model.state != InstallationState.ACTIVE) {
                     throw ModelOperationException("MODEL_ROLLBACK_FAILED", "待删除的模型安装不能回滚：$installationId")
                 }

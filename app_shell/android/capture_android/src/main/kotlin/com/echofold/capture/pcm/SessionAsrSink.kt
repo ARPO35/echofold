@@ -25,22 +25,10 @@ class SessionAsrSink(
     private val config: AsrConfig,
     private val engine: AsrEngine,
     private val onFailure: (AsrEngineException) -> Unit = {},
-    private val onOverload: (AsrOverload) -> Unit = {},
-) : LifecycleAsrSink, OverloadAwareAsrSink {
+) : LifecycleAsrSink {
 
     @Volatile private var closed = false
     private var terminalFailure: AsrEngineException? = null
-    private val pendingOverload = java.util.concurrent.atomic.AtomicReference<AsrOverload?>()
-
-    override fun invalidatePending(overload: AsrOverload) { pendingOverload.set(overload) }
-
-    @Synchronized
-    override fun resetAfterOverload(overload: AsrOverload) {
-        if (closed) return
-        engine.discardPendingAudio()
-        onOverload(overload)
-        pendingOverload.compareAndSet(overload, null)
-    }
 
     init {
         require(sessionId.isNotBlank())

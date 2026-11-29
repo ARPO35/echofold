@@ -61,7 +61,7 @@ class SessionAsrSinkTest {
     fun `推理故障显式报告且向分发器抛出`() {
         val engine = Engine().apply { failure = IllegalStateException("runtime stopped") }
         val reported = AtomicInteger()
-        val sink = SessionAsrSink("s", config, engine, onFailure = { reported.incrementAndGet() })
+        val sink = SessionAsrSink("s", config, engine) { reported.incrementAndGet() }
         val error = assertThrows(AsrEngineException::class.java) { sink.accept(frame()) }
         assertEquals("ASR PCM 处理失败：runtime stopped", error.message)
         assertEquals(1, reported.get())
@@ -86,7 +86,7 @@ class SessionAsrSinkTest {
     fun `终止故障后不重放PCM不再冲刷且只报告一次`() {
         val engine = Engine().apply { failure = AsrEngineException("FINAL过载") }
         val reported = AtomicInteger()
-        val sink = SessionAsrSink("s", config, engine, onFailure = { reported.incrementAndGet() })
+        val sink = SessionAsrSink("s", config, engine) { reported.incrementAndGet() }
         val failure = assertThrows(AsrEngineException::class.java) { sink.accept(frame()) }
         engine.failure = null
         assertSame(failure, assertThrows(AsrEngineException::class.java) { sink.accept(frame()) })

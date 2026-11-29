@@ -1,8 +1,8 @@
 /// 连续排版的分流规则。
 ///
 /// 同一流内相邻段的 [contract.SegmentView.visibleText] 直接拼接，不补空格也不加
-/// 换行；说话人身份、可见层级、折叠状态、未恢复 GAP 与原文显式断行都会开始新的
-/// 流。Partial 不进入流，作为可替换尾部单独渲染。
+/// 换行；可见层级、折叠状态、未恢复 GAP 与原文显式断行都会开始新的流。
+/// Partial 不进入流，作为可替换尾部单独渲染。
 library;
 
 import '../../app/app_contract.dart' as contract;
@@ -50,13 +50,6 @@ final class TranscriptFlow {
 bool isGapMarker(contract.SegmentView segment) =>
     segment.isGap && segment.visibleText == TranscriptSegment.gapDisplayText;
 
-/// 说话人身份签名；身份或人工标签变化都会断流。
-String speakerSignatureOf(contract.SegmentView segment) {
-  final List<String> ids = segment.speakerIds.toList()..sort();
-  final List<String> labels = segment.speakerLabels.toList()..sort();
-  return '${ids.join(',')}|${labels.join(',')}';
-}
-
 /// 单个流的排版上限（UTF-16 单元）。
 ///
 /// 只用于把无界长段落拆成可虚拟化的块；达到上限时从下一段开始新流，不会插入
@@ -69,7 +62,6 @@ List<TranscriptFlow> groupTranscriptFlows(List<contract.SegmentView> segments) {
   final List<contract.SegmentView> current = <contract.SegmentView>[];
   final StringBuffer buffer = StringBuffer();
   final Map<String, int> starts = <String, int>{};
-  String previousSignature = '';
 
   void flush() {
     if (current.isEmpty) {
@@ -92,19 +84,11 @@ List<TranscriptFlow> groupTranscriptFlows(List<contract.SegmentView> segments) {
     if (segment.visibleText.isEmpty) {
       continue;
     }
-    // 每段只算一次签名，避免相邻比较重复排序。
-    final String signature = speakerSignatureOf(segment);
     if (current.isNotEmpty &&
-        (_startsNewFlow(
-              current.last,
-              segment,
-              previousSignature: previousSignature,
-              nextSignature: signature,
-            ) ||
+        (_startsNewFlow(current.last, segment) ||
             buffer.length + segment.visibleText.length > transcriptFlowMaxUnits)) {
       flush();
     }
-    previousSignature = signature;
     starts[segment.segment.id] = buffer.length;
     buffer.write(segment.visibleText);
     current.add(segment);
@@ -118,11 +102,9 @@ List<TranscriptFlow> groupTranscriptFlows(List<contract.SegmentView> segments) {
 
 bool _startsNewFlow(
   contract.SegmentView previous,
-  contract.SegmentView next, {
-  required String previousSignature,
-  required String nextSignature,
-}) {
-  if (isGapMarker(previous) || isGapMarker(next)) {
+  contract.SegmentView next,
+) {
+  if (previous.isGap || next.isGap) {
     return true;
   }
   if (previous.visibleLayer != next.visibleLayer) {
@@ -132,9 +114,6 @@ bool _startsNewFlow(
     return true;
   }
   if (previous.manualExpanded || next.manualExpanded) {
-    return true;
-  }
-  if (previousSignature != nextSignature) {
     return true;
   }
   return previous.visibleText.contains('\n');

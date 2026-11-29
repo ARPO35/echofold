@@ -18,10 +18,6 @@ class SessionAsrEventPublisher(
     private var latestFrame: PcmFrame? = null
     private var segmentStart: PcmFrame? = null
     private var lastPartial: String? = null
-    private var generation = 0L
-    private var committedEndMs = 0L
-    private var committedEndMonoNs: Long? = null
-    private var latestGapEndMs = 0L
 
     @Synchronized
     fun onPcmFrame(frame: PcmFrame) {
@@ -38,7 +34,7 @@ class SessionAsrEventPublisher(
         val endMs = maxOf(startMs, frameEndMs(frame))
         val event = AsrEvent.Partial(
             sessionId = sessionId,
-            generation = generation,
+            generation = 0,
             seq = nextSeq,
             text = text,
             startMs = startMs,
@@ -62,13 +58,6 @@ class SessionAsrEventPublisher(
         val startFrame = segmentStart ?: frame
         val startMs = startFrame.capturedStartMs
         val endMs = maxOf(startMs, frameEndMs(frame))
-        timedFinal(text, startMs, endMs, startFrame.monoNs, maxOf(startFrame.monoNs, frameEndMonoNs(frame)))
-        resetSegment()
-    }
-
-    @Synchronized
-    fun timedFinal(text: String, startMs: Long, endMs: Long, startMonoNs: Long, endMonoNs: Long) {
-        if (text.isBlank() || startMs < latestGapEndMs) return
         val referencedChunks = chunksFor(startMs, endMs)
             .filter { chunk ->
                 val chunkStart = chunk.capturedStartMs
@@ -85,13 +74,13 @@ class SessionAsrEventPublisher(
         val seq = nextSeq
         val event = AsrEvent.Final(
             sessionId = sessionId,
-            generation = generation,
+            generation = 0,
             seq = seq,
             finalId = "$sessionId:final:$seq",
             text = text,
             finalizedAtUtcMs = wallClockMs(),
-            captureStartedMonoNs = startMonoNs,
-            captureEndedMonoNs = endMonoNs,
+            captureStartedMonoNs = startFrame.monoNs,
+            captureEndedMonoNs = maxOf(startFrame.monoNs, frameEndMonoNs(frame)),
             capturedStartMs = startMs,
             capturedEndMs = endMs,
             chunkIds = referencedChunks,
@@ -101,62 +90,8 @@ class SessionAsrEventPublisher(
         val accepted = offer(event)
         // EventDelivery 返回 false 时保留唯一待发 FINAL；同步抛错终止该生产者。
         nextSeq++
-        lastPartial = null
-        check(accepted) { "ASR 事件队列已满，FINAL 已暂存并停止会话" }
-        if (endMs >= committedEndMs) {
-            committedEndMs = endMs
-            committedEndMonoNs = endMonoNs
-        }
-    }
-
-    /** 在旧推理返回后提交缺口；已发布 FINAL 不会被缺口覆盖。 */
-    @Synchronized
-    fun gap(overload: AsrOverload) {
-        if (overload.generation <= generation) return
-        val startMs = committedEndMs
-        val endMs = overload.capturedEndMs
-        generation = overload.generation
-        if (endMs <= startMs) {
-            resetSegment()
-            return
-        }
-        val startMonoNs = committedEndMonoNs ?: segmentStart?.monoNs ?: overload.captureStartedMonoNs
-        val chunkIds = chunksFor(startMs, endMs).filter { chunk ->
-            val start = chunk.capturedStartMs
-            val end = chunk.capturedEndMs
-            if (start != null && end != null) start < endMs && end > startMs
-            else chunk.state == ChunkState.PLACEHOLDER || chunk.state == ChunkState.OPEN
-        }.map(AudioChunk::id).distinct()
-        check(chunkIds.isNotEmpty()) { "识别缺口没有可回听的音频块：$startMs..$endMs" }
-        val event = AsrEvent.Gap(
-            sessionId, generation, nextSeq, "$sessionId:gap:$generation", wallClockMs(),
-            startMonoNs, maxOf(startMonoNs, overload.captureEndedMonoNs), startMs, endMs,
-            "ASR_OVERLOAD", chunkIds, model.modelId, model.modelVersion,
-            overload.capturedEndMs - overload.capturedStartMs,
-        )
-        val accepted = offer(event)
-        nextSeq++
-        check(accepted) { "ASR 事件队列已满，GAP 已暂存并停止会话" }
-        committedEndMs = endMs
-        committedEndMonoNs = overload.captureEndedMonoNs
-        latestGapEndMs = endMs
         resetSegment()
-    }
-
-    @Synchronized
-    fun speaker(startMs: Long, endMs: Long, speakerId: String?, status: String, revision: Long, confidence: Double?) {
-        if (startMs < latestGapEndMs) return
-        val event = AsrEvent.Speaker(sessionId, generation, nextSeq, startMs, endMs,
-            speakerId, status, revision, confidence, model.modelId, model.modelVersion)
-        if (offer(event)) nextSeq++
-    }
-
-    @Synchronized
-    fun speakerFailure(message: String) {
-        val event = AsrEvent.Health(sessionId, generation, nextSeq, 0.0, 0, 1, 0, 0,
-            com.echofold.core.asr.QueueMetrics(0, 0, 0, null, 0, 0, false),
-            "SPEAKER_UNAVAILABLE", message)
-        if (offer(event)) nextSeq++
+        check(accepted) { "ASR 事件队列已满，FINAL 已暂存并停止会话" }
     }
 
     private fun resetSegment() {

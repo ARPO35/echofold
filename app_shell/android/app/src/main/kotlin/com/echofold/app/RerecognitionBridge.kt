@@ -2,7 +2,6 @@ package com.echofold.app
 
 import android.os.Handler
 import android.os.Looper
-import com.echofold.asr.engine.LocalSpeechSegment
 import com.echofold.core.asr.engine.AsrConfig
 import com.echofold.core.asr.engine.AsrEngine
 import com.echofold.core.asr.engine.ModelRef
@@ -32,7 +31,7 @@ internal class RerecognitionBridge(
     private val sessionStore: () -> FileSessionStore,
     private val chunks: () -> FileChunkRepository,
     private val resolveModel: (String) -> ModelRef,
-    private val acquireEngine: (String, ModelRef, (LocalSpeechSegment) -> Unit) -> AsrEngine,
+    private val acquireEngine: (String, ModelRef, (String) -> Unit) -> AsrEngine,
 ) : Closeable {
     private val main = Handler(Looper.getMainLooper())
     private val lock = Any()
@@ -167,7 +166,7 @@ internal class RerecognitionProcessor(
     private val sessions: FileSessionStore,
     private val chunks: FileChunkRepository,
     private val resolveModel: (String) -> ModelRef,
-    private val acquireEngine: (String, ModelRef, (LocalSpeechSegment) -> Unit) -> AsrEngine,
+    private val acquireEngine: (String, ModelRef, (String) -> Unit) -> AsrEngine,
     private val decoder: RerecognitionAudioDecoder = AacRerecognitionDecoder(),
     private val clock: () -> Long = System::currentTimeMillis,
 ) {
@@ -188,16 +187,12 @@ internal class RerecognitionProcessor(
         )
         val selected = selectChunks(request)
         val text = StringBuilder()
-        var previousEnd = request.capturedStartMs
         var accepting = true
-        val engine = acquireEngine(request.sessionId, model) { span ->
+        val engine = acquireEngine(request.sessionId, model) { recognized ->
             if (accepting) {
                 checkCancelled()
-                require(span.capturedStartMs >= previousEnd && span.capturedEndMs > span.capturedStartMs &&
-                    span.capturedEndMs <= request.capturedEndMs) { "识别输出越界或时间顺序非法" }
-                require(span.text.isNotBlank()) { "识别输出为空白" }
-                text.append(span.text)
-                previousEnd = span.capturedEndMs
+                require(recognized.isNotBlank()) { "识别输出为空白" }
+                text.append(recognized)
             }
         }
         try {

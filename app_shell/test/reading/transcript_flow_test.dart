@@ -64,7 +64,7 @@ void main() {
     );
   });
 
-  test('层级、折叠、说话人、显式断行与空段都会断流', () {
+  test('层级、折叠、显式断行与空段都会断流', () {
     expect(
       groupTranscriptFlows(<SegmentView>[
         textSegment(id: 'a', text: '甲'),
@@ -76,18 +76,6 @@ void main() {
       groupTranscriptFlows(<SegmentView>[
         textSegment(id: 'a', text: '甲'),
         textSegment(id: 'b', text: '乙', manualExpanded: true),
-      ]).length,
-      2,
-    );
-    expect(
-      groupTranscriptFlows(<SegmentView>[
-        textSegment(id: 'a', text: '甲'),
-        textSegment(
-          id: 'b',
-          text: '乙',
-          speakerIds: const <String>['speaker-2'],
-          speakerLabels: const <String>['讲者乙'],
-        ),
       ]).length,
       2,
     );

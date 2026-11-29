@@ -9,15 +9,8 @@ class AsrEventBuffer(private val capacity: Int = 256) {
 
     @Synchronized fun offer(event: AsrEvent): Boolean {
         if (events.size == capacity) {
-            // 可重算标签与临时文字不得挤占不可变证据的容量。
-            val expendable = if (event is AsrEvent.Final || event is AsrEvent.Gap)
-                events.firstOrNull { it is AsrEvent.Speaker || it is AsrEvent.Partial || it is AsrEvent.Health }
-            else null
-            if (expendable == null) {
-                rejectedCount++
-                return false
-            }
-            events.remove(expendable)
+            rejectedCount++
+            return false
         }
         events.addLast(event)
         return true

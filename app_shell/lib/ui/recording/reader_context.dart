@@ -110,9 +110,6 @@ final class ReaderContext {
       processingFailed: view.processingFailed,
       rerecognizing: view.rerecognizing,
       rerecognitionFailure: view.rerecognitionFailure,
-      speakerLabels: view.speakerLabels,
-      speakerIds: view.speakerIds,
-      speakerManual: view.speakerManual,
     );
   }
 
@@ -131,8 +128,5 @@ final class ReaderContext {
         processingFailed: view.processingFailed,
         rerecognizing: view.rerecognizing,
         rerecognitionFailure: view.rerecognitionFailure,
-        speakerLabels: view.speakerLabels,
-        speakerIds: view.speakerIds,
-        speakerManual: view.speakerManual,
       );
 }

@@ -86,17 +86,17 @@ class SessionAsrEventPublisherTest {
         val delivery = com.echofold.capture.service.SessionAsrEventDelivery(buffer)
         val publisher = SessionAsrEventPublisher("s", model, { _, _ -> chunks }, delivery::offer)
         publisher.onPcmFrame(frame(0, 10, 0))
-        publisher.final("首条证据")
-        publisher.onPcmFrame(frame(1, 20, 10))
+        publisher.partial("临时结果")
         assertThrows(IllegalStateException::class.java) { publisher.final("证据一") }
+        publisher.final("重复冲刷")
         val events = mutableListOf<AsrEvent>()
         buffer.deliver(events::add)
         delivery.retryPending()
         buffer.deliver(events::add)
-        publisher.onPcmFrame(frame(2, 30, 20))
+        publisher.onPcmFrame(frame(1, 20, 10))
         publisher.final("证据二")
         buffer.deliver(events::add)
         assertEquals(listOf(0L, 1L, 2L), events.map { it.seq })
-        assertEquals(listOf("s:final:0", "s:final:1", "s:final:2"), events.filterIsInstance<AsrEvent.Final>().map { it.finalId })
+        assertEquals(listOf("s:final:1", "s:final:2"), events.filterIsInstance<AsrEvent.Final>().map { it.finalId })
     }
 }

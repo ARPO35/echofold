@@ -15,7 +15,7 @@ import '../../native/platform_contracts.dart';
 /// 有持久化时，段列表的唯一权威是 `watchSemanticSegments` 投影：FINAL/GAP 先写库，
 /// 再由投影带出 L0/L1/L2/L3 与折叠态，不在内存里再追加一份。没有持久化的单元测试
 /// 才退回内存证据，Partial 与 Health 始终走实时路径。
-final class TranscriptController extends LocalTranscriptActions {
+final class TranscriptController extends TranscriptReaderController {
   TranscriptController({
     required AsrEventBridge bridge,
     this.store,
@@ -34,9 +34,6 @@ final class TranscriptController extends LocalTranscriptActions {
   final Future<Map<String, Object?>> Function(Map<String, Object?>) _recognize;
   Future<void> _writes = Future<void>.value();
   Future<void> get settled => _writes;
-  final Map<String, AsrSpeaker> _spans = {};
-  final Map<String, String> _names = {};
-  final Map<String, String?> _assignments = {};
   final Map<String, String> _recognized = {};
   /// 原始 FINAL 证据文字；重识别只改默认版本，不回写这里。
   final Map<String, String> _evidence = {};
@@ -67,14 +64,6 @@ final class TranscriptController extends LocalTranscriptActions {
       }
     });
   }
-
-  @override
-  Map<String, String> get speakers => Map.unmodifiable({
-        for (final span in _spans.values)
-          if (span.speakerId != null)
-            span.speakerId!: _names[span.speakerId] ?? span.speakerId!,
-        ..._names,
-      });
 
   late final StreamSubscription<AsrEvent> _subscription;
   StreamSubscription<List<SegmentView>>? _persistedSubscription;
@@ -110,9 +99,6 @@ final class TranscriptController extends LocalTranscriptActions {
     final selection = ++_selection;
     unawaited(_persistedSubscription?.cancel());
     _persistedSubscription = null;
-    _spans.clear();
-    _names.clear();
-    _assignments.clear();
     _recognized.clear();
     _evidence.clear();
     _running.clear();
@@ -149,28 +135,13 @@ final class TranscriptController extends LocalTranscriptActions {
     _enqueue(() async {
       await store!.ensureSession(next);
       final events = await store!.events(next);
-      final edits = await store!.edits(next);
       if (_disposed || selection != _selection) return;
-      // 先恢复人工优先状态，再合并已到达的实时事件；恢复不清空当前文字。
-      final restoredNames = <String, String>{};
-      final restoredAssignments = <String, String?>{};
-      for (final row in edits) {
-        final target = row.read<String>('target_id');
-        final value = row.read<String>('value');
-        if (row.read<String>('kind') == 'NAME') restoredNames[target] = value;
-        if (row.read<String>('kind') == 'ASSIGN') {
-          restoredAssignments[target] = value.isEmpty ? null : value;
-        }
-      }
       final saved = await store!.savedSegments(next);
       for (final row in saved) {
         if (row.read<String>('kind') == 'GAP') continue;
         final String? l0 = row.readNullable<String>('l0_text');
         if (l0 != null) _evidence[row.read<String>('id')] = l0;
       }
-      _names.addAll(restoredNames..addAll(_names));
-      restoredAssignments.addAll(_assignments);
-      _assignments.addAll(restoredAssignments);
       for (final event in events) {
         _apply(event, restoring: true);
       }
@@ -188,8 +159,7 @@ final class TranscriptController extends LocalTranscriptActions {
   void _receive(AsrEvent event) {
     if (_disposed || _sessionId == null || event.sessionId != _sessionId) return;
     if (event.generation < _generation) return;
-    if (store != null &&
-        (event is AsrFinal || event is AsrGap || event is AsrSpeaker)) {
+    if (store != null && (event is AsrFinal || event is AsrGap)) {
       _enqueue(() => store!.append(event));
     }
     _apply(event);
@@ -208,19 +178,11 @@ final class TranscriptController extends LocalTranscriptActions {
     if (!restoring &&
         event.seq <= _lastSeq &&
         event is! AsrFinal &&
-        event is! AsrGap &&
-        event is! AsrSpeaker) {
+        event is! AsrGap) {
       return;
     }
     if (event.seq > _lastSeq) _lastSeq = event.seq;
     switch (event) {
-      case AsrSpeaker():
-        final key = '${event.capturedStartMs}:${event.capturedEndMs}';
-        final previous = _spans[key];
-        if (previous == null || event.revision > previous.revision) {
-          _spans[key] = event;
-        }
-        break;
       case AsrPartial():
         _partial = event.text.isEmpty ? null : event.text;
         _partialStartMs = event.startMs;
@@ -345,51 +307,6 @@ final class TranscriptController extends LocalTranscriptActions {
 
   SegmentView _decorate(SegmentView view) {
     final segment = view.segment;
-    final ids = <String>{};
-    final labels = <String>{};
-    final manual = _assignments.containsKey(segment.id);
-    if (manual) {
-      final id = _assignments[segment.id];
-      if (id == '__OVERLAP__') {
-        labels.add('重叠');
-      } else if (id != null) {
-        ids.add(id);
-      } else {
-        labels.add('待确认');
-      }
-    } else {
-      final spans = _spans.values
-          .where((s) =>
-              s.capturedStartMs < segment.capturedEndMs &&
-              s.capturedEndMs > segment.capturedStartMs)
-          .toList();
-      // 将所有边界切成小区间，逐区间取最高修订；不把音频归属伪装成逐词归属。
-      final boundaries = <int>{segment.capturedStartMs, segment.capturedEndMs};
-      for (final span in spans) {
-        boundaries.add(
-            span.capturedStartMs.clamp(segment.capturedStartMs, segment.capturedEndMs));
-        boundaries.add(
-            span.capturedEndMs.clamp(segment.capturedStartMs, segment.capturedEndMs));
-      }
-      final points = boundaries.toList()..sort();
-      for (var i = 0; i + 1 < points.length; i++) {
-        AsrSpeaker? latest;
-        for (final span in spans) {
-          if (span.capturedStartMs <= points[i] &&
-              span.capturedEndMs >= points[i + 1] &&
-              (latest == null || span.revision > latest.revision)) {
-            latest = span;
-          }
-        }
-        if (latest?.speakerId case final String id) {
-          ids.add(id);
-        } else {
-          labels.add(latest?.status == 'OVERLAP' ? '重叠' : '待确认');
-        }
-      }
-    }
-    labels.addAll(ids.map((id) => _names[id] ?? id));
-    if (labels.isEmpty) labels.add('待确认');
     return SegmentView(
       segment: segment,
       l0Text: segment.isGap
@@ -404,59 +321,11 @@ final class TranscriptController extends LocalTranscriptActions {
       manualExpanded: false,
       pendingProcessing: view.pendingProcessing,
       processingFailed: view.processingFailed,
-      speakerLabels: labels.toList(),
-      speakerIds: ids.toList(),
-      speakerManual: manual,
       rerecognizing: _running.contains(segment.id),
       rerecognitionFailure: _recognitionFailures[segment.id],
     );
   }
 
-  @override
-  Future<void> renameSpeaker(String speakerId, String name) async {
-    final value = name.trim();
-    if (value.isEmpty || !speakers.containsKey(speakerId)) {
-      throw ArgumentError('姓名不能为空且身份必须属于本会话');
-    }
-    final session = _sessionId!;
-    _names[speakerId] = value;
-    _publish();
-    final spans =
-        _spans.values.where((span) => span.speakerId == speakerId).toList();
-    final start = spans.isEmpty
-        ? null
-        : spans.map((span) => span.capturedStartMs).reduce((a, b) => a < b ? a : b);
-    final end = spans.isEmpty
-        ? null
-        : spans.map((span) => span.capturedEndMs).reduce((a, b) => a > b ? a : b);
-    if (store != null) {
-      _enqueue(() => store!.editSpeaker(session, speakerId, 'NAME', value,
-          start: start, end: end));
-    }
-    await settled;
-  }
-
-  @override
-  Future<void> assignSpeaker(String segmentId, String? speakerId) async {
-    if (speakerId != null &&
-        speakerId != '__OVERLAP__' &&
-        !speakers.containsKey(speakerId)) {
-      throw ArgumentError('身份不属于本会话');
-    }
-    final views = _persistent ? _persistedSegments : _localSegments;
-    final segment =
-        views.firstWhere((s) => s.segment.id == segmentId).segment;
-    _assignments[segmentId] = speakerId;
-    _publish();
-    if (store != null) {
-      _enqueue(() => store!.editSpeaker(
-          segment.sessionId, segmentId, 'ASSIGN', speakerId ?? '',
-          start: segment.capturedStartMs, end: segment.capturedEndMs));
-    }
-    await settled;
-  }
-
-  @override
   Future<void> rerecognizeSegment(String segmentId) async {
     if (!_running.add(segmentId)) return;
     final selection = _selection;
