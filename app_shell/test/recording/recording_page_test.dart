@@ -10,6 +10,7 @@ import 'package:echofold_app/ui/recording/amplitude_strip.dart';
 import 'package:echofold_app/ui/recording/recording_app_controller.dart';
 import 'package:echofold_app/ui/recording/recording_controller.dart';
 import 'package:echofold_app/ui/recording/recording_page.dart';
+import 'package:echofold_app/ui/recording/playback_speed_capsule.dart';
 import 'package:echofold_app/ui/recording/session_list.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -829,4 +830,149 @@ void main() {
     expect(find.text('保存失败仍保留的内容'), findsOneWidget);
     expect(tester.widget<TranscriptExitMask>(find.byType(TranscriptExitMask)).progress, 0);
   });
+
+  group('播放倍速胶囊', () {
+    testWidgets('快速在两档间点击时标记从当前位置连续滑动', (WidgetTester tester) async {
+      await tester.pumpWidget(const _SpeedCapsuleHost(initialSpeed: 1));
+      await tester.pumpAndSettle();
+      final double start = _markerLeft(tester);
+
+      await tester.tap(find.byKey(const Key('playback-speed-3')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 80));
+      final double mid = _markerLeft(tester);
+      expect(mid, greaterThan(start + 20), reason: '动画应已离开起点');
+      expect(mid, lessThan(start + 136), reason: '动画途中不应瞬间到终点');
+
+      // 动画途中改回 1x：必须从当前屏幕位置反向，而不是跳回起点重新开始。
+      await tester.tap(find.byKey(const Key('playback-speed-1')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 16));
+      final double back = _markerLeft(tester);
+      expect(back, lessThan(mid));
+      expect(back, greaterThan(start + 1), reason: '应从当前位置连续回退，不能闪回起点');
+
+      await tester.pumpAndSettle();
+      expect(_markerLeft(tester), closeTo(start, 1));
+    });
+
+    testWidgets('减少动态效果时标记直接落到目标档', (WidgetTester tester) async {
+      await tester.pumpWidget(
+          const _SpeedCapsuleHost(initialSpeed: 1, reduceMotion: true));
+      await tester.pumpAndSettle();
+      final double start = _markerLeft(tester);
+
+      await tester.tap(find.byKey(const Key('playback-speed-3')));
+      await tester.pump();
+      expect(_markerLeft(tester), closeTo(start + 144, 1));
+    });
+
+    testWidgets('右末关闭按钮带退出提示并回调真实退出', (WidgetTester tester) async {
+      int exits = 0;
+      await tester.pumpWidget(_SpeedCapsuleHost(
+        initialSpeed: 1,
+        onExit: () => exits++,
+      ));
+      await tester.pumpAndSettle();
+
+      expect(find.byTooltip('退出回放'), findsOneWidget);
+      expect(find.byIcon(Icons.close), findsOneWidget);
+      await tester.tap(find.byTooltip('退出回放'));
+      await tester.pump();
+      expect(exits, 1);
+      expect(find.byIcon(Icons.check), findsNothing);
+    });
+
+    testWidgets('每档命中区至少 48px 且语义为选中按钮', (WidgetTester tester) async {
+      final SemanticsHandle semantics = tester.ensureSemantics();
+      await tester.pumpWidget(const _SpeedCapsuleHost(initialSpeed: 1.5));
+      await tester.pumpAndSettle();
+
+      for (final String label in <String>['1', '1.5', '2', '3']) {
+        final Size size =
+            tester.getSize(find.byKey(Key('playback-speed-$label')));
+        expect(size.width, greaterThanOrEqualTo(48));
+        expect(size.height, greaterThanOrEqualTo(48));
+      }
+
+      final SemanticsNode selected = tester
+          .getSemantics(find.byKey(const Key('playback-speed-1.5')));
+      expect(selected.flagsCollection.isSelected, ui.Tristate.isTrue);
+      expect(selected.flagsCollection.isButton, isTrue);
+      final SemanticsNode other =
+          tester.getSemantics(find.byKey(const Key('playback-speed-1')));
+      expect(other.flagsCollection.isSelected, isNot(ui.Tristate.isTrue));
+      expect(find.text('1x'), findsOneWidget);
+      expect(find.text('1.5x'), findsOneWidget);
+      expect(find.text('2x'), findsOneWidget);
+      expect(find.text('3x'), findsOneWidget);
+      semantics.dispose();
+    });
+
+    testWidgets('窄屏超大字号只收缩档位文字而不溢出', (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(320, 640);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+      await tester.pumpWidget(const _SpeedCapsuleHost(textScale: 2.5));
+      await tester.pumpAndSettle();
+
+      expect(tester.takeException(), isNull);
+      final Rect rect = tester.getRect(find.byType(PlaybackSpeedCapsule));
+      expect(rect.left, greaterThanOrEqualTo(0));
+      expect(rect.right, lessThanOrEqualTo(320));
+    });
+  });
 }
+
+/// 测试宿主：与页面一样用父级状态驱动 [PlaybackSpeedCapsule] 的速度。
+final class _SpeedCapsuleHost extends StatefulWidget {
+  const _SpeedCapsuleHost({
+    this.initialSpeed = 1,
+    this.reduceMotion = false,
+    this.textScale = 1,
+    this.onExit,
+  });
+
+  final double initialSpeed;
+  final bool reduceMotion;
+  final double textScale;
+  final VoidCallback? onExit;
+
+  @override
+  State<_SpeedCapsuleHost> createState() => _SpeedCapsuleHostState();
+}
+
+final class _SpeedCapsuleHostState extends State<_SpeedCapsuleHost> {
+  late double _speed = widget.initialSpeed;
+
+  @override
+  Widget build(BuildContext context) {
+    final Widget home = Scaffold(
+      body: Center(
+        child: PlaybackSpeedCapsule(
+          speed: _speed,
+          onSpeedSelected: (double value) {
+            setState(() => _speed = value);
+          },
+          onExit: () => widget.onExit?.call(),
+        ),
+      ),
+    );
+    return MaterialApp(
+      home: home,
+      builder: (BuildContext context, Widget? child) => MediaQuery(
+        data: MediaQuery.of(context).copyWith(
+          disableAnimations: widget.reduceMotion,
+          textScaler: TextScaler.linear(widget.textScale),
+        ),
+        child: child!,
+      ),
+    );
+  }
+}
+
+double _markerLeft(WidgetTester tester) =>
+    tester.getTopLeft(find.byKey(const Key('playback-speed-marker'))).dx;

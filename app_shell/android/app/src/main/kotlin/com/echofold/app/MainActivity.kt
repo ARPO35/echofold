@@ -272,6 +272,9 @@ class MainActivity : FlutterActivity() {
                                 try {
                                     val intent = RecordingForegroundService.commandIntent(this, commandId, type,
                                         if (start) UUID.randomUUID().toString() else null, onlyRecording = onlyRecording)
+                                    // 只有 START 需要系统前台服务时限；OPEN/RESUME/PAUSE/STOP 投给已存活的服务。
+                                    // RESUME 是否提升麦克风前台由服务主线程按已打开 PAUSED 会话决定，
+                                    // 这里若用 startForegroundService，非法/过期 RESUME 会被迫留下前台空壳。
                                     val launched = if (start) startForegroundService(intent) else startService(intent)
                                     check(launched != null) { "系统未启动录音服务" }
                                 } catch (error: Exception) {

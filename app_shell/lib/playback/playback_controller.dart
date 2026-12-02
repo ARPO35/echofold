@@ -647,6 +647,13 @@ final class PlaybackController extends ValueNotifier<PlaybackUi> {
       final List<AmplitudePoint> points = await _waveformSource.load(
         plan,
         sessionId: _sessionId,
+        priorityMs: _positionMs,
+        onProgress: (List<AmplitudePoint> partial) {
+          if (_disposed || generation != _generation) return;
+          _amplitudes = partial;
+          _emit();
+        },
+        shouldCancel: () => _disposed || generation != _generation,
       );
       if (_disposed || generation != _generation) return;
       _amplitudes = points;

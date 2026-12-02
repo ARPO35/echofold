@@ -38,6 +38,8 @@ class RecordingForegroundService : Service() {
     private var capturedMs = 0L
     /** 续录旧会话时的已有音频尾部；新块/事件都从此绝对毫秒继续。 */
     private var capturedBaseMs = 0L
+    /** 主线程读取的最近已发布会话快照；RESUME 是否需要提升前台只看它，避免跨线程读状态机。 */
+    @Volatile private var foregroundSession = ForegroundSession(null, SessionStatus.IDLE)
     /** 打开但尚未续录时持有的读租约：阻止删除，同时允许回听/波形读取。 */
     private var openLease: SessionAccess.ReadLease? = null
     /** 打开旧会话时固定但延迟到首次 RESUME 才创建 ASR 的尾部序号。 */
@@ -58,6 +60,9 @@ class RecordingForegroundService : Service() {
             main.postDelayed(this, 100L)
         }
     }
+
+    /** 不可变会话快照：主线程一次读取即得到一致的 `(sessionId, status)`。 */
+    private data class ForegroundSession(val sessionId: String?, val status: SessionStatus)
 
     override fun onCreate() {
         super.onCreate()
@@ -95,16 +100,21 @@ class RecordingForegroundService : Service() {
             } else if (submission == CommandSubmission.Full) RecordingBridge.complete(id, "COMMAND_BUSY", "录音命令繁忙，请稍后重试")
             return START_NOT_STICKY
         }
-        if (type == RecordingCommandType.START && !foregroundReady) {
+        val state = foregroundSession
+        var promotedForResume = false
+        if (ForegroundPromotion.requires(foregroundReady, type, state.sessionId, state.status)) {
+            val granted = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                completeForegroundFailure(command, "MIC_PERMISSION_DENIED", "请先授予麦克风权限", state.status, startId)
+                return START_NOT_STICKY
+            }
             try {
-                check(checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) { "请先授予麦克风权限" }
                 startForeground(NOTIFICATION_ID, notification("正在准备录音"), ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
                 foregroundReady = true
+                promotedForResume = type == RecordingCommandType.RESUME
             } catch (error: Exception) {
-                val code = if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) "MIC_PERMISSION_DENIED" else "FOREGROUND_UNAVAILABLE"
-                RecordingBridge.complete(id, code, error.message ?: "无法启动麦克风前台服务，请从可见页面重试")
-                bus.complete(id, RecordingCommandResult(id, type, false, SessionStatus.IDLE, RecordingError.FOREGROUND_UNAVAILABLE))
-                stopSelf(startId)
+                completeForegroundFailure(command, "FOREGROUND_UNAVAILABLE",
+                    error.message ?: "无法启动麦克风前台服务，请从可见页面重试", state.status, startId)
                 return START_NOT_STICKY
             }
         }
@@ -115,11 +125,53 @@ class RecordingForegroundService : Service() {
             worker.execute { openExisting(command, requestedSession, asrStartSeq, startId) }
             return START_NOT_STICKY
         }
-        worker.execute { execute(command, requestedSession, onlyRecording, startId) }
+        worker.execute { execute(command, requestedSession, onlyRecording, startId, promotedForResume) }
         return START_NOT_STICKY
     }
 
-    private fun execute(command: RecordingCommand, requestedSession: String?, requestedOnlyRecording: Boolean, startId: Int) {
+    /**
+     * 前台提升失败：START 保持原语义回 IDLE 并结束服务；RESUME 保留原 PAUSED 会话与访问登记，
+     * 只回报真实错误，绝不 stopSelf 或清空旧会话，用户修正权限/系统限制后可直接重试。
+     */
+    private fun completeForegroundFailure(
+        command: RecordingCommand,
+        code: String,
+        message: String,
+        previousStatus: SessionStatus,
+        startId: Int,
+    ) {
+        val start = command.type == RecordingCommandType.START
+        val error = if (code == "MIC_PERMISSION_DENIED") {
+            RecordingError.MIC_PERMISSION_DENIED
+        } else {
+            RecordingError.FOREGROUND_UNAVAILABLE
+        }
+        bus.complete(command.commandId, RecordingCommandResult(command.commandId, command.type, false,
+            if (start) SessionStatus.IDLE else previousStatus, error))
+        RecordingBridge.complete(command.commandId, code, message)
+        if (start) stopSelf(startId)
+    }
+
+    /**
+     * 仅在本次 RESUME 才把服务提升为麦克风前台、而续录未进入 RECORDING 时撤下通知。
+     * 服务本身与旧会话（含读/录登记）保留，用户修正原因后可直接重试；普通录音暂停的常驻通知不受影响。
+     */
+    private fun withdrawPromotedResumeForeground(promoted: Boolean) {
+        if (!promoted) return
+        main.post {
+            if (destroyed) return@post
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            foregroundReady = false
+        }
+    }
+
+    private fun execute(
+        command: RecordingCommand,
+        requestedSession: String?,
+        requestedOnlyRecording: Boolean,
+        startId: Int,
+        promotedForResume: Boolean = false,
+    ) {
         val rejectedStart = command.type == RecordingCommandType.START && controller.status != SessionStatus.IDLE
         // 旧会话首次 RESUME 才加载引擎/建管线；其失败必须保持可续录暂停，不能判成录音失败。
         val lazyResume = command.type == RecordingCommandType.RESUME && pipeline == null
@@ -169,15 +221,28 @@ class RecordingForegroundService : Service() {
                 clearSessionAccess()
                 onlyRecording = true
             }
+            // 录音登记必须保留以阻止删除；暂停态只放开同一会话已封存块的播放读取。
+            if (result.accepted) {
+                sessionId?.let { SessionAccess.setRecordingPaused(it, controller.status == SessionStatus.PAUSED) }
+            }
             publish()
             bus.complete(command.commandId, result)
             RecordingBridge.complete(command.commandId, errorCode, errorMessage)
             main.post {
-                if (result.status == SessionStatus.IDLE) {
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    foregroundReady = false
-                    stopSelf(startId)
-                } else updateNotification()
+                when {
+                    result.status == SessionStatus.IDLE -> {
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                        foregroundReady = false
+                        stopSelf(startId)
+                    }
+                    // 本次首续录才提升的前台，若仍停留在 PAUSED（权限被撤等）就撤下通知；
+                    // 普通录音暂停（进入前已在后台）保留通知，由 resume 失败后的重试继续使用。
+                    result.status == SessionStatus.PAUSED && promotedForResume -> {
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                        foregroundReady = false
+                    }
+                    else -> updateNotification()
+                }
             }
         } catch (error: Exception) {
             if (rejectedStart) {
@@ -208,6 +273,8 @@ class RecordingForegroundService : Service() {
                     errorMessage = error.message ?: "无法继续录音，请选择原会话所需模型或稍后重试"
                     // 不 persist：磁盘保持打开时的原状态，崩溃对账不会把可续录会话标成中断录音。
                     publish()
+                    // 续录失败仍停在 PAUSED：撤下本次首续录才提升的前台通知，会话与服务保留以便重试。
+                    withdrawPromotedResumeForeground(promotedForResume && controller.status == SessionStatus.PAUSED)
                 } else fail(error)
                 RecordingBridge.complete(command.commandId, errorCode, errorMessage)
             }
@@ -325,6 +392,8 @@ class RecordingForegroundService : Service() {
             ?: (error as? RecordingPipelineException)?.failure?.error?.name ?: "PIPELINE_UNAVAILABLE"
         errorMessage = error.message ?: "录音失败，已保留文件，请检查麦克风或存储"
         controller.reportFailure()
+        // 失败不再属于“已暂停可播放”状态，回收暂停标记；录音登记仍保留以阻止删除。
+        sessionId?.let { SessionAccess.setRecordingPaused(it, false) }
         try { pipeline?.pause() } catch (pauseError: Exception) { error.addSuppressed(pauseError) }
         try { persist() } catch (persistError: Exception) {
             errorMessage = "$errorMessage；保存会话状态失败：${persistError.message}"
@@ -358,6 +427,7 @@ class RecordingForegroundService : Service() {
     }
 
     private fun publish() {
+        foregroundSession = ForegroundSession(sessionId, controller.status)
         RecordingBridge.publish(sessionId, controller.status.name,
             controller.status != SessionStatus.RECORDING || controller.dispatchState == DispatchState.BLOCKED,
             capturedMs, onlyRecording, errorCode, errorMessage)
@@ -405,13 +475,15 @@ class RecordingForegroundService : Service() {
         }
         override fun pausePipeline() { checkNotNull(pipeline).pause(); capturedMs = checkNotNull(pipeline).capturedMs }
         override fun resumePipeline() {
+            // 续录一开始就必须取消暂停标记：此后新块正在追加，同一会话不得再被当成“可播放暂停”。
             // 打开旧会话只绑定身份、不占麦克风、不加载引擎；第一次 RESUME 才按原 profile 创建。
+            val sid = checkNotNull(sessionId)
+            SessionAccess.setRecordingPaused(sid, false)
             val current = pipeline
             if (current != null) {
                 current.resume()
                 return
             }
-            val sid = checkNotNull(sessionId)
             // 从“打开暂停”升级为真正录音：先释放读租约再登记录音租约。
             openLease?.close()
             openLease = null

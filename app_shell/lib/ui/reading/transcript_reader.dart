@@ -5,7 +5,7 @@
 /// - 段背景按文字盒子绘制：同段跨行可分成相邻圆角块，不同段之间始终留有间隔；
 ///   失败段改用主题相关的黄/红背景与语义提示，不再插入感叹号符号。
 /// - 手指按下/滑动与鼠标悬停即时显示背景；单击选中并弹出底部悬浮胶囊
-///   （复制/编辑/播放/更多），更多才打开原下方抽屉且不重复常用动作。
+///   （复制/编辑/播放/更多/取消选择），更多才打开原下方抽屉且不重复常用动作。
 /// - 长按进入多选并支持拖选；拖动始终把区间设为 anchor 初始状态的相反值，
 ///   缩回时按手势开始快照还原离开区间的项。
 /// - 播放光标随 [TranscriptReader.playbackPositionMs] 移动，可拖动近似 seek。
@@ -88,6 +88,8 @@ class _TranscriptReaderState extends State<TranscriptReader> {
   bool _dragTargetSelected = true;
 
   // ---- 即时背景 ----
+  /// 唯一处于接触中的指针；多指同时按下时只跟踪最先接触的那一个。
+  int? _activePointerId;
   String? _pressedId;
   String? _hoverId;
 
@@ -149,6 +151,13 @@ class _TranscriptReaderState extends State<TranscriptReader> {
         oldWidget.active != widget.active) {
       _scheduleCursorRefresh();
     }
+    if (oldWidget.active && !widget.active) {
+      // 离开活动页后不再保留任何即时反馈；接触中的指针也不再跟踪，
+      // 避免隐藏页继续响应残留的移动或抬起。
+      _activePointerId = null;
+      _pressedId = null;
+      _hoverId = null;
+    }
   }
 
   @override
@@ -193,6 +202,13 @@ class _TranscriptReaderState extends State<TranscriptReader> {
       _pruneSelection(next.segments);
     }
     _last = next;
+    if (contentChanged) {
+      // 文字或会话变化后旧盒体位置不再可信；空白/内容改变都必须清掉悬停残影。
+      _hoverId = null;
+      if (_pressedId != null && _viewById(_pressedId!) == null) {
+        _pressedId = null;
+      }
+    }
     if (sessionChanged || segmentsChanged) {
       _setFlows(next.segments);
     }
@@ -638,6 +654,73 @@ class _TranscriptReaderState extends State<TranscriptReader> {
     return (best, best.first);
   }
 
+  /// 精确文字盒命中：即时反馈、单击与长按起点必须落在真实字形区域内。
+  ///
+  /// 复用 [_hitAt] 的 nearest 逻辑会把行尾空白也判成命中，导致没有悬停仍显示
+  /// 背景或误选；这里按 [RenderParagraph.getBoxesForSelection] 的盒体判断。
+  /// GAP 则沿真实标记块矩形点击。
+  (TranscriptFlow, contract.SegmentView)? _hitAtText(Offset global) {
+    final RenderBox? viewport = _viewportBox();
+    if (viewport == null) {
+      return null;
+    }
+    final Offset point = viewport.globalToLocal(global);
+    for (final TranscriptFlow flow in _flows) {
+      if (flow.isGapMarker) {
+        final RenderObject? object = _gapKeys[flow.id]?.currentContext
+            ?.findRenderObject();
+        if (object is! RenderBox || !object.attached) {
+          continue;
+        }
+        final Offset topLeft = object.localToGlobal(
+          Offset.zero,
+          ancestor: viewport,
+        );
+        if ((topLeft & object.size).contains(point)) {
+          return (flow, flow.first);
+        }
+        continue;
+      }
+      final RenderParagraph? paragraph = _paragraphOf(flow.id);
+      if (paragraph == null || !paragraph.attached) {
+        continue;
+      }
+      final Offset topLeft = paragraph.localToGlobal(
+        Offset.zero,
+        ancestor: viewport,
+      );
+      final Offset local = point - topLeft;
+      if (!(Offset.zero & paragraph.size).contains(local)) {
+        continue;
+      }
+      final TextPosition position = paragraph.getPositionForOffset(local);
+      final String id = flow.segmentIdAt(position.offset);
+      contract.SegmentView? segment;
+      for (final contract.SegmentView candidate in flow.segments) {
+        if (candidate.segment.id == id) {
+          segment = candidate;
+          break;
+        }
+      }
+      final int? start = flow.starts[id];
+      final int length = segment?.visibleText.length ?? 0;
+      if (segment == null || start == null || length <= 0) {
+        continue;
+      }
+      final List<TextBox> boxes = paragraph.getBoxesForSelection(
+        TextSelection(baseOffset: start, extentOffset: start + length),
+        boxHeightStyle: ui.BoxHeightStyle.includeLineSpacingMiddle,
+        boxWidthStyle: ui.BoxWidthStyle.tight,
+      );
+      for (final TextBox box in boxes) {
+        if (box.toRect().inflate(0.5).contains(local)) {
+          return (flow, segment);
+        }
+      }
+    }
+    return null;
+  }
+
   contract.SegmentView? _viewById(String id) {
     for (final contract.SegmentView segment in _last.segments) {
       if (segment.segment.id == id) {
@@ -711,7 +794,6 @@ class _TranscriptReaderState extends State<TranscriptReader> {
       _dragTargetSelected = !wasSelected;
       _selectedIds = Set<String>.of(snapshot);
       _primaryId = id;
-      _pressedId = id;
     });
   }
 
@@ -746,7 +828,7 @@ class _TranscriptReaderState extends State<TranscriptReader> {
   }
 
   void _handleTapUp(TapUpDetails details) {
-    final (TranscriptFlow, contract.SegmentView)? hit = _hitAt(
+    final (TranscriptFlow, contract.SegmentView)? hit = _hitAtText(
       details.globalPosition,
     );
     if (hit == null) {
@@ -762,7 +844,7 @@ class _TranscriptReaderState extends State<TranscriptReader> {
   }
 
   void _handleLongPressStart(LongPressStartDetails details) {
-    final (TranscriptFlow, contract.SegmentView)? hit = _hitAt(
+    final (TranscriptFlow, contract.SegmentView)? hit = _hitAtText(
       details.globalPosition,
     );
     if (hit == null) {
@@ -792,7 +874,6 @@ class _TranscriptReaderState extends State<TranscriptReader> {
     setState(() {
       _dragAnchorId = null;
       _dragSnapshot = <String>{};
-      _pressedId = null;
     });
   }
 
@@ -803,28 +884,44 @@ class _TranscriptReaderState extends State<TranscriptReader> {
     setState(() {
       _dragAnchorId = null;
       _dragSnapshot = <String>{};
-      _pressedId = null;
     });
   }
 
   void _handlePointerDown(PointerDownEvent event) {
+    if (_activePointerId != null) {
+      return;
+    }
+    _activePointerId = event.pointer;
     _setPressed(event.position);
+    // 规范要求按下即停止自动回底：有内容时立即进入自由阅读，避免跟随抢占位置。
     _enterFreeReading();
   }
 
   void _handlePointerMove(PointerMoveEvent event) {
-    if (event.buttons == 0) {
+    if (event.pointer != _activePointerId || event.buttons == 0) {
       return;
     }
     _setPressed(event.position);
   }
 
-  void _handlePointerUp(PointerUpEvent event) => _clearPressed();
+  void _handlePointerUp(PointerUpEvent event) {
+    if (event.pointer != _activePointerId) {
+      return;
+    }
+    _activePointerId = null;
+    _clearPressed();
+  }
 
-  void _handlePointerCancel(PointerCancelEvent event) => _clearPressed();
+  void _handlePointerCancel(PointerCancelEvent event) {
+    if (event.pointer != _activePointerId) {
+      return;
+    }
+    _activePointerId = null;
+    _clearPressed();
+  }
 
   void _setPressed(Offset global) {
-    final (TranscriptFlow, contract.SegmentView)? hit = _hitAt(global);
+    final (TranscriptFlow, contract.SegmentView)? hit = _hitAtText(global);
     final String? id = hit?.$2.segment.id;
     if (id == _pressedId) {
       return;
@@ -840,7 +937,18 @@ class _TranscriptReaderState extends State<TranscriptReader> {
   }
 
   void _handleHover(PointerHoverEvent event) {
-    final (TranscriptFlow, contract.SegmentView)? hit = _hitAt(event.position);
+    // 只有真正的鼠标/笔悬停才产生持久悬停状态；触屏没有悬停。
+    final ui.PointerDeviceKind kind = event.kind;
+    if (kind != ui.PointerDeviceKind.mouse &&
+        kind != ui.PointerDeviceKind.stylus &&
+        kind != ui.PointerDeviceKind.invertedStylus) {
+      return;
+    }
+    if (!widget.active) {
+      _clearHover();
+      return;
+    }
+    final (TranscriptFlow, contract.SegmentView)? hit = _hitAtText(event.position);
     final String? id = hit?.$2.segment.id;
     if (id == _hoverId) {
       return;
@@ -848,7 +956,9 @@ class _TranscriptReaderState extends State<TranscriptReader> {
     setState(() => _hoverId = id);
   }
 
-  void _handleHoverExit(PointerExitEvent event) {
+  void _handleHoverExit(PointerExitEvent event) => _clearHover();
+
+  void _clearHover() {
     if (_hoverId == null) {
       return;
     }
@@ -936,14 +1046,10 @@ class _TranscriptReaderState extends State<TranscriptReader> {
         pressedId: _pressedId,
         hoveredId: _hoverId,
         selectionColor: theme.colorScheme.primaryContainer.withValues(
-          alpha: 0.5,
+          alpha: 0.62,
         ),
-        pressColor: theme.colorScheme.surfaceContainerHighest.withValues(
-          alpha: 0.75,
-        ),
-        hoverColor: theme.colorScheme.surfaceContainerHighest.withValues(
-          alpha: 0.5,
-        ),
+        pressColor: theme.colorScheme.onSurface.withValues(alpha: 0.10),
+        hoverColor: theme.colorScheme.onSurface.withValues(alpha: 0.06),
         errorColor: theme.colorScheme.error,
         warningColor: theme.colorScheme.tertiary,
         progressColor: theme.colorScheme.secondaryContainer,
@@ -1088,6 +1194,26 @@ class _TranscriptReaderState extends State<TranscriptReader> {
     );
   }
 
+  static const double _controlSize = 48;
+  static const double _capsuleHorizontalPadding = 4;
+  static const double _capsuleVerticalPadding = 2;
+  static const double _capsuleBottom = 12;
+  static const double _backButtonMargin = 16;
+
+  /// 胶囊实际占用宽度：每个图标按钮固定 48px，加上左右 4px 内边距。
+  /// 回底按钮与胶囊是否冲突用它和 [LayoutBuilder] 的真实宽度判断。
+  double _capsuleWidth(contract.SegmentView segment) {
+    final contract.EchoAppController? app = _appController;
+    int buttons = 3; // 复制、播放、取消选择
+    if (app != null) {
+      buttons++; // 更多
+      if (!segment.isGap) {
+        buttons++; // 编辑
+      }
+    }
+    return buttons * _controlSize + _capsuleHorizontalPadding * 2;
+  }
+
   Widget _capsuleButton(
     String key,
     String label,
@@ -1098,6 +1224,11 @@ class _TranscriptReaderState extends State<TranscriptReader> {
       key: ValueKey<String>(key),
       tooltip: label,
       icon: Icon(icon),
+      padding: EdgeInsets.zero,
+      constraints: const BoxConstraints.tightFor(
+        width: _controlSize,
+        height: _controlSize,
+      ),
       onPressed: () => unawaited(
         Future<void>.sync(() async {
           await action();
@@ -1113,59 +1244,61 @@ class _TranscriptReaderState extends State<TranscriptReader> {
   ) {
     final contract.EchoAppController? app = _appController;
     final bool isGap = segment.isGap;
-    return SafeArea(
-      top: false,
-      minimum: const EdgeInsets.only(bottom: 8),
-      child: Align(
-        alignment: Alignment.bottomCenter,
-        child: Material(
-          key: const ValueKey<String>('reading-selection-capsule'),
-          color: theme.colorScheme.surfaceContainerHigh,
-          elevation: 3,
-          shape: const StadiumBorder(),
-          clipBehavior: Clip.antiAlias,
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: <Widget>[
-                _capsuleButton(
-                  'reading-capsule-copy',
-                  '复制',
-                  Icons.copy_outlined,
-                  _copySelection,
-                ),
-                if (!isGap && app != null)
-                  _capsuleButton(
-                    'reading-capsule-edit',
-                    '编辑',
-                    Icons.edit_outlined,
-                    () async => editSegmentText(
-                      context,
-                      segment: segment,
-                      controller: app,
-                    ),
-                  ),
-                _capsuleButton(
-                  'reading-capsule-play',
-                  '播放',
-                  Icons.play_arrow_outlined,
-                  () => _playSegment(segment),
-                ),
-                if (app != null)
-                  _capsuleButton(
-                    'reading-capsule-more',
-                    '更多',
-                    Icons.more_horiz,
-                    () => showMoreSegmentActions(
-                      context,
-                      segment: segment,
-                      controller: app,
-                    ),
-                  ),
-              ],
+    return Material(
+      key: const ValueKey<String>('reading-selection-capsule'),
+      color: theme.colorScheme.surfaceContainerHigh,
+      elevation: 3,
+      shape: const StadiumBorder(),
+      clipBehavior: Clip.antiAlias,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(
+          horizontal: _capsuleHorizontalPadding,
+          vertical: _capsuleVerticalPadding,
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            _capsuleButton(
+              'reading-capsule-copy',
+              '复制',
+              Icons.copy_outlined,
+              _copySelection,
             ),
-          ),
+            if (!isGap && app != null)
+              _capsuleButton(
+                'reading-capsule-edit',
+                '编辑',
+                Icons.edit_outlined,
+                () async => editSegmentText(
+                  context,
+                  segment: segment,
+                  controller: app,
+                ),
+              ),
+            _capsuleButton(
+              'reading-capsule-play',
+              '播放',
+              Icons.play_arrow_outlined,
+              () => _playSegment(segment),
+            ),
+            if (app != null)
+              _capsuleButton(
+                'reading-capsule-more',
+                '更多',
+                Icons.more_horiz,
+                () => showMoreSegmentActions(
+                  context,
+                  segment: segment,
+                  controller: app,
+                ),
+              ),
+            _capsuleButton(
+              'reading-capsule-close',
+              '取消选择',
+              Icons.close_rounded,
+              _clearSelection,
+            ),
+          ],
         ),
       ),
     );
@@ -1483,35 +1616,146 @@ class _TranscriptReaderState extends State<TranscriptReader> {
             );
           },
         ),
-        if (showBackToLatest)
-          Positioned(
-            right: 16,
-            bottom: 16,
-            child: SafeArea(
-              child: FilledButton.tonalIcon(
-                key: const ValueKey<String>('reading-back-to-latest'),
-                onPressed: _returnToLatest,
-                icon: const Icon(Icons.vertical_align_bottom),
-                label: const Text('回到最新'),
-              ),
-            ),
-          ),
         Positioned(
           left: 0,
           right: 0,
-          bottom: showBackToLatest ? 76 : 12,
-          child: AnimatedSwitcher(
-            duration: motion.fade,
-            switchInCurve: motion.fadeCurve,
-            switchOutCurve: motion.fadeCurve,
-            child: primary == null
-                ? const SizedBox.shrink(
-                    key: ValueKey<String>('reading-capsule-empty'),
-                  )
-                : _buildCapsule(context, theme, primary),
+          bottom: 0,
+          child: SafeArea(
+            top: false,
+            child: LayoutBuilder(
+              builder: (BuildContext context, BoxConstraints constraints) {
+                final double width = constraints.maxWidth;
+                final double capsuleWidth = primary == null
+                    ? 0
+                    : _capsuleWidth(primary);
+                final double capsuleRight = width / 2 + capsuleWidth / 2;
+                final double backLeft =
+                    width - _backButtonMargin - _controlSize;
+                final bool conflict =
+                    primary != null &&
+                    showBackToLatest &&
+                    capsuleRight + 8 > backLeft;
+                final double capsuleHeight =
+                    _controlSize + _capsuleVerticalPadding * 2;
+                final double backBottom = conflict
+                    ? _capsuleBottom + capsuleHeight + 8
+                    : _capsuleBottom;
+                final double overlayHeight =
+                    _capsuleBottom +
+                    capsuleHeight +
+                    (conflict ? 8 + _controlSize : 0);
+                return SizedBox(
+                  height: overlayHeight,
+                  width: width,
+                  child: Stack(
+                    clipBehavior: Clip.none,
+                    children: <Widget>[
+                      // 选段胶囊固定在底部 12，不因回底按钮出现而移动。
+                      Positioned(
+                        left: 0,
+                        right: 0,
+                        bottom: _capsuleBottom,
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: <Widget>[
+                            AnimatedSwitcher(
+                              duration: motion.fade,
+                              switchInCurve: motion.fadeCurve,
+                              switchOutCurve: motion.fadeCurve,
+                              transitionBuilder: (
+                                Widget child,
+                                Animation<double> animation,
+                              ) => _CapsuleSwitcherTransition(
+                                animation: animation,
+                                reduceMotion: motion.reduceMotion,
+                                child: child,
+                              ),
+                              child: primary == null
+                                  ? const SizedBox.shrink(
+                                      key: ValueKey<String>(
+                                        'reading-capsule-empty',
+                                      ),
+                                    )
+                                  : _buildCapsule(context, theme, primary),
+                            ),
+                          ],
+                        ),
+                      ),
+                      // 回底默认右下同层；与胶囊实际冲突时上移到胶囊上边 +8。
+                      if (showBackToLatest)
+                        AnimatedPositioned(
+                          duration: motion.base,
+                          curve: motion.geometryCurve,
+                          right: _backButtonMargin,
+                          bottom: backBottom,
+                          child: IconButton.filledTonal(
+                            key: const ValueKey<String>(
+                              'reading-back-to-latest',
+                            ),
+                            tooltip: '回到最新',
+                            onPressed: _returnToLatest,
+                            icon: const Icon(Icons.vertical_align_bottom),
+                            padding: EdgeInsets.zero,
+                            style: IconButton.styleFrom(
+                              shape: const CircleBorder(),
+                            ),
+                            constraints: const BoxConstraints.tightFor(
+                              width: _controlSize,
+                              height: _controlSize,
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                );
+              },
+            ),
           ),
         ),
       ],
+    );
+  }
+}
+
+/// 胶囊出现/退出的淡入与轻缩放：退出阶段立即停止命中与语义，避免点击到
+/// 已在淡出的旧胶囊；减少动态效果时只做即时切换。
+final class _CapsuleSwitcherTransition extends StatelessWidget {
+  const _CapsuleSwitcherTransition({
+    required this.animation,
+    required this.reduceMotion,
+    required this.child,
+  });
+
+  final Animation<double> animation;
+  final bool reduceMotion;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: animation,
+      child: child,
+      builder: (BuildContext context, Widget? child) {
+        final AnimationStatus status = animation.status;
+        final bool outgoing =
+            status == AnimationStatus.reverse ||
+            status == AnimationStatus.dismissed;
+        final double t = animation.value.clamp(0.0, 1.0);
+        final Widget content = reduceMotion
+            ? child!
+            : Opacity(
+                opacity: t,
+                child: Transform.scale(
+                  scale: 0.97 + 0.03 * t,
+                  alignment: Alignment.bottomCenter,
+                  child: child,
+                ),
+              );
+        return IgnorePointer(
+          ignoring: outgoing,
+          child: ExcludeSemantics(excluding: outgoing, child: content),
+        );
+      },
     );
   }
 }
@@ -1554,98 +1798,127 @@ final class SegmentBackgroundPainter extends CustomPainter {
       return;
     }
     final Paint fillPaint = Paint()..style = PaintingStyle.fill;
-    final Paint strokePaint = Paint()
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.4
-      ..strokeJoin = StrokeJoin.round;
     for (final contract.SegmentView segment in flow.segments) {
       final int? start = flow.starts[segment.segment.id];
       final int length = segment.visibleText.length;
       if (start == null || length <= 0) {
         continue;
       }
+      final bool isSelected = selected.contains(segment.segment.id);
+      final bool isPressed = !isSelected && pressedId == segment.segment.id;
+      final bool isHovered =
+          !isSelected && !isPressed && hoveredId == segment.segment.id;
       final int? failure = flow.failures[segment.segment.id];
-      Color? fill;
-      Color? stroke;
+      Color? statusFill;
       if (failure == 0) {
-        // 处理失败：主题错误红。
-        fill = errorColor.withValues(alpha: 0.28);
-        stroke = errorColor.withValues(alpha: 0.9);
+        // 处理失败：主题错误红做底色，不再描边。
+        statusFill = errorColor.withValues(alpha: 0.24);
       } else if (failure == 1) {
         // 重新识别失败：可重试警告色。
-        fill = warningColor.withValues(alpha: 0.26);
-        stroke = warningColor.withValues(alpha: 0.8);
+        statusFill = warningColor.withValues(alpha: 0.22);
       } else if (failure == 2) {
         // 重新识别中：中性进度色，不当作失败。
-        fill = progressColor.withValues(alpha: 0.35);
+        statusFill = progressColor.withValues(alpha: 0.30);
       }
-      if (selected.contains(segment.segment.id)) {
-        fill = selectionColor;
-      } else if (pressedId == segment.segment.id) {
-        fill = pressColor;
-      } else if (hoveredId == segment.segment.id) {
-        fill = hoverColor;
-      }
-      if (fill == null && stroke == null) {
+      final Color? feedbackFill = isPressed
+          ? pressColor
+          : isHovered
+          ? hoverColor
+          : null;
+      if (statusFill == null && feedbackFill == null && !isSelected) {
+        // 普通 idle 不绘制任何背景。
         continue;
       }
-      final List<TextBox> rawBoxes = object.getBoxesForSelection(
-        TextSelection(baseOffset: start, extentOffset: start + length),
-        boxHeightStyle: ui.BoxHeightStyle.includeLineSpacingMiddle,
-        boxWidthStyle: ui.BoxWidthStyle.tight,
-      );
-      if (rawBoxes.isEmpty) {
+      final List<Rect> lines = _lineRects(object, start, length);
+      if (lines.isEmpty) {
         continue;
       }
-      final List<TextBox> boxes = <TextBox>[...rawBoxes]
-        ..sort((TextBox a, TextBox b) {
-          final int byTop = a.top.compareTo(b.top);
-          return byTop != 0 ? byTop : a.left.compareTo(b.left);
-        });
-      // 同一段跨行时把相邻行的圆角块并起来（可连），不同段仍保留行间间隔。
-      Path? shape;
-      for (int index = 0; index < boxes.length; index++) {
-        final TextBox box = boxes[index];
-        final TextBox? previous = index > 0 ? boxes[index - 1] : null;
-        final TextBox? next = index + 1 < boxes.length
-            ? boxes[index + 1]
-            : null;
-        final bool joinsPrevious =
-            previous != null &&
-            box.top - previous.bottom >= -0.5 &&
-            box.top - previous.bottom < 6;
-        final bool joinsNext =
-            next != null &&
-            next.top - box.bottom >= -0.5 &&
-            next.top - box.bottom < 6;
-        final Rect rect = Rect.fromLTRB(
-          box.left - 1,
-          joinsPrevious ? box.top - 1.5 : box.top + 1.5,
-          box.right + 1,
-          joinsNext ? box.bottom + 1.5 : box.bottom - 1.5,
-        );
-        if (rect.width <= 0 || rect.height <= 0) {
-          continue;
-        }
-        final Radius radius = Radius.circular(math.min(8, rect.height / 2));
-        final Path piece = Path()
-          ..addRRect(RRect.fromRectAndRadius(rect, radius));
-        shape = shape == null
-            ? piece
-            : Path.combine(PathOperation.union, shape, piece);
-      }
-      if (shape == null) {
+      final Path shape = _buildShape(lines);
+      if (shape.getBounds().isEmpty) {
         continue;
       }
-      if (fill != null) {
-        fillPaint.color = fill;
+      if (statusFill != null) {
+        fillPaint.color = statusFill;
         canvas.drawPath(shape, fillPaint);
       }
-      if (stroke != null) {
-        strokePaint.color = stroke;
-        canvas.drawPath(shape, strokePaint);
+      if (feedbackFill != null) {
+        fillPaint.color = feedbackFill;
+        canvas.drawPath(shape, fillPaint);
+      }
+      if (isSelected) {
+        // 选中色叠在状态底色之上：既有更明显的选择色，失败/处理中仍可辨别。
+        fillPaint.color = selectionColor;
+        canvas.drawPath(shape, fillPaint);
       }
     }
+  }
+
+  /// 同段按文字行取盒体，同一行的多个片段（双向文字等）合并为一个行矩形。
+  static List<Rect> _lineRects(
+    RenderParagraph paragraph,
+    int start,
+    int length,
+  ) {
+    final List<TextBox> raw = paragraph.getBoxesForSelection(
+      TextSelection(baseOffset: start, extentOffset: start + length),
+      boxHeightStyle: ui.BoxHeightStyle.includeLineSpacingMiddle,
+      boxWidthStyle: ui.BoxWidthStyle.tight,
+    );
+    if (raw.isEmpty) {
+      return const <Rect>[];
+    }
+    final List<Rect> sorted = <Rect>[
+      for (final TextBox box in raw) box.toRect(),
+    ]..sort((Rect a, Rect b) {
+        final int byTop = a.top.compareTo(b.top);
+        return byTop != 0 ? byTop : a.left.compareTo(b.left);
+      });
+    final List<Rect> lines = <Rect>[];
+    for (final Rect rect in sorted) {
+      if (lines.isNotEmpty && (rect.top - lines.last.top).abs() < 1) {
+        lines[lines.length - 1] = lines.last.expandToInclude(rect);
+      } else {
+        lines.add(rect);
+      }
+    }
+    return lines;
+  }
+
+  /// 只以文字行绘制圆角形；首尾上下留约 2px，同段相邻行在 x 有交叠时用
+  /// 连接矩形补成连续填充，异段之间不接触。
+  static Path _buildShape(List<Rect> lines) {
+    const double edgeInset = 2;
+    final Path path = Path();
+    for (int index = 0; index < lines.length; index++) {
+      final Rect line = lines[index];
+      final double top = line.top + (index == 0 ? edgeInset : 0);
+      final double bottom =
+          line.bottom - (index == lines.length - 1 ? edgeInset : 0);
+      if (line.width <= 0 || bottom <= top) {
+        continue;
+      }
+      final Rect rect = Rect.fromLTRB(line.left, top, line.right, bottom);
+      final Radius radius = Radius.circular(
+        math.min(8, rect.height / 2),
+      );
+      path.addRRect(RRect.fromRectAndRadius(rect, radius));
+    }
+    for (int index = 1; index < lines.length; index++) {
+      final Rect above = lines[index - 1];
+      final Rect below = lines[index];
+      final double left = math.max(above.left, below.left);
+      final double right = math.min(above.right, below.right);
+      if (right - left <= 0.5) {
+        continue;
+      }
+      final double top = math.min(above.bottom, below.top);
+      final double bottom = math.max(above.bottom, below.top);
+      if (bottom - top <= 0.5) {
+        continue;
+      }
+      path.addRect(Rect.fromLTRB(left, top, right, bottom));
+    }
+    return path;
   }
 
   @override

@@ -12,10 +12,17 @@ import 'scratch_audio.dart' show MethodChannelScratchAudio;
 
 /// 波形来源；测试注入固定点集。
 abstract interface class PlaybackWaveformSource {
+  /// [priorityMs] 所在块先解码；首个真正产出点的块通过 [onProgress] 交付一次
+  /// 已排序片段，播放位置附近可以先行绘制。
+  ///
+  /// [shouldCancel] 在每块开始前与等待解码返回后检查，命中即停止后续块。
   Future<List<AmplitudePoint>> load(
     PlaybackPlan plan, {
     int intervalMs = 40,
     String? sessionId,
+    int? priorityMs,
+    void Function(List<AmplitudePoint> points)? onProgress,
+    bool Function()? shouldCancel,
   });
 }
 
@@ -45,17 +52,41 @@ final class NativePlaybackWaveformSource implements PlaybackWaveformSource {
     PlaybackPlan plan, {
     int intervalMs = 40,
     String? sessionId,
+    int? priorityMs,
+    void Function(List<AmplitudePoint> points)? onProgress,
+    bool Function()? shouldCancel,
   }) async {
+    final List<PlaybackClip> ordered = _orderedClips(plan.clips, priorityMs);
     final List<AmplitudePoint> points = <AmplitudePoint>[];
-    for (final PlaybackClip clip in plan.clips) {
+    PlaybackWaveformException? firstFailure;
+    bool deliveredProgress = false;
+
+    bool cancelled() => shouldCancel?.call() ?? false;
+
+    for (final PlaybackClip clip in ordered) {
+      if (cancelled()) break;
       final String key = '${clip.path}#$intervalMs';
       List<_WavePoint> decoded = _cache[key] ?? const <_WavePoint>[];
       if (decoded.isEmpty) {
-        decoded = await _decodeClip(clip.path, intervalMs, sessionId);
-        if (decoded.isNotEmpty) _cache[key] = decoded;
+        try {
+          decoded = await _decodeClip(clip.path, intervalMs, sessionId);
+          if (decoded.isNotEmpty) _cache[key] = decoded;
+        } on PlaybackWaveformException catch (error) {
+          // 单块失败不能抹掉后续仍可解码的有效块；只在完全没有有效点时暴露。
+          firstFailure ??= error;
+          continue;
+        }
+        if (cancelled()) break;
       }
+      final int lengthBefore = points.length;
       for (final _WavePoint point in decoded) {
-        final int capturedEndMs = clip.sessionStartMs + point.offsetMs;
+        // 原生解码 offset 是文件内偏移；clip 可能只取块内一段，先减 clip.startMs
+        // 再加回该片段对应的原始采音起始毫秒。
+        if (point.offsetMs < clip.startMs || point.offsetMs > clip.endMs) {
+          continue;
+        }
+        final int capturedEndMs =
+            clip.sessionStartMs + (point.offsetMs - clip.startMs);
         if (capturedEndMs < clip.sessionStartMs ||
             capturedEndMs > clip.sessionEndMs) {
           continue;
@@ -69,12 +100,42 @@ final class NativePlaybackWaveformSource implements PlaybackWaveformSource {
           ),
         );
       }
+      // 渐进进度只交付首个非空块的一份独立排序快照；后续累积不做重复排序，
+      // 由末尾一次 sort/unmodifiable 收口，避免长录音的 O(n²) 复制与排序。
+      if (!deliveredProgress &&
+          onProgress != null &&
+          points.length > lengthBefore) {
+        deliveredProgress = true;
+        final List<AmplitudePoint> snapshot = List<AmplitudePoint>.of(points)
+          ..sort(
+            (AmplitudePoint a, AmplitudePoint b) =>
+                a.capturedEndMs.compareTo(b.capturedEndMs),
+          );
+        onProgress(List<AmplitudePoint>.unmodifiable(snapshot));
+      }
     }
+
+    if (points.isEmpty && firstFailure != null) throw firstFailure;
     points.sort(
       (AmplitudePoint a, AmplitudePoint b) =>
           a.capturedEndMs.compareTo(b.capturedEndMs),
     );
     return List<AmplitudePoint>.unmodifiable(points);
+  }
+
+  /// 播放位置所在块优先，其余块保持计划顺序，让播放附近数据先到。
+  List<PlaybackClip> _orderedClips(List<PlaybackClip> clips, int? priorityMs) {
+    if (priorityMs == null || clips.length < 2) return clips;
+    final int index = clips.indexWhere(
+      (PlaybackClip clip) =>
+          priorityMs >= clip.sessionStartMs && priorityMs <= clip.sessionEndMs,
+    );
+    if (index <= 0) return clips;
+    return <PlaybackClip>[
+      clips[index],
+      ...clips.sublist(0, index),
+      ...clips.sublist(index + 1),
+    ];
   }
 
   Future<List<_WavePoint>> _decodeClip(

@@ -81,4 +81,75 @@ class SessionAccessTest {
             clearRecording()
         }
     }
+
+    @Test
+    fun `暂停录音允许同一会话的播放读取但仍拒绝普通读取和删除`() {
+        try {
+            SessionAccess.beginRecording("session-h")
+            SessionAccess.setRecordingPaused("session-h", true)
+            val lease = SessionAccess.beginPlaybackRead("session-h")
+            assertEquals(1, SessionAccess.readLeaseCount("session-h"))
+            // 导出仍沿用普通读取：暂停中的活动录音不能导出。
+            val read = assertThrows(SessionAccessException::class.java) { SessionAccess.beginRead("session-h") }
+            assertEquals("SESSION_ACTIVE", read.code)
+            // 播放租约与录音登记都保留时，删除继续被拒绝。
+            val delete = assertThrows(SessionAccessException::class.java) { SessionAccess.beginDelete("session-h") }
+            assertEquals("SESSION_ACTIVE", delete.code)
+            lease.close()
+            assertEquals(0, SessionAccess.readLeaseCount("session-h"))
+        } finally {
+            clearRecording()
+        }
+    }
+
+    @Test
+    fun `正在录音的会话拒绝播放读取`() {
+        try {
+            SessionAccess.beginRecording("session-i")
+            val error = assertThrows(SessionAccessException::class.java) { SessionAccess.beginPlaybackRead("session-i") }
+            assertEquals("SESSION_ACTIVE", error.code)
+        } finally {
+            clearRecording()
+        }
+    }
+
+    @Test
+    fun `播放读租约不会阻塞续录登记`() {
+        val lease = SessionAccess.beginPlaybackRead("session-l")
+        try {
+            // 续录只关闭自己的打开读租约并登记录音，不为短期播放读取排队等待。
+            SessionAccess.beginRecording("session-l")
+            assertEquals("session-l", SessionAccess.activeRecordingSessionId())
+        } finally {
+            lease.close()
+            clearRecording()
+        }
+    }
+
+    @Test
+    fun `暂停标记只作用于当前会话并在继续录音或结束录音时清除`() {
+        try {
+            SessionAccess.beginRecording("session-j")
+            SessionAccess.setRecordingPaused("session-j", true)
+            // 非当前会话的标记不影响当前暂停判定。
+            SessionAccess.setRecordingPaused("session-k", false)
+            SessionAccess.beginPlaybackRead("session-j").close()
+
+            // 恢复录音前清除暂停：同一会话重新拒绝播放读取。
+            SessionAccess.setRecordingPaused("session-j", false)
+            assertThrows(SessionAccessException::class.java) { SessionAccess.beginPlaybackRead("session-j") }
+
+            // 重新登记同一会话必须回到非暂停状态，不继承上一次标记。
+            SessionAccess.setRecordingPaused("session-j", true)
+            SessionAccess.beginRecording("session-j")
+            assertThrows(SessionAccessException::class.java) { SessionAccess.beginPlaybackRead("session-j") }
+
+            // 结束登记后播放读取回归普通读租约语义，不再受录音态限制。
+            SessionAccess.endRecording("session-j")
+            assertNull(SessionAccess.activeRecordingSessionId())
+            SessionAccess.beginPlaybackRead("session-j").close()
+        } finally {
+            clearRecording()
+        }
+    }
 }

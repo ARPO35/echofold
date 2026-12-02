@@ -536,6 +536,135 @@ void main() {
     expect(controller.transcript.mode, ReadingMode.freeReading);
   });
 
+  testWidgets('空白行尾不产生即时背景，移出与取消不残留', (tester) async {
+    final controller = FakeReaderController();
+    addTearDown(controller.dispose);
+    controller.publish(
+      sessionId: 's',
+      segments: <SegmentView>[
+        textSegment(id: 'a', text: '短句'),
+        textSegment(id: 'b', text: '另一句', startMs: 1000, endMs: 2000),
+      ],
+    );
+    await tester.pumpWidget(_app(controller, reduceMotion: true));
+
+    final RenderParagraph paragraph = _paragraph(tester, 'a');
+    final Rect line = paragraph
+        .getBoxesForSelection(
+          const TextSelection(baseOffset: 0, extentOffset: 1),
+        )
+        .first
+        .toRect();
+    final Offset blank = paragraph.localToGlobal(
+      Offset(paragraph.size.width - 8, line.center.dy),
+    );
+
+    // 行尾空白没有字形盒：按下/抬手不应完成选中或留下反馈。
+    await tester.tapAt(blank);
+    await tester.pumpAndSettle();
+    expect(_selected(tester, 'a'), isEmpty);
+    expect(_painter(tester, 'a').pressedId, isNull);
+
+    final TestGesture mouse = await tester.createGesture(
+      kind: PointerDeviceKind.mouse,
+    );
+    await mouse.addPointer(location: Offset.zero);
+    addTearDown(mouse.removePointer);
+    await mouse.moveTo(blank);
+    await tester.pump();
+    expect(_painter(tester, 'a').hoveredId, isNull);
+
+    await mouse.moveTo(_segmentCenter(tester, 'a', 0));
+    await tester.pump();
+    expect(_painter(tester, 'a').hoveredId, 'a');
+    await mouse.moveTo(blank);
+    await tester.pump();
+    expect(_painter(tester, 'a').hoveredId, isNull);
+
+    // 内容变化时旧悬停盒体失效，不能在新文字上留下残影。
+    await mouse.moveTo(_segmentCenter(tester, 'a', 0));
+    await tester.pump();
+    expect(_painter(tester, 'a').hoveredId, 'a');
+    controller.publish(
+      segments: <SegmentView>[textSegment(id: 'c', text: '新句')],
+    );
+    await tester.pump();
+    expect(_painter(tester, 'c').hoveredId, isNull);
+
+    // 手指取消与长按抬手都必须清掉按下态。
+    final TestGesture touch = await tester.startGesture(
+      _segmentCenter(tester, 'c', 0),
+    );
+    await tester.pump();
+    expect(_painter(tester, 'c').pressedId, 'c');
+    await touch.cancel();
+    await tester.pumpAndSettle();
+    expect(_painter(tester, 'c').pressedId, isNull);
+
+    final TestGesture hold = await tester.startGesture(
+      _segmentCenter(tester, 'c', 0),
+    );
+    await tester.pump(const Duration(milliseconds: 600));
+    expect(_painter(tester, 'c').pressedId, 'c');
+    await hold.up();
+    await tester.pumpAndSettle();
+    expect(_painter(tester, 'c').pressedId, isNull);
+  });
+
+  testWidgets('窄屏选段胶囊固定在底部，回底上移且 X 完整退出', (tester) async {
+    tester.view.physicalSize = const Size(360, 640);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final Map<String, FakeLayer> layers = <String, FakeLayer>{
+      'a': FakeLayer(l1: '第一段文字'),
+    };
+    final controller = FakeAppController(layers);
+    addTearDown(controller.dispose);
+    controller.publish(
+      sessionId: 's',
+      segments: <SegmentView>[layers['a']!.view('a')],
+      mode: ReadingMode.freeReading,
+    );
+    await tester.pumpWidget(_app(controller, reduceMotion: true));
+    await _tapSegment(tester, 'a', 0);
+
+    final Finder capsule = find.byKey(
+      const ValueKey<String>('reading-selection-capsule'),
+    );
+    final Finder back = find.byKey(
+      const ValueKey<String>('reading-back-to-latest'),
+    );
+    expect(capsule, findsOneWidget);
+    expect(back, findsOneWidget);
+    final Rect capsuleRect = tester.getRect(capsule);
+    final Rect backRect = tester.getRect(back);
+    expect(capsuleRect.bottom, closeTo(640 - 12, 0.5));
+    expect(
+      (backRect.bottom - (capsuleRect.top - 8)).abs(),
+      lessThan(0.6),
+    );
+
+    final Finder close = find.byKey(
+      const ValueKey<String>('reading-capsule-close'),
+    );
+    expect(close, findsOneWidget);
+    expect(
+      tester.getCenter(close).dx,
+      greaterThan(
+        tester.getCenter(
+          find.byKey(const ValueKey<String>('reading-capsule-more')),
+        ).dx,
+      ),
+    );
+
+    await tester.tap(close);
+    await tester.pumpAndSettle();
+    expect(capsule, findsNothing);
+    expect(_selected(tester, 'a'), isEmpty);
+    expect(back, findsOneWidget);
+    expect(tester.getRect(back).bottom, closeTo(640 - 12, 0.5));
+  });
+
   testWidgets('滚动不误发单击', (tester) async {
     final controller = FakeReaderController();
     addTearDown(controller.dispose);
@@ -1011,7 +1140,8 @@ void main() {
     );
     await tester.pumpWidget(_app(controller, reduceMotion: true));
     expect(find.bySemanticsLabel('SQLite数据'), findsOneWidget);
-    await tester.tap(find.bySemanticsLabel('SQLite数据'));
+    // 精确文字盒命中后，指针不会再从整段宽度的空白处误选；语义动作仍要选中。
+    tester.semantics.tap(find.semantics.byLabel('SQLite数据'));
     await tester.pumpAndSettle();
     expect(_selected(tester, 'a'), <String>{'a'});
     expect(

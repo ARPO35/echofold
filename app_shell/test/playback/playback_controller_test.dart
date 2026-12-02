@@ -175,7 +175,14 @@ final class _FakeWaveform implements PlaybackWaveformSource {
     PlaybackPlan plan, {
     int intervalMs = 40,
     String? sessionId,
-  }) async => points;
+    int? priorityMs,
+    void Function(List<AmplitudePoint> points)? onProgress,
+    bool Function()? shouldCancel,
+  }) async {
+    if (shouldCancel?.call() ?? false) return const <AmplitudePoint>[];
+    onProgress?.call(points);
+    return points;
+  }
 }
 
 final class _FakeScratch implements ScratchAudioPort {

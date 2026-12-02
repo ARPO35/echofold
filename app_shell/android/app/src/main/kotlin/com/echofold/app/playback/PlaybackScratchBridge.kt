@@ -40,6 +40,10 @@ class PlaybackScratchBridge(private val context: Context) : MethodChannel.Method
     private val worker: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "echofold-playback-scratch").apply { isDaemon = true }
     }
+    // 长块波形解码单独串行，避免把 PlaybackController.exit 的 scratch.stop 排在解码后面。
+    private val waveformWorker: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "echofold-playback-waveform").apply { isDaemon = true }
+    }
     private val player = ScratchPlayer()
 
     @Volatile private var lease: AutoCloseable? = null
@@ -81,6 +85,7 @@ class PlaybackScratchBridge(private val context: Context) : MethodChannel.Method
         player.close()
         releaseLease()
         worker.shutdownNow()
+        waveformWorker.shutdownNow()
     }
 
     private fun handleStart(call: MethodCall, result: MethodChannel.Result) {
@@ -131,9 +136,9 @@ class PlaybackScratchBridge(private val context: Context) : MethodChannel.Method
             result.error("INVALID_ARGUMENT", "缺少音频路径", null)
             return
         }
-        submit(result) {
+        submit(result, waveformWorker) {
             val ownLease = if (sessionId.isNotBlank()) {
-                SessionAccess.beginRead(sessionId)
+                SessionAccess.beginPlaybackRead(sessionId)
             } else {
                 null
             }
@@ -150,9 +155,13 @@ class PlaybackScratchBridge(private val context: Context) : MethodChannel.Method
         }
     }
 
-    private fun submit(result: MethodChannel.Result, block: () -> Map<String, Any?>) {
+    private fun submit(
+        result: MethodChannel.Result,
+        executor: ExecutorService = worker,
+        block: () -> Map<String, Any?>,
+    ) {
         try {
-            worker.execute {
+            executor.execute {
                 val outcome = runCatching(block)
                 mainHandler.post {
                     outcome.fold(
@@ -177,7 +186,7 @@ class PlaybackScratchBridge(private val context: Context) : MethodChannel.Method
     private fun acquireLease(sessionId: String) {
         if (sessionId.isBlank()) return
         releaseLease()
-        lease = SessionAccess.beginRead(sessionId)
+        lease = SessionAccess.beginPlaybackRead(sessionId)
     }
 
     private fun releaseLease() {

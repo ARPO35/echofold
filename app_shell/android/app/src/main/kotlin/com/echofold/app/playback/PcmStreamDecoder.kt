@@ -55,6 +55,7 @@ internal class PcmStreamDecoder {
             var idleAfterEos = 0
 
             while (true) {
+                if (Thread.currentThread().isInterrupted) return
                 if (!inputDone) {
                     val inputIndex = decoder.dequeueInputBuffer(10_000)
                     if (inputIndex >= 0) {
@@ -307,6 +308,7 @@ internal class ChunkWaveformDecoder {
                 channels = format.channels
             },
         ) { samples, frames, _, format ->
+            if (Thread.currentThread().isInterrupted) return@decode false
             rate = format.sampleRate
             channels = format.channels
             val windowFrames = (rate.toLong() * step / 1000).coerceAtLeast(1)

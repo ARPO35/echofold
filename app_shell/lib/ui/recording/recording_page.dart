@@ -17,6 +17,7 @@ import '../reading/transcript_reader.dart';
 import '../settings/app_settings.dart';
 import '../settings/settings_surface.dart';
 import 'amplitude_strip.dart';
+import 'playback_speed_capsule.dart';
 import 'recording_admin.dart';
 import 'recording_action_shape.dart';
 import 'session_list.dart';
@@ -349,37 +350,12 @@ class _RecordingPageState extends State<RecordingPage>
     return '$hours:$minutes:$remainder';
   }
 
-  static String _speedLabel(double value) => value == value.roundToDouble()
-      ? value.toStringAsFixed(0)
-      : value.toString();
-
   /// 底部悬浮倍速胶囊：只列真实档位，不占位；播放模式外不显示。
   Widget _playbackSpeedCapsule(PlaybackController playback, double speed) {
-    const List<double> speeds = <double>[1, 1.5, 2, 3];
-    final ColorScheme colors = Theme.of(context).colorScheme;
-    return Material(
-      color: colors.surfaceContainerHigh,
-      elevation: 3,
-      borderRadius: BorderRadius.circular(999),
-      clipBehavior: Clip.antiAlias,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: <Widget>[
-            for (final double value in speeds)
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 2),
-                child: ChoiceChip(
-                  key: Key('playback-speed-${_speedLabel(value)}'),
-                  label: Text('${_speedLabel(value)}x'),
-                  selected: (speed - value).abs() < 0.001,
-                  onSelected: (_) => unawaited(playback.setSpeed(value)),
-                ),
-              ),
-          ],
-        ),
-      ),
+    return PlaybackSpeedCapsule(
+      speed: speed,
+      onSpeedSelected: (double value) => unawaited(playback.setSpeed(value)),
+      onExit: () => unawaited(playback.exit()),
     );
   }
 
@@ -791,22 +767,8 @@ class _RecordingPageState extends State<RecordingPage>
                 ),
               ),
             ),
-            if (playbackMode)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(20, 4, 20, 0),
-                child: Align(
-                  alignment: Alignment.centerLeft,
-                  child: TextButton.icon(
-                    key: const Key('playback-exit'),
-                    onPressed: () =>
-                        unawaited(playbackController!.exit()),
-                    icon: const Icon(Icons.close),
-                    label: const Text('退出回放'),
-                  ),
-                ),
-              ),
             Padding(
-              padding: EdgeInsets.fromLTRB(28, playbackMode ? 0 : 12, 28, 0),
+              padding: const EdgeInsets.fromLTRB(28, 12, 28, 0),
               child: Wrap(
                 alignment: WrapAlignment.spaceBetween,
                 spacing: 20,
@@ -888,9 +850,10 @@ class _RecordingPageState extends State<RecordingPage>
                     ValueListenableBuilder<PlaybackUi>(
                       valueListenable: _admin!.playback!,
                       builder: (BuildContext context, PlaybackUi playback, Widget? _) {
-                        if (!playback.active || _destination != 1) {
+                        if (_destination != 1) {
                           return const SizedBox.shrink();
                         }
+                        final bool show = playback.active;
                         return Positioned(
                           left: 0,
                           right: 0,
@@ -898,9 +861,27 @@ class _RecordingPageState extends State<RecordingPage>
                           child: SafeArea(
                             top: false,
                             child: Center(
-                              child: _playbackSpeedCapsule(
-                                _admin!.playback!,
-                                playback.speed,
+                              child: IgnorePointer(
+                                ignoring: !show,
+                                child: ExcludeSemantics(
+                                  excluding: !show,
+                                  child: AnimatedSlide(
+                                    offset: show || motion.reduceMotion
+                                        ? Offset.zero
+                                        : const Offset(0, 0.18),
+                                    duration: motion.base,
+                                    curve: motion.geometryCurve,
+                                    child: AnimatedOpacity(
+                                      opacity: show ? 1 : 0,
+                                      duration: motion.fade,
+                                      curve: motion.fadeCurve,
+                                      child: _playbackSpeedCapsule(
+                                        _admin!.playback!,
+                                        playback.speed,
+                                      ),
+                                    ),
+                                  ),
+                                ),
                               ),
                             ),
                           ),

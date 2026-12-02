@@ -12,7 +12,6 @@ import 'package:flutter/material.dart';
 
 import '../../app/app_contract.dart';
 import '../motion/echo_motion.dart';
-import '../recording/amplitude_curve.dart';
 
 class PlaybackWaveform extends StatefulWidget {
   const PlaybackWaveform({
@@ -294,28 +293,32 @@ class _PlaybackWavePainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    final Paint baseline = Paint()
-      ..color = baselineColor.withValues(alpha: 0.45)
-      ..strokeWidth = 1;
+    final double baselineY = size.height / 2;
+    // 零点基线：没有样本或样本为零时用户仍能看到时间轴中心。
     canvas.drawLine(
-      Offset(0, size.height / 2),
-      Offset(size.width, size.height / 2),
-      baseline,
+      Offset(0, baselineY),
+      Offset(size.width, baselineY),
+      Paint()
+        ..color = baselineColor.withValues(alpha: 0.4)
+        ..strokeWidth = 1,
     );
 
-    final double halfWindowMs = (size.width / 2) / pxPerMs;
-    final int fromMs = (positionMs - halfWindowMs - 200).round();
-    final int toMs = (positionMs + halfWindowMs + 200).round();
-    final List<AmplitudePoint> visible = _visible(points, fromMs, toMs);
-    if (visible.length >= 2 && pxPerMs > 0) {
-      final double pathHeight = size.height * 0.78;
-      final Path path = buildAmplitudeEnvelope(
-        visible,
-        pixelsPerMs: pxPerMs,
-        height: pathHeight,
-      );
-      final Paint fill = Paint()
-        ..style = PaintingStyle.fill
+    if (points.isNotEmpty && pxPerMs > 0) {
+      final double halfWindowMs = (size.width / 2) / pxPerMs;
+      final int fromMs = (positionMs - halfWindowMs - 40).round();
+      final int toMs = (positionMs + halfWindowMs + 40).round();
+      final List<AmplitudePoint> visible = _visible(points, fromMs, toMs);
+
+      // 播放器专用视口：绝对坐标为 x = playheadX + (采样毫秒 - 位置毫秒) * px，
+      // 与文本光标/播放位置共用同一会话毫秒轴，不再复用录音视口的路径变换。
+      // 固定列宽把同一列的多个点压成一列并取最大幅值；空白与音频缺口保持空。
+      const double columnWidth = 2.5;
+      final int columnCount = (size.width / columnWidth).ceil() + 1;
+      final double amplitudeHeight = size.height * 0.42;
+      final Paint stroke = Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeCap = StrokeCap.round
+        ..strokeWidth = columnWidth * 0.72
         ..shader = ui.Gradient.linear(
           Offset.zero,
           Offset(size.width, 0),
@@ -327,13 +330,48 @@ class _PlaybackWavePainter extends CustomPainter {
           ],
           <double>[0.0, 0.18, 0.82, 1.0],
         );
+
       canvas.save();
       canvas.clipRect(Offset.zero & size);
-      canvas.translate(
-        playheadX - (visible.first.capturedEndMs - positionMs) * pxPerMs,
-        (size.height - pathHeight) / 2,
-      );
-      canvas.drawPath(path, fill);
+      int column = -1;
+      double peak = 0;
+      double rms = 0;
+
+      void flushColumn() {
+        if (column < 0 || column >= columnCount) return;
+        if (peak <= 0 && rms <= 0) return;
+        final double x = column * columnWidth + columnWidth / 2;
+        // 极轻样本也保留可见线；正高度画实测峰，负高度画实测 RMS。
+        final double up = math.max(peak * amplitudeHeight, 0.8);
+        final double down = math.max(rms * amplitudeHeight, 0.8);
+        canvas.drawLine(
+          Offset(x, baselineY - up),
+          Offset(x, baselineY + down),
+          stroke,
+        );
+      }
+
+      for (final AmplitudePoint point in visible) {
+        final double x =
+            playheadX + (point.capturedEndMs - positionMs) * pxPerMs;
+        if (x < 0 || x > size.width) continue;
+        final int next = (x / columnWidth).floor();
+        if (next != column) {
+          flushColumn();
+          column = next;
+          peak = 0;
+          rms = 0;
+        }
+        final double pointPeak = point.peak.isFinite
+            ? point.peak.clamp(0.0, 1.0).toDouble()
+            : 0.0;
+        final double pointRms = point.rms.isFinite
+            ? point.rms.clamp(0.0, 1.0).toDouble()
+            : pointPeak;
+        if (pointPeak > peak) peak = pointPeak;
+        if (pointRms > rms) rms = pointRms;
+      }
+      flushColumn();
       canvas.restore();
     }
 
