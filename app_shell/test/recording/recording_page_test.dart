@@ -245,6 +245,8 @@ void main() {
     await _mount(tester, controller);
     await tester.tap(find.byKey(const Key('recording-nav-settings')));
     await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('settings-category-model')));
+    await tester.pumpAndSettle();
     await tester.ensureVisible(find.byKey(const Key('model-import')));
     await tester.tap(find.byKey(const Key('model-import')));
     await tester.pumpAndSettle();
@@ -266,6 +268,8 @@ void main() {
   testWidgets('导入确认只提交一次，取消目录选择不报失败，成功后可直接转写', (WidgetTester tester) async {
     await _mount(tester, controller);
     await tester.tap(find.byKey(const Key('recording-nav-settings')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('settings-category-model')));
     await tester.pumpAndSettle();
     await tester.ensureVisible(find.byKey(const Key('model-import')));
     await tester.tap(find.byKey(const Key('model-import')));
@@ -311,6 +315,8 @@ void main() {
     platform.modelStatusError = PlatformException(code: 'STATUS_FAILED', message: '模型目录不可读');
     await _mount(tester, controller);
     await tester.tap(find.byKey(const Key('recording-nav-settings')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('settings-category-model')));
     await tester.pumpAndSettle();
     expect(find.textContaining('模型目录不可读'), findsOneWidget);
     platform.modelStatusError = null;
@@ -519,6 +525,8 @@ void main() {
     expect(retained.state.state, SessionState.recording);
     await tester.tap(find.byKey(const Key('recording-nav-settings')));
     await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('settings-category-model')));
+    await tester.pumpAndSettle();
     await tester.ensureVisible(find.byKey(const Key('recording-permission-settings')));
     await tester.tap(find.byKey(const Key('recording-permission-settings')));
     await tester.pumpAndSettle();
@@ -579,6 +587,8 @@ void main() {
     await _mount(tester, controller);
     expect(find.byKey(const Key('frame-timing-chart')), findsNothing);
     await tester.tap(find.byKey(const Key('recording-nav-settings')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('settings-category-debug')));
     await tester.pumpAndSettle();
     final Finder toggle = find.byKey(const Key('performance-monitoring-toggle'));
     await tester.ensureVisible(toggle);
@@ -717,5 +727,106 @@ void main() {
     await tester.ensureVisible(find.byKey(const Key('recording-error')));
     expect(find.textContaining('未获得麦克风权限'), findsOneWidget);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('左滑保存展示区自上而下渐隐，成功后清空', (WidgetTester tester) async {
+    platform.modelAvailable = true;
+    final StreamController<Object?> events = StreamController<Object?>.broadcast();
+    final AsrEventBridge bridge = AsrEventBridge(eventStream: events.stream);
+    addTearDown(() async { await bridge.dispose(); await events.close(); });
+    await _mount(tester, controller, asrBridge: bridge);
+    await tester.tap(find.byKey(_main));
+    await tester.pumpAndSettle();
+    events.add(<String, Object?>{
+      'eventId': 'session-1:0:final:1', 'kind': 'final',
+      'sessionId': 'session-1', 'generation': 0, 'seq': 1,
+      'finalId': 'final-1', 'text': '渐隐显示的现场内容',
+      'finalizedAtUtcMs': 1700000000000,
+      'captureStartedMonoNs': 1, 'captureEndedMonoNs': 2,
+      'capturedStartMs': 0, 'capturedEndMs': 480,
+      'chunkIds': <String>['chunk-1'],
+    });
+    await tester.pumpAndSettle();
+    expect(find.text('渐隐显示的现场内容'), findsOneWidget);
+    expect(tester.widget<TranscriptExitMask>(find.byType(TranscriptExitMask)).progress, 0);
+
+    // 拖动到一半：遮罩进度介于 0 与 1 之间，文字仍挂载但被自上而下遮住。
+    final Offset start = tester.getCenter(find.byKey(_dragButton));
+    final TestGesture gesture = await tester.startGesture(start);
+    await tester.pump();
+    await gesture.moveBy(const Offset(-60, 0));
+    await tester.pump();
+    final double partial =
+        tester.widget<TranscriptExitMask>(find.byType(TranscriptExitMask)).progress;
+    expect(partial, greaterThan(0));
+    expect(partial, lessThan(1));
+    expect(find.text('渐隐显示的现场内容'), findsOneWidget);
+
+    // 继续越过阈值并松手：先播完剩余遮罩，保存期间旧文本仍在，之后才清空。
+    await gesture.moveBy(const Offset(-160, 0));
+    await tester.pump();
+    await gesture.up();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 80));
+    expect(find.text('渐隐显示的现场内容'), findsOneWidget,
+        reason: '保存必须等退出遮罩播完，动画中不能提前清空正文');
+    final double mid =
+        tester.widget<TranscriptExitMask>(find.byType(TranscriptExitMask)).progress;
+    expect(mid, greaterThan(partial));
+    expect(mid, lessThanOrEqualTo(1));
+    await tester.pumpAndSettle();
+    expect(find.text('准备录音'), findsOneWidget);
+    expect(find.text('渐隐显示的现场内容'), findsNothing);
+    expect(tester.widget<TranscriptExitMask>(find.byType(TranscriptExitMask)).progress, 0);
+  });
+
+  testWidgets('短滑取消显示退出遮罩完全恢复', (WidgetTester tester) async {
+    platform.modelAvailable = true;
+    final StreamController<Object?> events = StreamController<Object?>.broadcast();
+    final AsrEventBridge bridge = AsrEventBridge(eventStream: events.stream);
+    addTearDown(() async { await bridge.dispose(); await events.close(); });
+    await _mount(tester, controller, asrBridge: bridge);
+    await tester.tap(find.byKey(_main));
+    await tester.pumpAndSettle();
+    events.add(<String, Object?>{
+      'eventId': 'session-1:0:final:1', 'kind': 'final',
+      'sessionId': 'session-1', 'generation': 0, 'seq': 1,
+      'finalId': 'final-1', 'text': '取消后仍保留的内容',
+      'finalizedAtUtcMs': 1700000000000,
+      'captureStartedMonoNs': 1, 'captureEndedMonoNs': 2,
+      'capturedStartMs': 0, 'capturedEndMs': 480,
+      'chunkIds': <String>['chunk-1'],
+    });
+    await tester.pumpAndSettle();
+    await _swipe(tester, 48, const Duration(milliseconds: 80));
+    expect(controller.state.state, SessionState.recording);
+    expect(find.text('取消后仍保留的内容'), findsOneWidget);
+    expect(tester.widget<TranscriptExitMask>(find.byType(TranscriptExitMask)).progress, 0);
+    expect(platform.commands, isEmpty);
+  });
+
+  testWidgets('保存失败时退出遮罩完整恢复并保留内容', (WidgetTester tester) async {
+    platform.modelAvailable = true;
+    platform.sealFails = true;
+    final StreamController<Object?> events = StreamController<Object?>.broadcast();
+    final AsrEventBridge bridge = AsrEventBridge(eventStream: events.stream);
+    addTearDown(() async { await bridge.dispose(); await events.close(); });
+    await _mount(tester, controller, asrBridge: bridge);
+    await tester.tap(find.byKey(_main));
+    await tester.pumpAndSettle();
+    events.add(<String, Object?>{
+      'eventId': 'session-1:0:final:1', 'kind': 'final',
+      'sessionId': 'session-1', 'generation': 0, 'seq': 1,
+      'finalId': 'final-1', 'text': '保存失败仍保留的内容',
+      'finalizedAtUtcMs': 1700000000000,
+      'captureStartedMonoNs': 1, 'captureEndedMonoNs': 2,
+      'capturedStartMs': 0, 'capturedEndMs': 480,
+      'chunkIds': <String>['chunk-1'],
+    });
+    await tester.pumpAndSettle();
+    await _swipe(tester, 140, const Duration(seconds: 1));
+    expect(find.text('录音未能保存'), findsOneWidget);
+    expect(find.text('保存失败仍保留的内容'), findsOneWidget);
+    expect(tester.widget<TranscriptExitMask>(find.byType(TranscriptExitMask)).progress, 0);
   });
 }

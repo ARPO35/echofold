@@ -210,16 +210,44 @@ class RecordingControllerTest {
     }
 
     @Test
-    fun `被拒绝的结果保留当前状态`() {
+    fun `打开旧会话只进入暂停，首次 RESUME 才建管线并用 STOP 结束`() {
         val environment = FakeEnvironment()
         val controller = RecordingController(environment)
-        controller.start()
-        controller.handle(command("c-stop", RecordingCommandType.STOP))
 
-        val result = controller.handle(command("c-resume", RecordingCommandType.RESUME))
+        val opened = controller.handle(command("c-open", RecordingCommandType.OPEN))
 
-        assertFalse(result.accepted)
-        assertEquals(RecordingError.ILLEGAL_STATE, result.error)
-        assertEquals(SessionStatus.IDLE, result.status)
+        assertTrue(opened.accepted)
+        assertEquals(SessionStatus.PAUSED, opened.status)
+        assertEquals(0, environment.acquired)
+        assertEquals(RecordingError.ILLEGAL_STATE,
+            controller.handle(command("c-open-again", RecordingCommandType.OPEN)).error)
+
+        val resumed = controller.handle(command("c-resume", RecordingCommandType.RESUME))
+        assertTrue(resumed.accepted)
+        assertEquals(SessionStatus.RECORDING, resumed.status)
+        assertEquals(1, environment.resumed)
+
+        val stopped = controller.handle(command("c-stop", RecordingCommandType.STOP))
+        assertTrue(stopped.accepted)
+        assertEquals(SessionStatus.IDLE, stopped.status)
+        assertEquals(1, environment.released)
+    }
+
+    @Test
+    fun `续录运行时就绪失败后可回到暂停并重试`() {
+        val environment = FakeEnvironment()
+        val controller = RecordingController(environment)
+        controller.handle(command("c-open", RecordingCommandType.OPEN))
+
+        // 模拟 RESUME 运行时准备失败经由 handle 的失败分支把状态置 FAILED。
+        controller.reportFailure()
+        assertEquals(SessionStatus.FAILED, controller.status)
+
+        controller.restorePausedAfterResumeFailure()
+
+        assertEquals(SessionStatus.PAUSED, controller.status)
+        val stopped = controller.handle(command("c-stop", RecordingCommandType.STOP))
+        assertTrue(stopped.accepted)
+        assertEquals(SessionStatus.IDLE, stopped.status)
     }
 }

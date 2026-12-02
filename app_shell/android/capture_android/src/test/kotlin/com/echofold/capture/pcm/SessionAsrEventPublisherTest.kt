@@ -49,6 +49,22 @@ class SessionAsrEventPublisherTest {
     }
 
     @Test
+    fun `续录从已有事件尾部继续序号与finalId`() {
+        val events = mutableListOf<AsrEvent>()
+        val publisher = SessionAsrEventPublisher(
+            sessionId = "s", model = model, chunksFor = { _, _ -> chunks },
+            offer = { events += it; true }, wallClockMs = { 1L }, startSeq = 7L,
+        )
+        publisher.onPcmFrame(frame(0, 10, 5000))
+        publisher.final("新证据")
+
+        val final = events.filterIsInstance<AsrEvent.Final>().single()
+        assertEquals(7L, final.seq)
+        assertEquals("s:final:7", final.finalId)
+        assertEquals(5000L, final.capturedStartMs)
+    }
+
+    @Test
     fun `Partial队列拒绝不推进事件序号导致后续Final可通过门控`() {
         val events = mutableListOf<AsrEvent>()
         val publisher = SessionAsrEventPublisher(

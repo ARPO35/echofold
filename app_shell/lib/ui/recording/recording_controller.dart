@@ -256,6 +256,38 @@ final class RecordingController extends ChangeNotifier {
   Future<void> resume() => _command('RESUME', canResume);
   Future<void> stop() => _command('STOP', canStop);
 
+  /// 把已存在的会话绑定为可续录暂停；不新建 ID、不覆写旧块。
+  ///
+  /// 成功后 [state] 为 PAUSED 且 sessionId 与入参一致；失败时保留原会话并返回 false。
+  Future<bool> openExisting(String sessionId, {required int asrStartSeq}) async {
+    if (_disposed || sessionId.isEmpty || busy) return false;
+    bool opened = false;
+    await _perform(() async {
+      final Map<Object?, Object?> result = await _platform.invoke(
+        PlatformMethods.recordingReopen,
+        <String, Object?>{
+          'commandId': const Uuid().v4(),
+          'sessionId': sessionId,
+          'asrStartSeq': asrStartSeq,
+        },
+      );
+      if (_disposed) return;
+      _applySnapshot(result);
+      opened = _snapshot.sessionId == sessionId;
+    });
+    return opened && _failure == null;
+  }
+
+  /// 保存前等待该会话最后一批 ASR 事件已交付 Flutter；超时也不伪造成功。
+  Future<void> flushAsr(String sessionId) async {
+    if (_disposed || sessionId.isEmpty) return;
+    try {
+      await _platform.invoke(PlatformMethods.flushAsr, <String, Object?>{'sessionId': sessionId});
+    } catch (_) {
+      // 交付确认失败不回滚已保存的音频；调用方仍会等待本地写入 settled。
+    }
+  }
+
   Future<void> _command(String command, bool allowed) async {
     if (!allowed) return;
     final String? sessionId = _snapshot.sessionId;

@@ -10,11 +10,19 @@ import '../../app/app_contract.dart';
 import '../../intelligence/llm_client.dart';
 import '../../intelligence/llm_settings.dart';
 
+/// 面板分区：设置页把连接参数与文本矫正拆成两层，`all` 保留完整面板。
+enum LlmSettingsSection { all, connection, correction }
+
 /// 设置页的 LLM 配置块；直接复用应用生命周期里的同一个 [LlmSettings]。
 class LlmSettingsPanel extends StatefulWidget {
-  const LlmSettingsPanel({super.key, required this.settings});
+  const LlmSettingsPanel({
+    super.key,
+    required this.settings,
+    this.section = LlmSettingsSection.all,
+  });
 
   final LlmSettings settings;
+  final LlmSettingsSection section;
 
   @override
   State<LlmSettingsPanel> createState() => _LlmSettingsPanelState();
@@ -142,10 +150,15 @@ class _LlmSettingsPanelState extends State<LlmSettingsPanel> {
   }
 
   Future<void> _save() async {
-    final BatchThresholds? thresholds = _readThresholds();
-    if (thresholds == null) {
-      setState(() => _error = '六项阈值都必须是正整数');
-      return;
+    final bool saveConnection = widget.section != LlmSettingsSection.correction;
+    final bool saveCorrection = widget.section != LlmSettingsSection.connection;
+    BatchThresholds? thresholds;
+    if (saveCorrection) {
+      thresholds = _readThresholds();
+      if (thresholds == null) {
+        setState(() => _error = '六项阈值都必须是正整数');
+        return;
+      }
     }
     setState(() {
       _saving = true;
@@ -153,15 +166,18 @@ class _LlmSettingsPanelState extends State<LlmSettingsPanel> {
       _status = null;
     });
     try {
+      final ByokUiState current = widget.settings.state.value;
       await widget.settings.saveByok(
-        baseUrl: _baseUrl.text,
+        baseUrl: saveConnection ? _baseUrl.text : current.baseUrl,
         correctionModel: _correction,
         foldingModel: _folding,
-        apiKey: _apiKey.text,
+        apiKey: saveConnection ? _apiKey.text : '',
         enabled: _enabled,
         hostConsent: _consent,
       );
-      await widget.settings.setBatchThresholds(thresholds);
+      if (thresholds != null) {
+        await widget.settings.setBatchThresholds(thresholds);
+      }
       if (!mounted) return;
       _apiKey.clear();
       setState(() {
@@ -201,6 +217,8 @@ class _LlmSettingsPanelState extends State<LlmSettingsPanel> {
   @override
   Widget build(BuildContext context) {
     final ThemeData theme = Theme.of(context);
+    final bool showConnection = widget.section != LlmSettingsSection.correction;
+    final bool showCorrection = widget.section != LlmSettingsSection.connection;
     return ValueListenableBuilder<ByokUiState>(
       valueListenable: widget.settings.state,
       builder: (BuildContext context, ByokUiState state, Widget? _) {
@@ -211,8 +229,11 @@ class _LlmSettingsPanelState extends State<LlmSettingsPanel> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: <Widget>[
-            Text('LLM', style: theme.textTheme.titleMedium),
-            const SizedBox(height: 8),
+            if (widget.section == LlmSettingsSection.all) ...<Widget>[
+              Text('LLM', style: theme.textTheme.titleMedium),
+              const SizedBox(height: 8),
+            ],
+            if (showConnection) ...<Widget>[
             SwitchListTile(
               key: const Key('llm-enabled'),
               contentPadding: EdgeInsets.zero,
@@ -324,11 +345,13 @@ class _LlmSettingsPanelState extends State<LlmSettingsPanel> {
                 ),
               ],
             ),
-            const SizedBox(height: 16),
+            ],
+            if (showCorrection) ...<Widget>[
+            if (widget.section == LlmSettingsSection.all) const Divider(height: 32),
             DropdownButtonFormField<String>(
               key: const Key('llm-correction-model'),
               initialValue: _dropdownValue(_correction),
-              decoration: const InputDecoration(labelText: '矫正模型（L1）'),
+              decoration: const InputDecoration(labelText: '默认模型（L1 矫正）'),
               items: roleItems,
               onChanged: (String? value) => setState(() {
                 _correction = _normalize(value);
@@ -339,7 +362,7 @@ class _LlmSettingsPanelState extends State<LlmSettingsPanel> {
             DropdownButtonFormField<String>(
               key: const Key('llm-folding-model'),
               initialValue: _dropdownValue(_folding),
-              decoration: const InputDecoration(labelText: '折叠模型（L2/L3/标题）'),
+              decoration: const InputDecoration(labelText: '任务模型（L2/L3/标题）'),
               items: roleItems,
               onChanged: (String? value) => setState(() {
                 _folding = _normalize(value);
@@ -361,6 +384,7 @@ class _LlmSettingsPanelState extends State<LlmSettingsPanel> {
                 _thresholdField('l3Seconds', 'L3 秒', 'llm-threshold-l3-seconds'),
               ],
             ),
+            ],
             const SizedBox(height: 16),
             if (state.lastCheckFailure != null)
               Text(

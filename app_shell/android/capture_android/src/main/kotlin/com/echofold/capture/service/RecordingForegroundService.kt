@@ -36,6 +36,15 @@ class RecordingForegroundService : Service() {
     private lateinit var root: File
     private var sessionId: String? = null
     private var capturedMs = 0L
+    /** 续录旧会话时的已有音频尾部；新块/事件都从此绝对毫秒继续。 */
+    private var capturedBaseMs = 0L
+    /** 打开但尚未续录时持有的读租约：阻止删除，同时允许回听/波形读取。 */
+    private var openLease: SessionAccess.ReadLease? = null
+    /** 打开旧会话时固定但延迟到首次 RESUME 才创建 ASR 的尾部序号。 */
+    private var reopenAsrStartSeq = 0L
+    private var reopenExpectedModelId: String? = null
+    private var reopenExpectedModelVersion: String? = null
+    private var reopenExpectedConfigHash: String? = null
     private var onlyRecording = true
     private var errorMessage: String? = null
     private var errorCode: String? = null
@@ -101,12 +110,19 @@ class RecordingForegroundService : Service() {
         }
         val requestedSession = intent.getStringExtra(EXTRA_SESSION_ID)
         val onlyRecording = intent.getBooleanExtra(EXTRA_ONLY_RECORDING, true)
+        val asrStartSeq = intent.getLongExtra(EXTRA_ASR_START_SEQ, 0L)
+        if (type == RecordingCommandType.OPEN) {
+            worker.execute { openExisting(command, requestedSession, asrStartSeq, startId) }
+            return START_NOT_STICKY
+        }
         worker.execute { execute(command, requestedSession, onlyRecording, startId) }
         return START_NOT_STICKY
     }
 
     private fun execute(command: RecordingCommand, requestedSession: String?, requestedOnlyRecording: Boolean, startId: Int) {
         val rejectedStart = command.type == RecordingCommandType.START && controller.status != SessionStatus.IDLE
+        // 旧会话首次 RESUME 才加载引擎/建管线；其失败必须保持可续录暂停，不能判成录音失败。
+        val lazyResume = command.type == RecordingCommandType.RESUME && pipeline == null
         try {
             if (!rejectedStart) {
                 errorCode = null
@@ -122,36 +138,19 @@ class RecordingForegroundService : Service() {
                 // 与删除/导出共用同一进程内闸门；录音期间同一会话不得被删除或导出。
                 SessionAccess.beginRecording(sid)
                 val now = System.currentTimeMillis()
-                var publisher: SessionAsrEventPublisher? = null
-                if (!requestedOnlyRecording) SessionAsrRegistry.events.requireReadyForSession()
-                val binding = if (requestedOnlyRecording) null else SessionAsrRegistry.requireFactory().create(
-                    sessionId = sid,
-                    onPcmFrame = { publisher?.onPcmFrame(it) ?: error("ASR事件发布器尚未就绪") },
-                    onFinalText = { publisher?.final(it) ?: error("ASR事件发布器尚未就绪") },
-                    onPartialText = { publisher?.partial(it) ?: error("ASR事件发布器尚未就绪") },
-                    onFailure = ::handleAsrFailure,
-                )
-                asrBinding = binding
-                if (binding != null) {
-                    publisher = SessionAsrEventPublisher(sid, binding.model,
-                        chunksFor = { start, end -> chunks.listBySession(sid).filter { chunk ->
-                            when (chunk.state) {
-                                ChunkState.PLACEHOLDER, ChunkState.OPEN, ChunkState.SEALING -> true
-                                else -> {
-                                    val chunkStart = chunk.capturedStartMs
-                                    val chunkEnd = chunk.capturedEndMs
-                                    chunkStart != null && chunkEnd != null && chunkStart <= end && chunkEnd >= start
-                                }
-                            }
-                        } },
-                        offer = SessionAsrRegistry.events::offer)
-                }
+                createAsrRuntime(sid, requestedOnlyRecording, 0L)
+                val binding = asrBinding
                 sessions.create(RecordingSession(sid, SessionStatus.IDLE, DispatchState.BLOCKED, now,
                     binding?.model?.modelId, binding?.model?.modelVersion, binding?.model?.installationId,
                     SessionConfigHash.of(binding?.model, binding?.config), 0,
                     ClockAnchor(sid, now, System.nanoTime(), ClockQuality.DEVICE_BOOT_BASED)))
                 sessionId = sid
                 capturedMs = 0L
+                capturedBaseMs = 0L
+                reopenAsrStartSeq = 0L
+                reopenExpectedModelId = null
+                reopenExpectedModelVersion = null
+                reopenExpectedConfigHash = null
                 onlyRecording = requestedOnlyRecording
             }
             val result = controller.handle(command)
@@ -197,6 +196,18 @@ class RecordingForegroundService : Service() {
                     errorCode = "PIPELINE_UNAVAILABLE"
                     errorMessage = error.message ?: "录音服务启动失败"
                     publish()
+                } else if (lazyResume) {
+                    try { releaseAsrBinding(error) } catch (cleanup: Exception) { error.addSuppressed(cleanup) }
+                    sessionId?.let { sid ->
+                        SessionAccess.endRecording(sid)
+                        // 继续保留可续录暂停：恢复读租约，仍阻止删除并允许回听。
+                        try { openLease = SessionAccess.beginRead(sid) } catch (_: Exception) { openLease = null }
+                    }
+                    controller.restorePausedAfterResumeFailure()
+                    errorCode = (error as? RecordingStorageException)?.code ?: "PIPELINE_UNAVAILABLE"
+                    errorMessage = error.message ?: "无法继续录音，请选择原会话所需模型或稍后重试"
+                    // 不 persist：磁盘保持打开时的原状态，崩溃对账不会把可续录会话标成中断录音。
+                    publish()
                 } else fail(error)
                 RecordingBridge.complete(command.commandId, errorCode, errorMessage)
             }
@@ -208,6 +219,104 @@ class RecordingForegroundService : Service() {
                 stopSelf(startId)
             }
         }
+    }
+
+    /**
+     * 把已保存会话绑定为可续录暂停：校验索引与块状态、登记录音闸门、固定原模型/模式，
+     * 只建立 ASR 运行时而不打开麦克风；真正 RESUME 时才创建采集管线。
+     *
+     * 故意不 `persist()`：打开但未真正续录时磁盘保留原 IDLE，避免进程崩溃后被对账误判为中断录音。
+     */
+    private fun openExisting(
+        command: RecordingCommand,
+        requestedSession: String?,
+        asrStartSeq: Long,
+        startId: Int,
+    ) {
+        try {
+            check(controller.status == SessionStatus.IDLE) { "已有录音会话，请先结束当前会话" }
+            val sid = checkNotNull(requestedSession?.takeIf { it.isNotBlank() }) { "缺少会话身份" }
+            sessions = FileSessionStore(File(root, "sessions.json"))
+            chunks = FileChunkRepository(File(root, "chunks.json"))
+            val existing = sessions.find(sid)
+                ?: throw RecordingStorageException("SESSION_NOT_FOUND", "未知录音会话：$sid")
+            require(existing.status == SessionStatus.IDLE) {
+                "该会话状态为 ${existing.status.name}，需要恢复后才能继续"
+            }
+            require(chunks.findActive(sid) == null) { "会话还有未封存音频块，需要恢复检查" }
+            // 打开但未续录只占读租约：阻止删除，同时允许回听/波形读取；RESUME 时再升级为录音租约。
+            openLease = SessionAccess.beginRead(sid)
+            sessionId = sid
+            capturedBaseMs = chunks.listBySession(sid).mapNotNull { it.capturedEndMs }.maxOrNull() ?: 0L
+            capturedMs = capturedBaseMs
+            onlyRecording = existing.modelId == null
+            reopenAsrStartSeq = asrStartSeq
+            reopenExpectedModelId = existing.modelId
+            reopenExpectedModelVersion = existing.modelVersion
+            reopenExpectedConfigHash = existing.asrConfigHash
+            // 历史选择不依赖活动 ASR 引擎：只恢复基础状态与字稿；引擎到 RESUME 才按原 profile 准备。
+            val result = controller.handle(command)
+            check(result.accepted) { "当前状态不允许打开录音" }
+            errorCode = null
+            errorMessage = null
+            publish()
+            bus.complete(command.commandId, result)
+            RecordingBridge.complete(command.commandId, null, null)
+        } catch (error: Exception) {
+            try { releaseAsrBinding(error) } catch (cleanup: Exception) { error.addSuppressed(cleanup) }
+            openLease?.close()
+            openLease = null
+            sessionId?.let { SessionAccess.endRecording(it) }
+            sessionId = null
+            capturedMs = 0L
+            capturedBaseMs = 0L
+            reopenAsrStartSeq = 0L
+            reopenExpectedModelId = null
+            reopenExpectedModelVersion = null
+            reopenExpectedConfigHash = null
+            onlyRecording = true
+            if (controller.status != SessionStatus.IDLE) controller.reportStartupFailure()
+            val code = (error as? RecordingStorageException)?.code ?: "PIPELINE_UNAVAILABLE"
+            errorCode = code
+            errorMessage = error.message ?: "打开录音失败"
+            publish()
+            RecordingBridge.complete(command.commandId, code, errorMessage)
+            bus.complete(command.commandId, RecordingCommandResult(command.commandId, command.type,
+                false, controller.status, RecordingError.ILLEGAL_STATE))
+            main.post { if (sessionId == null) stopSelf(startId) }
+        }
+    }
+
+    /**
+     * 固定会话 ASR 运行时；[startSeq] 让续录从已有事件尾部继续，绝不重复 finalId。
+     * 仅录音会话返回 null，不创建虚假识别生产者。
+     */
+    private fun createAsrRuntime(sid: String, onlyRecording: Boolean, startSeq: Long): SessionAsrEventPublisher? {
+        if (onlyRecording) return null
+        SessionAsrRegistry.events.requireReadyForSession()
+        var publisher: SessionAsrEventPublisher? = null
+        val binding = SessionAsrRegistry.requireFactory().create(
+            sessionId = sid,
+            onPcmFrame = { publisher?.onPcmFrame(it) ?: error("ASR事件发布器尚未就绪") },
+            onFinalText = { publisher?.final(it) ?: error("ASR事件发布器尚未就绪") },
+            onPartialText = { publisher?.partial(it) ?: error("ASR事件发布器尚未就绪") },
+            onFailure = ::handleAsrFailure,
+        )
+        asrBinding = binding
+        return SessionAsrEventPublisher(sid, binding.model,
+            chunksFor = { start, end -> chunks.listBySession(sid).filter { chunk ->
+                when (chunk.state) {
+                    ChunkState.PLACEHOLDER, ChunkState.OPEN, ChunkState.SEALING -> true
+                    else -> {
+                        val chunkStart = chunk.capturedStartMs
+                        val chunkEnd = chunk.capturedEndMs
+                        chunkStart != null && chunkEnd != null && chunkStart <= end && chunkEnd >= start
+                    }
+                }
+            } },
+            offer = SessionAsrRegistry.events::offer,
+            startSeq = startSeq,
+        ).also { publisher = it }
     }
 
     private fun fail(error: Exception) {
@@ -239,6 +348,12 @@ class RecordingForegroundService : Service() {
     private fun clearSessionAccess() {
         val current = sessionId ?: return
         sessionId = null
+        openLease?.close()
+        openLease = null
+        reopenAsrStartSeq = 0L
+        reopenExpectedModelId = null
+        reopenExpectedModelVersion = null
+        reopenExpectedConfigHash = null
         SessionAccess.endRecording(current)
     }
 
@@ -269,10 +384,11 @@ class RecordingForegroundService : Service() {
             val sid = checkNotNull(sessionId)
             val sink = RecordingChunkSink(sid, root, chunks, AndroidAacChunkEncoderFactory(), { chunk ->
                 sessions.updateActiveChunk(sid, chunk.chunkSeq)
-            })
+            }, baseCapturedMs = capturedBaseMs)
             val created = DefaultRecordingPipelineFactory({ CaptureLanes(asrBinding?.sink, sink,
                 AmplitudeSampler(listener = { RecordingBridge.offerAmplitude(sid, it) })) },
-                audioConfig = com.echofold.capture.source.AudioRecordConfig(readBufferFrames = 96_000)).create(sid)
+                audioConfig = com.echofold.capture.source.AudioRecordConfig(readBufferFrames = 96_000),
+                baseCapturedMs = capturedBaseMs).create(sid)
             pipeline = created
             created.setStateListener { _, failure -> if (!worker.isShutdown) worker.execute {
                 fail(failure?.cause as? Exception ?: if (failure != null)
@@ -288,7 +404,37 @@ class RecordingForegroundService : Service() {
             return true
         }
         override fun pausePipeline() { checkNotNull(pipeline).pause(); capturedMs = checkNotNull(pipeline).capturedMs }
-        override fun resumePipeline() { checkNotNull(pipeline).resume() }
+        override fun resumePipeline() {
+            // 打开旧会话只绑定身份、不占麦克风、不加载引擎；第一次 RESUME 才按原 profile 创建。
+            val current = pipeline
+            if (current != null) {
+                current.resume()
+                return
+            }
+            val sid = checkNotNull(sessionId)
+            // 从“打开暂停”升级为真正录音：先释放读租约再登记录音租约。
+            openLease?.close()
+            openLease = null
+            SessionAccess.beginRecording(sid)
+            if (!onlyRecording && asrBinding == null) {
+                val expectedId = reopenExpectedModelId
+                val expectedVersion = reopenExpectedModelVersion
+                val expectedConfig = reopenExpectedConfigHash
+                createAsrRuntime(checkNotNull(sessionId), false, reopenAsrStartSeq)
+                val binding = checkNotNull(asrBinding)
+                val model = binding.model
+                val compatible = expectedId == null ||
+                    (model.modelId == expectedId &&
+                        model.modelVersion == expectedVersion &&
+                        (expectedConfig == null || SessionConfigHash.of(model, binding.config) == expectedConfig))
+                if (!compatible) {
+                    releaseAsrBinding()
+                    throw RecordingStorageException("MODEL_INCOMPATIBLE",
+                        "当前选中的模型或配置与原会话不一致，无法继续该转写会话")
+                }
+            }
+            check(acquirePipeline()) { "无法恢复采集管线" }
+        }
         override fun releasePipeline() {
             val current = pipeline
             try {
@@ -350,6 +496,7 @@ class RecordingForegroundService : Service() {
         const val EXTRA_COMMAND_TYPE = "com.echofold.capture.extra.COMMAND_TYPE"
         const val EXTRA_SESSION_ID = "com.echofold.capture.extra.SESSION_ID"
         const val EXTRA_ONLY_RECORDING = "com.echofold.capture.extra.ONLY_RECORDING"
+        const val EXTRA_ASR_START_SEQ = "com.echofold.capture.extra.ASR_START_SEQ"
         private const val NOTIFICATION_ID = 4711
         private const val CHANNEL_ID = "echofold.recording"
         fun commandIntent(context: Context, commandId: String, type: RecordingCommandType,
@@ -357,5 +504,11 @@ class RecordingForegroundService : Service() {
             Intent(context, RecordingForegroundService::class.java).setAction(ACTION_COMMAND)
                 .putExtra(EXTRA_COMMAND_ID, commandId).putExtra(EXTRA_COMMAND_TYPE, type.name)
                 .putExtra(EXTRA_SESSION_ID, sessionId).putExtra(EXTRA_ONLY_RECORDING, onlyRecording)
+
+        /** 打开已保存会话为可续录暂停；[asrStartSeq] 让新事件从已有尾部继续。 */
+        fun reopenIntent(context: Context, commandId: String, sessionId: String, asrStartSeq: Long): Intent =
+            Intent(context, RecordingForegroundService::class.java).setAction(ACTION_COMMAND)
+                .putExtra(EXTRA_COMMAND_ID, commandId).putExtra(EXTRA_COMMAND_TYPE, RecordingCommandType.OPEN.name)
+                .putExtra(EXTRA_SESSION_ID, sessionId).putExtra(EXTRA_ASR_START_SEQ, asrStartSeq)
     }
 }

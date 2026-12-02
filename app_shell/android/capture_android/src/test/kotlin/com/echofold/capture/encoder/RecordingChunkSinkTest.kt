@@ -66,6 +66,31 @@ class RecordingChunkSinkTest {
         assertEquals(0L, budget.held)
     }
 
+    @Test fun `续录在旧块之后追加新块且旧音频文件不被覆写`() {
+        val index = File(root, "chunks.json")
+        val repository = FileChunkRepository(index)
+        val first = RecordingChunkSink("session", root, repository, CaptureChunkEncoderFactory { Encoder() }, {}, { Long.MAX_VALUE }, Budget())
+        first.start(1000)
+        first.accept(frame(0, ShortArray(1000) { 7 }))
+        first.stop()
+        val old = FileChunkRepository(index).listBySession("session").single()
+        val oldBytes = File(root, checkNotNull(old.finalPath)).readBytes()
+
+        val second = RecordingChunkSink("session", root, repository, CaptureChunkEncoderFactory { Encoder() }, {}, { Long.MAX_VALUE }, Budget(),
+            baseCapturedMs = 1000L)
+        second.start(1000)
+        second.accept(frame(1, ShortArray(500) { 9 }))
+        second.stop()
+
+        val chunks = FileChunkRepository(index).listBySession("session")
+        assertEquals(listOf(0, 1), chunks.map { it.chunkSeq })
+        assertEquals(listOf(1000L, 500L), chunks.map { it.durationMs })
+        assertEquals(listOf(0L, 1000L), chunks.map { it.capturedStartMs })
+        assertEquals(listOf(1000L, 1500L), chunks.map { it.capturedEndMs })
+        assertEquals(1500L, second.capturedMs)
+        assertArrayEquals(oldBytes, File(root, checkNotNull(chunks[0].finalPath)).readBytes())
+    }
+
     @Test fun `暂停封块继续新块并且暂停墙钟间隔不计有效时长`() {
         val repository = FileChunkRepository(File(root, "chunks.json"))
         val sink = RecordingChunkSink("session", root, repository, CaptureChunkEncoderFactory { Encoder() }, {}, { Long.MAX_VALUE }, Budget())

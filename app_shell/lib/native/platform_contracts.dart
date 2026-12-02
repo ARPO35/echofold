@@ -18,6 +18,12 @@ abstract final class PlatformMethods {
   static const String startRecording = 'recording.start';
   static const String recordingCommand = 'recording.command';
   static const String recordingSnapshot = 'recording.snapshot';
+
+  /// 把已保存会话绑定为可续录暂停；`asrStartSeq` 让新事件从已有尾部继续。
+  static const String recordingReopen = 'recording.reopen';
+
+  /// 保存前确认该会话最后一批 ASR 事件已交付 Flutter。
+  static const String flushAsr = 'recording.flushAsr';
   static const String createSession = 'session.create';
   static const String chunks = 'chunks.list';
   static const String storageStatus = 'storage.status';

@@ -80,6 +80,22 @@ void main() {
         hostConsent: true,
       );
 
+  Future<void> mountSection(WidgetTester tester, LlmSettingsSection section) async {
+    tester.view.physicalSize = const Size(1200, 2000);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SingleChildScrollView(
+            child: LlmSettingsPanel(settings: settings, section: section),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+  }
+
   testWidgets('显示 BaseURL、Key、模型、角色与六项阈值', (WidgetTester tester) async {
     await seedIdentity();
     await mount(tester);
@@ -230,5 +246,42 @@ void main() {
     await tester.pumpAndSettle();
     expect(settings.state.value.baseUrl, 'https://b.test/v1');
     expect(settings.state.value.hostConsentGranted, isFalse);
+  });
+
+  testWidgets('LLM 接口子页只保存连接参数，保留既有角色与阈值', (WidgetTester tester) async {
+    await seedIdentity();
+    await mountSection(tester, LlmSettingsSection.connection);
+
+    expect(find.byKey(const Key('llm-base-url')), findsOneWidget);
+    expect(find.byKey(const Key('llm-correction-model')), findsNothing);
+    expect(find.byKey(const Key('llm-threshold-l1-chars')), findsNothing);
+
+    await tester.enterText(find.byKey(const Key('llm-base-url')), 'https://b.test/v1');
+    await tester.tap(find.byKey(const Key('llm-save')));
+    await tester.pumpAndSettle();
+
+    expect(settings.state.value.baseUrl, 'https://b.test/v1');
+    expect(settings.state.value.correctionModel, 'corr');
+    expect(settings.state.value.foldingModel, 'fold');
+    expect(settings.thresholds.l1Chars, defaultBatchThresholds.l1Chars);
+    expect(await secrets.readApiKey(), 'saved-key');
+  });
+
+  testWidgets('文本矫正子页只保存角色与阈值，保留端点与密钥', (WidgetTester tester) async {
+    await seedIdentity();
+    await mountSection(tester, LlmSettingsSection.correction);
+
+    expect(find.byKey(const Key('llm-base-url')), findsNothing);
+    expect(find.byKey(const Key('llm-correction-model')), findsOneWidget);
+    expect(find.byKey(const Key('llm-threshold-l1-chars')), findsOneWidget);
+
+    await tester.enterText(find.byKey(const Key('llm-threshold-l1-chars')), '77');
+    await tester.tap(find.byKey(const Key('llm-save')));
+    await tester.pumpAndSettle();
+
+    expect(settings.thresholds.l1Chars, 77);
+    expect(settings.state.value.baseUrl, 'https://a.test/v1');
+    expect(settings.state.value.hasKey, isTrue);
+    expect(settings.state.value.hostConsentGranted, isTrue);
   });
 }

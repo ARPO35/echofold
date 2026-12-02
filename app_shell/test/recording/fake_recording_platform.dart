@@ -28,6 +28,12 @@ final class FakeRecordingPlatform implements RecordingPlatform {
   Completer<void>? modelImportGate;
   int modelStatusReads = 0;
   int modelImports = 0;
+  final List<({String sessionId, int asrStartSeq})> reopened = <({String sessionId, int asrStartSeq})>[];
+  final List<String> flushedAsr = <String>[];
+  final Map<String, int> reopenedCapturedMs = <String, int>{};
+  Object? reopenError;
+  Completer<void>? reopenGate;
+  Completer<void>? flushGate;
 
   @override
   Stream<Object?> get sessions => sessionEvents.stream;
@@ -82,6 +88,28 @@ final class FakeRecordingPlatform implements RecordingPlatform {
         };
       case PlatformMethods.recordingSnapshot:
         return snapshot;
+      case PlatformMethods.recordingReopen:
+        await reopenGate?.future;
+        if (reopenError case final Object error) throw error;
+        final String sessionId = arguments!['sessionId']! as String;
+        final int asrStartSeq = arguments['asrStartSeq']! as int;
+        reopened.add((sessionId: sessionId, asrStartSeq: asrStartSeq));
+        snapshot = <Object?, Object?>{
+          ...snapshot,
+          'sessionId': sessionId,
+          'status': 'PAUSED',
+          'dispatchState': 'BLOCKED',
+          'capturedMs': reopenedCapturedMs[sessionId] ?? snapshot['capturedMs'] ?? 0,
+          'errorCode': null,
+          'errorMessage': null,
+          'sequence': (snapshot['sequence']! as int) + 1,
+        };
+        sessionEvents.add(snapshot);
+        return snapshot;
+      case PlatformMethods.flushAsr:
+        flushedAsr.add(arguments!['sessionId']! as String);
+        await flushGate?.future;
+        return <Object?, Object?>{'drained': true};
       case PlatformMethods.requestMicrophone:
         permissions++;
         return <Object?, Object?>{'granted': granted, 'permanentlyDenied': permanentlyDenied};

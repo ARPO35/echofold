@@ -13,8 +13,10 @@ class SessionAsrEventPublisher(
     private val chunksFor: (Long, Long) -> List<AudioChunk>,
     private val offer: (AsrEvent) -> Boolean,
     private val wallClockMs: () -> Long = System::currentTimeMillis,
+    startSeq: Long = 0L,
 ) {
-    private var nextSeq = 0L
+    // 续录旧会话必须从已有事件尾部继续，避免 finalId/seq 与旧证据重复。
+    private var nextSeq = startSeq
     private var latestFrame: PcmFrame? = null
     private var segmentStart: PcmFrame? = null
     private var lastPartial: String? = null

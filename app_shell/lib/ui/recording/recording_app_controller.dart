@@ -21,8 +21,10 @@ import '../../export/session_operations.dart' as export_ops;
 import '../../intelligence/llm_settings.dart';
 import '../../native/asr_event_bridge.dart';
 import '../../native/platform_contracts.dart';
+import '../../playback/playback_controller.dart';
 import '../../playback/recording_catalog.dart';
 import '../../playback/session_playback_service.dart' show PlaybackException;
+import '../settings/app_settings.dart';
 import 'app_ports.dart';
 import 'reader_context.dart';
 import 'recording_admin.dart';
@@ -40,6 +42,8 @@ final class RecordingAppController extends EchoAppController
     required this.processing,
     required this.operations,
     required this.diagnosticsPort,
+    AppSettings? appSettings,
+    PlaybackController? playback,
     this.bridge,
     this.ownsDatabase = false,
     this.ownsRecording = false,
@@ -54,6 +58,9 @@ final class RecordingAppController extends EchoAppController
         _transcript = transcript,
         // ignore: prefer_initializing_formals
         _llmSettings = llmSettings,
+        _appSettings = appSettings ?? AppSettings(database),
+        // ignore: prefer_initializing_formals
+        _playback = playback,
         _titlesStore = TranscriptStore(database),
         _reader = ReaderContext() {
     _recordingLive = ValueNotifier<RecordingUiState>(this.recording);
@@ -81,6 +88,8 @@ final class RecordingAppController extends EchoAppController
   final RecordingController _recording;
   final TranscriptController _transcript;
   final LlmSettings _llmSettings;
+  final AppSettings _appSettings;
+  final PlaybackController? _playback;
 
   final bool ownsDatabase;
   final bool ownsRecording;
@@ -112,6 +121,9 @@ final class RecordingAppController extends EchoAppController
   bool _started = false;
   bool _disposed = false;
   int _commandDepth = 0;
+  /// 串行化打开会话，快速连续点击时只让最后一次真正生效，防止会话串台。
+  int _openEpoch = 0;
+  Future<void> _openTail = Future<void>.value();
 
   // ---- EchoAppController ----
 
@@ -177,6 +189,12 @@ final class RecordingAppController extends EchoAppController
 
   @override
   LlmSettings get llmSettings => _llmSettings;
+
+  @override
+  AppSettings get appSettings => _appSettings;
+
+  @override
+  PlaybackController? get playback => _playback;
 
   @override
   ValueListenable<RecordingUiState> get recordingLive => _recordingLive;
@@ -375,6 +393,12 @@ final class RecordingAppController extends EchoAppController
 
   @override
   Future<void> toggleRecording() async {
+    final PlaybackController? playback = _playback;
+    if (playback != null &&
+        playback.value.active &&
+        (_recording.canStart || _recording.canResume)) {
+      await playback.exit();
+    }
     if (_recording.canStart) {
       await _recording.start();
       _syncSessionFromRecording();
@@ -462,6 +486,118 @@ final class RecordingAppController extends EchoAppController
     }
     _syncSession(sessionId);
   }
+
+  @override
+  Future<void> openRecording(String recordingId) async {
+    if (_disposed || recordingId.isEmpty) return;
+    final int epoch = ++_openEpoch;
+    final Future<void> previous = _openTail;
+    final Completer<void> gate = Completer<void>();
+    _openTail = gate.future;
+    await previous;
+    try {
+      if (_disposed || epoch != _openEpoch) return;
+      final RecordingUiState current = recordingState;
+
+      // 点自己且已经处于可续录暂停：保持暂停与阅读上下文，不重复封存/重开。
+      if (current.sessionId == recordingId && current.state == SessionState.paused) {
+        if (selectedSessionId != recordingId) {
+          _syncSession(recordingId);
+          await _transcript.settled;
+          _notify();
+        }
+        return;
+      }
+      // 打开/保存录音与回听互斥：先退出播放，再操作采集与封存。
+      final PlaybackController? playback = _playback;
+      if (playback != null && playback.value.active) {
+        await playback.exit();
+        if (_disposed || epoch != _openEpoch) return;
+      }
+      // 保存失败的活动会话必须先重试保存，不能用“打开别的”绕过旧证据。
+      if (current.sessionId != null && current.state == SessionState.failed) {
+        _notice = '当前录音保存失败，请先重试保存后再打开录音。';
+        _notify();
+        return;
+      }
+      // 点自己且仍在录制等状态：先保存封存，再以同一 ID 重开为暂停，
+      // 绝不把正在录的会话原样留在 RECORDING 让列表点击看起来无效。
+      if (current.isActive) {
+        if (!await _saveActiveForOpen()) return;
+        if (_disposed || epoch != _openEpoch) return;
+      }
+
+      final int asrStartSeq;
+      try {
+        // 无已有段时正常返回 0；查询真正失败必须中止，不能重用同会话旧 seq/finalId。
+        asrStartSeq = await _titlesStore.nextEventSeq(recordingId);
+      } catch (error) {
+        _notice = '无法读取已有转写尾部，未打开录音：$error';
+        _notify();
+        return;
+      }
+      if (_disposed || epoch != _openEpoch) return;
+      _commandDepth++;
+      bool opened;
+      try {
+        opened = await _recording.openExisting(recordingId, asrStartSeq: asrStartSeq);
+      } finally {
+        _commandDepth--;
+      }
+      if (!opened) {
+        _notice = '打开录音失败：${recordingState.failure?.message ?? '请重试'}';
+        _notify();
+        return;
+      }
+      if (_disposed || epoch != _openEpoch) return;
+      _lastRecordingSessionId = recordingId;
+      _syncSession(recordingId);
+      // 等持久投影把已存原始/衍生转写读回，再放开全局通知。
+      await _transcript.settled;
+      await refreshSessions();
+      _notify();
+    } finally {
+      if (!gate.isCompleted) gate.complete();
+    }
+  }
+
+  /// 打开别的会话前保存当前活动录音：停止（封存）、等待最后 ASR 事件交付并落盘、
+  /// 最后一次按确认水位冲刷，然后释放旧阅读上下文。任一步失败都返回 false 并保留现场。
+  Future<bool> _saveActiveForOpen() async {
+    if (!_recording.canStop) {
+      _notice = '当前录音仍在处理中，请稍后再打开其他录音。';
+      _notify();
+      return false;
+    }
+    final String? sessionId = recordingState.sessionId;
+    _commandDepth++;
+    try {
+      await _recording.stop();
+    } finally {
+      _commandDepth--;
+    }
+    if (recordingState.failure != null) {
+      _notice = '保存当前录音失败：${recordingState.failure!.message}';
+      _notify();
+      await refreshSessions();
+      return false;
+    }
+    if (sessionId != null) {
+      // 原生必须先把最后 FINAL 交给 Flutter，再切会话；否则迟到事件会被过滤丢证。
+      await _recording.flushAsr(sessionId);
+      await _transcript.settled;
+      final int? watermark = _recording.confirmedCapturedSessionId == sessionId
+          ? _recording.confirmedCapturedMs
+          : null;
+      if (watermark != null && watermark >= 0) {
+        await processing.flush(sessionId, throughCapturedMs: watermark);
+      }
+    }
+    _syncSessionFromRecording();
+    await refreshSessions();
+    return true;
+  }
+
 
   bool _recordingActiveForOther(String sessionId) {
     final RecordingUiState state = recordingState;
@@ -565,6 +701,24 @@ final class RecordingAppController extends EchoAppController
   Future<void> playSegment(String segmentId) async {
     final String? sessionId = selectedSessionId;
     if (sessionId == null) return;
+    final PlaybackController? playback = _playback;
+    if (playback != null) {
+      final SegmentView? view = _effectiveSegment(segmentId);
+      if (view == null) return;
+      final SessionState state = recordingState.state;
+      if (state == SessionState.recording || state == SessionState.stopping) {
+        await requestPlaybackWhileRecording(segmentId);
+        return;
+      }
+      await playback.startSegment(
+        sessionId,
+        segmentId,
+        startMs: view.segment.capturedStartMs,
+        endMs: view.segment.capturedEndMs,
+        chunkIds: view.segment.chunkIds,
+      );
+      return;
+    }
     if (recordingState.isActive) {
       await requestPlaybackWhileRecording(segmentId);
       return;
@@ -733,6 +887,8 @@ final class RecordingAppController extends EchoAppController
     if (ownsTranscript) _transcript.dispose();
     if (ownsOperations) await operations.dispose();
     if (ownsSettings) _llmSettings.dispose();
+    _playback?.dispose();
+    _appSettings.dispose();
     if (ownsRecording) _recording.dispose();
     _recordingLive.dispose();
     if (ownsDatabase) await database.close();

@@ -24,6 +24,10 @@ class AsrEventBuffer(private val capacity: Int = 256) {
             events.removeFirst()
         }
     }
+
+    /** 指定会话尚未交付给 Flutter 的事件数；用于保存前确认最后回填已经发出。 */
+    @Synchronized fun pendingFor(sessionId: String): Int =
+        events.count { it.sessionId == sessionId }
 }
 
 /** 进程内事件入口；生产端只能提交已经形成的真实事件。 */

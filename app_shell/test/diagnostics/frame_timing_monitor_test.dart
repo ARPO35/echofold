@@ -126,4 +126,120 @@ void main() {
     monitor.dispose();
     expect(source.callbacks, isEmpty);
   });
+
+  test('指标独立开关：关闭光栅不影响构建，关掉两者后不再注册帧时间回调', () {
+    final _FakeSource source = _FakeSource();
+    final FrameTimingMonitor monitor = FrameTimingMonitor(source: source);
+    addTearDown(monitor.dispose);
+    monitor.setEnabled(true);
+    source.emit(<FrameTiming>[_timing(buildMs: 4, rasterMs: 8)]);
+    expect(monitor.history(PerformanceMetric.build), <double>[4]);
+    expect(monitor.history(PerformanceMetric.raster), <double>[8]);
+
+    monitor.setMetricEnabled(PerformanceMetric.raster, false);
+    source.emit(<FrameTiming>[_timing(buildMs: 6, rasterMs: 10)]);
+    expect(monitor.history(PerformanceMetric.build), <double>[4, 6]);
+    expect(monitor.history(PerformanceMetric.raster), isEmpty);
+    expect(source.callbacks, hasLength(1));
+
+    monitor.setMetricEnabled(PerformanceMetric.build, false);
+    expect(source.callbacks, isEmpty, reason: '两项都关后不注册帧时间回调');
+  });
+
+  test('帧生产计数得出应用帧率，关闭帧率后取消待执行帧回调', () {
+    final _FakeSource source = _FakeSource();
+    final _FakeClock clock = _FakeClock();
+    final FrameTimingMonitor monitor =
+        FrameTimingMonitor(source: source, clock: clock, probe: _FakeProbe());
+    addTearDown(monitor.dispose);
+    monitor.configure(
+      enabled: true,
+      metrics: <PerformanceMetric>{PerformanceMetric.fps},
+    );
+    expect(source.scheduledCallbacks, hasLength(1));
+    for (int i = 0; i < 3; i++) {
+      source.fireScheduled(i);
+    }
+    expect(source.scheduledCallbacks, hasLength(4), reason: '回调里只搭下一次自然帧');
+    clock.advance(const Duration(seconds: 1));
+    monitor.sampleNow();
+    expect(monitor.value(PerformanceMetric.fps), closeTo(3, 0.001));
+    expect(monitor.history(PerformanceMetric.fps).single, closeTo(3, 0.001));
+
+    monitor.setMetricEnabled(PerformanceMetric.fps, false);
+    expect(source.cancelled, contains(4), reason: '关闭帧率应取消未执行的帧回调');
+  });
+
+  test('CPU/GPU 只记录真实读数；GPU 不可读保持空显示值', () {
+    final _FakeProbe probe = _FakeProbe();
+    final FrameTimingMonitor monitor =
+        FrameTimingMonitor(source: _FakeSource(), probe: probe, clock: _FakeClock());
+    addTearDown(monitor.dispose);
+    monitor.configure(
+      enabled: true,
+      metrics: <PerformanceMetric>{PerformanceMetric.cpu, PerformanceMetric.gpu},
+    );
+
+    probe
+      ..cpu = 12.5
+      ..gpu = null;
+    monitor.sampleNow();
+    expect(monitor.value(PerformanceMetric.cpu), 12.5);
+    expect(monitor.value(PerformanceMetric.gpu), isNull);
+    expect(monitor.history(PerformanceMetric.gpu), isEmpty);
+    expect(formatMetricValue(PerformanceMetric.gpu, monitor.value(PerformanceMetric.gpu)), '—');
+
+    probe.gpu = 0;
+    monitor.sampleNow();
+    expect(monitor.value(PerformanceMetric.gpu), 0);
+    expect(formatMetricValue(PerformanceMetric.gpu, 0), '0.0%');
+  });
+
+  test('总开关关闭后不再采样，单指标值清空', () {
+    final _FakeSource source = _FakeSource();
+    final _FakeProbe probe = _FakeProbe()..cpu = 10;
+    final FrameTimingMonitor monitor =
+        FrameTimingMonitor(source: source, probe: probe, clock: _FakeClock());
+    addTearDown(monitor.dispose);
+    monitor.configure(
+      enabled: true,
+      metrics: <PerformanceMetric>{PerformanceMetric.cpu},
+    );
+    monitor.sampleNow();
+    expect(monitor.value(PerformanceMetric.cpu), 10);
+
+    monitor.setEnabled(false);
+    expect(monitor.value(PerformanceMetric.cpu), isNull);
+    expect(monitor.enabledMetrics, <PerformanceMetric>{PerformanceMetric.cpu});
+    probe.cpu = 99;
+    monitor.sampleNow();
+    expect(monitor.value(PerformanceMetric.cpu), isNull, reason: '关闭后绝不采样');
+  });
+}
+
+final class _FakeProbe implements PerformanceProbe {
+  double? cpu;
+  double? gpu;
+  int resets = 0;
+
+  @override
+  double? cpuPercent() => cpu;
+
+  @override
+  double? gpuPercent() => gpu;
+
+  @override
+  void reset() => resets++;
+}
+
+final class _FakeClock implements PerformanceClock {
+  Duration _elapsed = Duration.zero;
+
+  @override
+  Duration get elapsed => _elapsed;
+
+  void advance(Duration delta) => _elapsed += delta;
+
+  @override
+  void reset() => _elapsed = Duration.zero;
 }

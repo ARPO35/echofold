@@ -112,6 +112,7 @@ class DefaultRecordingPipeline(
     private val audioConfig: AudioRecordConfig,
     private val sourceFactory: AudioRecordFactory,
     private val lanes: CaptureLanes,
+    private val baseCapturedMs: Long = 0L,
 ) : RecordingPipeline {
     private val readLock = Any()
     private val encoderControl = Any()
@@ -129,7 +130,7 @@ class DefaultRecordingPipeline(
     private val consumers = ArrayList<Thread>(2)
     private val buffer = ShortArray(lanes.readBufferFrames)
     private val lifecycle get() = lanes.encoder as? LifecycleEncoderSink
-    override val capturedMs: Long get() = acceptedFrames * 1000L / (source?.sampleRate ?: actualSampleRate)
+    override val capturedMs: Long get() = baseCapturedMs + acceptedFrames * 1000L / (source?.sampleRate ?: actualSampleRate)
     private var actualSampleRate = audioConfig.primarySampleRate
     override val dispatchState: DispatchState get() = if (blocked || paused) DispatchState.BLOCKED else DispatchState.RUNNING
 
@@ -137,7 +138,7 @@ class DefaultRecordingPipeline(
 
     override fun start() {
         check(source == null) { "采集管线已打开" }
-        val capture = AudioRecordSource(sourceFactory, audioConfig)
+        val capture = AudioRecordSource(sourceFactory, audioConfig, baseCapturedMs = baseCapturedMs)
         source = capture
         when (val opened = capture.open()) {
             is SourceOpenResult.Failed -> throw RecordingPipelineException(opened.failure.message, opened.failure)
@@ -300,6 +301,7 @@ class DefaultRecordingPipelineFactory(
     private val lanesFactory: (sessionId: String) -> CaptureLanes,
     private val audioConfig: AudioRecordConfig = AudioRecordConfig(),
     private val sourceFactory: AudioRecordFactory = AndroidAudioRecordFactory(),
+    private val baseCapturedMs: Long = 0L,
 ) : RecordingPipelineFactory {
 
     override fun create(sessionId: String): RecordingPipeline = DefaultRecordingPipeline(
@@ -307,5 +309,6 @@ class DefaultRecordingPipelineFactory(
         audioConfig = audioConfig,
         sourceFactory = sourceFactory,
         lanes = lanesFactory(sessionId),
+        baseCapturedMs = baseCapturedMs,
     )
 }

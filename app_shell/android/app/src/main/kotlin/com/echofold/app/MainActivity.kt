@@ -7,6 +7,7 @@ import android.net.Uri
 import android.provider.Settings
 import android.os.Handler
 import android.os.Looper
+import com.echofold.app.playback.PlaybackScratchBridge
 import com.echofold.app.recordings.AndroidChunkProbe
 import com.echofold.app.recordings.AndroidExportProductVerifier
 import com.echofold.app.recordings.AudioExportCoordinator
@@ -39,6 +40,7 @@ class MainActivity : FlutterActivity() {
     private lateinit var recordings: RecordingSessionService
     private lateinit var mediaExporter: Media3AudioExporter
     private lateinit var exports: AudioExportCoordinator
+    private lateinit var playbackScratch: PlaybackScratchBridge
     private var permissionResult: MethodChannel.Result? = null
     private var sessionListener: ((Map<String, Any?>) -> Unit)? = null
     private val commandResults = LinkedHashMap<String, MethodChannel.Result>()
@@ -100,6 +102,8 @@ class MainActivity : FlutterActivity() {
             }
         }
         val messenger = flutterEngine.dartExecutor.binaryMessenger
+        playbackScratch = PlaybackScratchBridge(applicationContext)
+        playbackScratch.attach(messenger)
         EventChannel(messenger, "com.echofold.app/asr_events").setStreamHandler(object : EventChannel.StreamHandler {
             override fun onListen(arguments: Any?, events: EventChannel.EventSink) {
                 asrHandler.removeCallbacks(asrDelivery)
@@ -206,6 +210,40 @@ class MainActivity : FlutterActivity() {
                     else result.success(mapOf("exportId" to exportId, "cancelRequested" to exports.cancel(exportId)))
                 }
                 "recording.snapshot" -> result.success(RecordingBridge.snapshot)
+                "recording.reopen" -> {
+                    val id = call.argument<String>("commandId")
+                    val validId = try { id != null && UUID.fromString(id).toString().equals(id, true) } catch (_: IllegalArgumentException) { false }
+                    val sessionId = call.argument<String>("sessionId")
+                    val asrStartSeq = (call.argument<Number>("asrStartSeq") ?: 0L).toLong()
+                    when {
+                        !validId || sessionId.isNullOrBlank() ->
+                            result.error("INVALID_ARGUMENT", "请提供有效 commandId 和 sessionId", null)
+                        !visible -> result.error("FOREGROUND_UNAVAILABLE", "请回到录音页面后操作", null)
+                        else -> {
+                            val commandId = checkNotNull(id)
+                            val sid = checkNotNull(sessionId)
+                            val reserved = RecordingBridge.reserve(commandId) { snapshot, code, message ->
+                                commandResults.remove(commandId)
+                                if (code == null) result.success(snapshot) else result.error(code, message, snapshot)
+                            }
+                            if (reserved) {
+                                commandResults[commandId] = result
+                                try {
+                                    val launched = startService(
+                                        RecordingForegroundService.reopenIntent(this, commandId, sid, asrStartSeq))
+                                    check(launched != null) { "系统未启动录音服务" }
+                                } catch (error: Exception) {
+                                    RecordingBridge.complete(commandId, "FOREGROUND_UNAVAILABLE", "无法发送打开命令：${error.message}")
+                                }
+                            }
+                        }
+                    }
+                }
+                "recording.flushAsr" -> {
+                    val sessionId = call.argument<String>("sessionId")
+                    if (sessionId.isNullOrBlank()) result.error("INVALID_ARGUMENT", "缺少 sessionId", null)
+                    else awaitAsrDrain(sessionId, result)
+                }
                 "permission.microphone" -> requestMicrophone(result)
                 "app.settings" -> try {
                     startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
@@ -320,6 +358,33 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    /**
+     * 保存当前录音前等待该会话最后一个 ASR 事件已经交给 Flutter。
+     *
+     * 停止时原生会同步产生最后 FINAL 并进入共享缓冲；本方法只等交付循环清空该会话，
+     * 再额外保持两个 20ms 静默周期，避免把“刚发出、Dart 尚未处理”当成已落盘。
+     */
+    private fun awaitAsrDrain(sessionId: String, result: MethodChannel.Result) {
+        val deadline = System.currentTimeMillis() + 4_000L
+        var quiet = 0
+        val task = object : Runnable {
+            override fun run() {
+                val pending = AsrEvents.buffer.pendingFor(sessionId)
+                if (pending == 0) quiet++ else quiet = 0
+                if (quiet >= 2) {
+                    result.success(mapOf("sessionId" to sessionId, "drained" to true))
+                    return
+                }
+                if (System.currentTimeMillis() >= deadline) {
+                    result.success(mapOf("sessionId" to sessionId, "drained" to false))
+                    return
+                }
+                asrHandler.postDelayed(this, 20L)
+            }
+        }
+        asrHandler.post(task)
+    }
+
     private fun requestMicrophone(result: MethodChannel.Result) {
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
             result.success(mapOf("granted" to true, "permanentlyDenied" to false)); return
@@ -360,6 +425,7 @@ class MainActivity : FlutterActivity() {
         if (::recordings.isInitialized) recordings.dispose()
         if (::rerecognition.isInitialized) rerecognition.close()
         if (::models.isInitialized) models.releaseClient()
+        if (::playbackScratch.isInitialized) playbackScratch.close()
         super.onDestroy()
     }
 

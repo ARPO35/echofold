@@ -18,6 +18,7 @@ class RecordingChunkSink(
     private val onChunk: (AudioChunk) -> Unit,
     private val availableBytes: () -> Long = { root.usableSpace },
     private val budget: SpaceBudget = RecordingSpaceBudget(File(root, "reserves/$sessionId.reserve")),
+    private val baseCapturedMs: Long = 0L,
 ) : LifecycleEncoderSink {
     private val files = RecordingChunkFiles(root)
     private val gate = ChunkDispatchGate()
@@ -33,7 +34,8 @@ class RecordingChunkSink(
     private var chunkFrames = 0L
     private var totalFrames = 0L
     private var failure: Exception? = null
-    override val capturedMs: Long get() = if (sampleRate == 0) 0 else totalFrames * 1000L / sampleRate
+    override val capturedMs: Long
+        get() = baseCapturedMs + if (sampleRate == 0) 0 else totalFrames * 1000L / sampleRate
     override val framesUntilBoundary: Long get() = sampleRate * 60L - chunkFrames
     override fun prepareNextChunk() { if (sealing == null) openChunk() }
 

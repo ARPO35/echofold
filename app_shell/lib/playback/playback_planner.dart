@@ -6,21 +6,29 @@ library;
 
 import '../domain/models.dart';
 
-/// 一个可播放片段；`startMs/endMs` 是块内偏移。
+/// 一个可播放片段。
+///
+/// `startMs/endMs` 是块内偏移；`sessionStartMs/sessionEndMs` 是同一片段对应的
+/// 原录音绝对采音毫秒，用于播放器位置、波形与文字光标共用同一时间轴。
 final class PlaybackClip {
   const PlaybackClip({
     required this.chunkId,
     required this.path,
     required this.startMs,
     required this.endMs,
+    this.sessionStartMs = 0,
+    this.sessionEndMs = 0,
   });
 
   final String chunkId;
   final String path;
   final int startMs;
   final int endMs;
+  final int sessionStartMs;
+  final int sessionEndMs;
 
   int get durationMs => endMs - startMs;
+  int get sessionDurationMs => sessionEndMs - sessionStartMs;
 }
 
 /// 无法播放的区间；用于明确告诉用户证据不完整。
@@ -42,6 +50,8 @@ final class PlaybackPlan {
     required this.clips,
     required this.unavailable,
     required this.complete,
+    this.startMs = 0,
+    this.endMs = 0,
   });
 
   final List<PlaybackClip> clips;
@@ -50,8 +60,14 @@ final class PlaybackPlan {
   /// 请求区间是否由可验证音频完整覆盖。
   final bool complete;
 
+  /// 请求区间的原录音绝对毫秒；UI 位置与时长以此为坐标。
+  final int startMs;
+  final int endMs;
+
   int get totalDurationMs =>
       clips.fold(0, (int sum, PlaybackClip clip) => sum + clip.durationMs);
+
+  int get sessionDurationMs => endMs > startMs ? endMs - startMs : totalDurationMs;
 }
 
 /// 从块索引生成播放计划。
@@ -101,6 +117,8 @@ final class PlaybackPlanner {
             path: path,
             startMs: overlapStart - chunkStart,
             endMs: overlapEnd - chunkStart,
+            sessionStartMs: overlapStart,
+            sessionEndMs: overlapEnd,
           ),
         );
         cursor = overlapEnd;
@@ -131,6 +149,8 @@ final class PlaybackPlanner {
       clips: List<PlaybackClip>.unmodifiable(clips),
       unavailable: List<PlaybackGap>.unmodifiable(gaps),
       complete: gaps.isEmpty && clips.isNotEmpty,
+      startMs: startMs,
+      endMs: endMs,
     );
   }
 }

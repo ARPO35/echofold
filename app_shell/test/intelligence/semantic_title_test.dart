@@ -178,4 +178,39 @@ void main() {
     expect(jobs.single.read<String>('state'), 'FAILED');
     expect(jobs.single.read<String>('error_category'), isNotNull);
   });
+
+  test('标题响应被代码围栏包裹时仍正常写入', () async {
+    await seedSemanticChain(db, session: 's1');
+    await configure();
+    transport.responder = (Map<String, Object?> payload) async {
+      final LlmHttpResponse bare = _titleResponse(payload, titleText);
+      final Map<String, Object?> envelope =
+          (jsonDecode(bare.body) as Map).cast<String, Object?>();
+      final List<Object?> choices = envelope['choices']! as List<Object?>;
+      final Map<String, Object?> first =
+          (choices.single! as Map).cast<String, Object?>();
+      final Map<String, Object?> message =
+          (first['message']! as Map).cast<String, Object?>();
+      return LlmHttpResponse(
+        statusCode: 200,
+        headers: const <String, String>{},
+        body: jsonEncode(<String, Object?>{
+          'choices': <Object?>[
+            <String, Object?>{
+              'message': <String, Object?>{
+                'content': '```json\n${message['content']}\n```',
+              },
+            },
+          ],
+        }),
+      );
+    };
+
+    expect(await processor.generateTitle('s1'), isNull);
+    final List<QueryRow> rows = await db.customSelect(
+      'SELECT latest_title FROM titles WHERE session_id = ?',
+      variables: <Variable<Object>>[Variable<String>('s1')],
+    ).get();
+    expect(rows.single.read<String>('latest_title'), titleText);
+  });
 }

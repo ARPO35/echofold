@@ -101,7 +101,9 @@ class FakeReaderController extends TranscriptReaderController {
   }) {
     final TranscriptUiState previous = _state;
     _state = TranscriptUiState(
-      sessionId: identical(sessionId, _unset) ? previous.sessionId : sessionId! as String,
+      sessionId: identical(sessionId, _unset)
+          ? previous.sessionId
+          : sessionId! as String,
       segments: segments ?? previous.segments,
       mode: mode ?? previous.mode,
       livePartialText: identical(partialText, _unset)
@@ -174,7 +176,8 @@ class FakeLocalController extends FakeReaderController
 }
 
 /// 折叠与全局动作的替身；只实现阅读区实际会调用的成员。
-class FakeAppController extends FakeReaderController implements EchoAppController {
+class FakeAppController extends FakeReaderController
+    implements EchoAppController {
   FakeAppController(this._layers);
 
   final Map<String, FakeLayer> _layers;
@@ -182,6 +185,9 @@ class FakeAppController extends FakeReaderController implements EchoAppControlle
   final List<String> collapsed = <String>[];
   final List<String> locks = <String>[];
   final List<String> rerecognized = <String>[];
+  final List<String> copied = <String>[];
+  final List<String> played = <String>[];
+  final List<String> retried = <String>[];
   final RecordingUiState _recording = const RecordingUiState.idle();
 
   /// 首段 ID → 层级状态。
@@ -228,7 +234,9 @@ class FakeAppController extends FakeReaderController implements EchoAppControlle
   }
 
   @override
-  Future<void> copySegment(String segmentId) async {}
+  Future<void> copySegment(String segmentId) async {
+    copied.add(segmentId);
+  }
 
   @override
   Future<void> editL1(String segmentId, String text) async {}
@@ -237,18 +245,27 @@ class FakeAppController extends FakeReaderController implements EchoAppControlle
   Future<void> deleteUserL1(String segmentId) async {}
 
   @override
-  Future<void> playSegment(String segmentId) async {}
+  Future<void> playSegment(String segmentId) async {
+    played.add(segmentId);
+  }
 
   @override
-  Future<void> requestPlaybackWhileRecording(String segmentId) async {}
+  Future<void> requestPlaybackWhileRecording(String segmentId) async {
+    played.add(segmentId);
+  }
 
   @override
-  Future<void> retryProcessing(String segmentId) async {}
+  Future<void> retryProcessing(String segmentId) async {
+    retried.add(segmentId);
+  }
 
   void _publishSegments() {
-    publish(segments: <SegmentView>[
-      for (final MapEntry<String, FakeLayer> entry in _layers.entries) entry.value.view(entry.key),
-    ]);
+    publish(
+      segments: <SegmentView>[
+        for (final MapEntry<String, FakeLayer> entry in _layers.entries)
+          entry.value.view(entry.key),
+      ],
+    );
   }
 
   @override
@@ -298,19 +315,19 @@ class FakeLayer {
   SemanticLayer shortest() => deepest();
 
   String textAt(SemanticLayer target) => switch (target) {
-        SemanticLayer.l3 => l3 ?? l2 ?? l1,
-        SemanticLayer.l2 => l2 ?? l1,
-        _ => l1,
-      };
+    SemanticLayer.l3 => l3 ?? l2 ?? l1,
+    SemanticLayer.l2 => l2 ?? l1,
+    _ => l1,
+  };
 
   SegmentView view(String id) => textSegment(
-        id: id,
-        text: textAt(layer),
-        layer: layer,
-        folded: layer != deepest(),
-        manualExpanded: manualExpanded,
-        speakerIds: speakerIds,
-        l1Text: l1,
-        l2Text: l2,
-      );
+    id: id,
+    text: textAt(layer),
+    layer: layer,
+    folded: layer != deepest(),
+    manualExpanded: manualExpanded,
+    speakerIds: speakerIds,
+    l1Text: l1,
+    l2Text: l2,
+  );
 }

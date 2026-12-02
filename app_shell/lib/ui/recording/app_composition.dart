@@ -14,6 +14,8 @@ import '../../intelligence/llm_settings.dart';
 import '../../intelligence/secret_store.dart';
 import '../../intelligence/semantic_processor.dart';
 import '../../native/asr_event_bridge.dart';
+import '../../playback/playback_controller.dart';
+import '../settings/app_settings.dart';
 import 'app_ports.dart';
 import 'recording_app_controller.dart';
 import 'recording_controller.dart';
@@ -53,6 +55,11 @@ RecordingAppController buildProductionAppController({
     store: TranscriptStore(db),
     onOverload: processing.setAsrOverloaded,
   );
+  // UI 偏好与回听控制器共享同一实例；搓碟缓动开关按运行时值透传给播放模块。
+  final AppSettings appSettings = AppSettings(db);
+  final PlaybackController playback = PlaybackController(
+    scratchEnabled: appSettings.scrubEasingListenable,
+  );
   return RecordingAppController(
     database: db,
     recording: recording,
@@ -62,6 +69,8 @@ RecordingAppController buildProductionAppController({
     processing: processing,
     operations: SessionOperationsPort(operations),
     diagnosticsPort: DiagnosticsServicePort(diagnostics),
+    appSettings: appSettings,
+    playback: playback,
     bridge: bridge,
     ownsDatabase: database == null,
     ownsRecording: recordingController == null,

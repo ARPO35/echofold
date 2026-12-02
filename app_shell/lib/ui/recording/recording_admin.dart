@@ -8,10 +8,18 @@ import 'package:flutter/foundation.dart';
 
 import '../../app/app_contract.dart';
 import '../../intelligence/llm_settings.dart';
+import '../../playback/playback_controller.dart';
+import '../settings/app_settings.dart';
 
 abstract interface class RecordingAdmin {
   /// 组件设置区直接复用应用生命周期里的同一个设置实例。
   LlmSettings get llmSettings;
+
+  /// 设置页与性能叠图共享的 UI 偏好；与 BYOK 设置分离。
+  AppSettings get appSettings;
+
+  /// 独立回听控制器；为空表示本构建未装配播放（例如纯录音测试）。
+  PlaybackController? get playback;
 
   /// 录音页高频视图：只包含 [RecordingUiState]；纯振幅/计时变化不触发
   /// [EchoAppController] 的全局通知，列表与设置不随录音刷新重建。

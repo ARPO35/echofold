@@ -63,11 +63,14 @@ class _SessionListPanelState extends State<SessionListPanel> {
     setState(() {});
   }
 
-  /// 打开会话：先由控制器决定是否接受（录音中切历史会话会被拒绝），
-  /// 只有选中项确实变成该会话时才让壳层切换页面。
+  /// 打开会话：控制器负责先完成在途保存、再按同一录音 ID 绑定可续录暂停态。
+  ///
+  /// 页面只做直接回调，不压入新路由、不新建录音；失败时控制器保留原会话，
+  /// 选中项未改变，因此不会误导航或清空当前数据。
   Future<void> _open(SessionCardView card) async {
     final String id = card.session.id;
-    await widget.app.selectSession(id);
+    await widget.admin.playback?.exit();
+    await widget.app.openRecording(id);
     if (!mounted || widget.app.selectedSessionId != id) return;
     widget.onOpenSession?.call(id);
   }

@@ -483,12 +483,103 @@ const Set<String> _l1OperationTypes = <String>{
   'formalize',
 };
 
+/// 解析响应正文：纯 JSON 直接解码；否则仅接受“唯一一个完整 JSON 对象”，
+/// 可来自唯一一段 Markdown 代码围栏，或对象前后仅有不含花括号的说明文字。
+///
+/// OpenAI 兼容提供商会把结构化结果包进代码围栏（```json … ```）或前后说明文字，
+/// 标题这类短响应常返回裸 JSON，而较长的矫正/折叠响应更易被包裹。对象内字符串
+/// 原样保留（反引号、花括号、转义引号等都不删除或替换）。刻意**不接受**多个对象
+/// 或前言含花括号的歧义响应，遇到即按原错误抛 INVALID_JSON，避免静默取首。
 Object? _decode(String body) {
   try {
     return jsonDecode(body);
   } on FormatException {
-    throw const PromptContractFailure('INVALID_JSON', '响应不是合法 JSON');
+    // 整段不是纯 JSON，尝试唯一围栏或唯一裸对象。
   }
+  final String? fenced = _singleFencedContent(body);
+  if (fenced != null) {
+    try {
+      return jsonDecode(fenced);
+    } on FormatException {
+      throw const PromptContractFailure('INVALID_JSON', '响应不是合法 JSON');
+    }
+  }
+  final String? object = _singleJsonObject(body);
+  if (object != null) {
+    try {
+      return jsonDecode(object);
+    } on FormatException {
+      // 唯一对象仍无法解码，按原错误处理。
+    }
+  }
+  throw const PromptContractFailure('INVALID_JSON', '响应不是合法 JSON');
+}
+
+/// 若 [text] 恰好含一段代码围栏且围栏外不含花括号，返回围栏内正文；否则返回 null。
+///
+/// 多于一段围栏、围栏未闭合或围栏外出现 `{`/`}` 都视为歧义，直接抛 INVALID_JSON。
+String? _singleFencedContent(String text) {
+  const String marker = '```';
+  final int open = text.indexOf(marker);
+  if (open < 0) return null;
+  final int close = text.indexOf(marker, open + marker.length);
+  if (close < 0) {
+    throw const PromptContractFailure('INVALID_JSON', '响应代码围栏未闭合');
+  }
+  if (text.indexOf(marker, close + marker.length) >= 0) {
+    throw const PromptContractFailure('INVALID_JSON', '响应包含多段代码围栏');
+  }
+  final String outside = text.substring(0, open) + text.substring(close + marker.length);
+  if (outside.contains('{') || outside.contains('}')) {
+    throw const PromptContractFailure('INVALID_JSON', '响应围栏外含额外 JSON 对象');
+  }
+  // 跳过围栏开头的语言标记行（```json / ```），内容从其后换行开始。
+  final int newline = text.indexOf('\n', open + marker.length);
+  if (newline < 0 || newline >= close) return '';
+  return text.substring(newline + 1, close);
+}
+
+/// 若 [text] 恰好只有一个完整 JSON 对象（前后可有说明文字，但整体不得再有花括号），
+/// 返回该对象文本；否则返回 null。字符串字面量内的花括号不参与配对。
+String? _singleJsonObject(String text) {
+  final int start = text.indexOf('{');
+  if (start < 0) return null;
+  int depth = 0;
+  bool inString = false;
+  bool escaped = false;
+  int? end;
+  for (int index = start; index < text.length; index++) {
+    final String char = text[index];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (char == r'\') {
+        escaped = true;
+      } else if (char == '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (char == '"') {
+      inString = true;
+    } else if (char == '{') {
+      depth++;
+    } else if (char == '}') {
+      depth--;
+      if (depth == 0) {
+        end = index;
+        break;
+      }
+    }
+  }
+  if (end == null) return null;
+  // 对象之外不得再有花括号：拒绝多对象或前言含花括号的歧义输入。
+  for (int index = 0; index < text.length; index++) {
+    if (index >= start && index <= end) continue;
+    final String char = text[index];
+    if (char == '{' || char == '}') return null;
+  }
+  return text.substring(start, end + 1);
 }
 
 Map<String, Object?> _asMap(Object? value, String what) {

@@ -8,6 +8,7 @@ affected_areas:
   - transcript-storage
   - byok-processing
   - semantic-reader
+  - audio-playback
   - privacy-export
   - observability
 x-status: docs-validated-pre-registration-pending

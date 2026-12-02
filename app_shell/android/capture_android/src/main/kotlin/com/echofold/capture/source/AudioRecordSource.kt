@@ -18,6 +18,7 @@ class AudioRecordSource(
     private val factory: AudioRecordFactory,
     private val config: AudioRecordConfig = AudioRecordConfig(),
     private val clock: MonotonicClock = MonotonicClock { System.nanoTime() },
+    private val baseCapturedMs: Long = 0L,
 ) {
     private enum class State { NEW, RECORDING, PAUSED, BLOCKED, FAULTED, CLOSED }
 
@@ -277,7 +278,8 @@ class AudioRecordSource(
     private var lastFailure: CaptureFailure =
         CaptureFailure(AudioCaptureError.READ_FAILED, "采集器尚未打开")
 
-    private fun capturedMillis(): Long = capturedFrames * 1_000L / selectedSampleRate
+    // 续录旧会话时从已有尾部继续；本次会话新采集的相对零点是 baseCapturedMs。
+    private fun capturedMillis(): Long = baseCapturedMs + capturedFrames * 1_000L / selectedSampleRate
 
     /**
      * 时间戳断裂判定：设备时间戳相对上一批的跨度远大于该批音频应有跨度

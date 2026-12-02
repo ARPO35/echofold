@@ -531,4 +531,153 @@ void main() {
       expect(isGraphemeBoundary(text, end), isTrue);
     });
   });
+
+  group('响应包裹', () {
+    test('Markdown 代码围栏包裹的 JSON 可解析且正文反引号原样保留', () {
+      final SemanticBatch batch = _batch(
+        ProcessingStage.l2,
+        <SemanticInput>[_input('seg1', '使用 USE test 选择数据库')],
+      );
+      final PromptRequest request = _requestFor(batch);
+      final String payload = _json(<String, Object?>{
+        ..._echo(request),
+        'outputs': <Object?>[
+          <String, Object?>{
+            'segmentId': 'seg1',
+            'statements': <Object?>[
+              <String, Object?>{
+                'text': '通过 `USE test;` 选择数据库',
+                'citations': <Object?>[
+                  <String, Object?>{'sourceIndex': 0, 'start': 0, 'end': 2},
+                ],
+              },
+            ],
+          },
+        ],
+      });
+      final List<ParsedUnit> parsed = parseBatchResponse(
+        body: '```json\n$payload\n```',
+        request: request,
+      );
+      expect(parsed.single.statements.single.text, '通过 `USE test;` 选择数据库');
+    });
+
+    test('前后说明文字包裹的 JSON 可解析', () {
+      final SemanticBatch batch = _batch(
+        ProcessingStage.l1,
+        <SemanticInput>[_input('seg1', '原文')],
+      );
+      final PromptRequest request = _requestFor(batch);
+      final String payload = _json(<String, Object?>{
+        ..._echo(request),
+        'outputs': <Object?>[
+          <String, Object?>{'segmentId': 'seg1', 'operations': <Object?>[]},
+        ],
+      });
+      final List<ParsedUnit> parsed = parseBatchResponse(
+        body: '以下是结果：\n$payload\n（完）',
+        request: request,
+      );
+      expect(parsed.single.text, '原文');
+    });
+
+    test('真正非 JSON 的响应仍报 INVALID_JSON，不被包裹兼容吞掉', () {
+      final SemanticBatch batch = _batch(
+        ProcessingStage.l1,
+        <SemanticInput>[_input('seg1', '原文')],
+      );
+      final PromptRequest request = _requestFor(batch);
+      expect(
+        () => parseBatchResponse(body: '抱歉，我无法完成该请求。', request: request),
+        _throwsCode('INVALID_JSON'),
+      );
+      expect(
+        () => parseBatchResponse(body: '```json\n{"sourceVersions": [}\n```', request: request),
+        _throwsCode('INVALID_JSON'),
+      );
+    });
+
+    test('围栏内仍执行哈希与偏移校验，不因兼容包裹而放宽', () {
+      final SemanticBatch l1Batch = _batch(
+        ProcessingStage.l1,
+        <SemanticInput>[_input('seg1', '原文')],
+      );
+      final PromptRequest l1Request = _requestFor(l1Batch);
+      final String wrongHash = _json(<String, Object?>{
+        'sourceVersions': l1Request.sourceSet.toJson(),
+        'sourceSetHash': 'deadbeef',
+        'outputs': <Object?>[
+          <String, Object?>{'segmentId': 'seg1', 'operations': <Object?>[]},
+        ],
+      });
+      expect(
+        () => parseBatchResponse(body: '```json\n$wrongHash\n```', request: l1Request),
+        _throwsCode('SOURCE_ECHO'),
+      );
+
+      final SemanticBatch l2Batch = _batch(
+        ProcessingStage.l2,
+        <SemanticInput>[_input('seg1', '数据库管理')],
+      );
+      final PromptRequest l2Request = _requestFor(l2Batch);
+      final String outOfRange = _json(<String, Object?>{
+        ..._echo(l2Request),
+        'outputs': <Object?>[
+          <String, Object?>{
+            'segmentId': 'seg1',
+            'statements': <Object?>[
+              <String, Object?>{
+                'text': '要点',
+                'citations': <Object?>[
+                  <String, Object?>{'sourceIndex': 0, 'start': 0, 'end': 99},
+                ],
+              },
+            ],
+          },
+        ],
+      });
+      expect(
+        () => parseBatchResponse(body: '```json\n$outOfRange\n```', request: l2Request),
+        _throwsCode('CITATION_RANGE'),
+      );
+    });
+
+    test('多个对象或多段围栏被明确拒绝，不静默取首', () {
+      final SemanticBatch batch = _batch(
+        ProcessingStage.l1,
+        <SemanticInput>[_input('seg1', '原文')],
+      );
+      final PromptRequest request = _requestFor(batch);
+      final String one = _json(<String, Object?>{
+        ..._echo(request),
+        'outputs': <Object?>[
+          <String, Object?>{'segmentId': 'seg1', 'operations': <Object?>[]},
+        ],
+      });
+      const String other = '{"note":"示例"}';
+      // 两个裸对象拼接。
+      expect(
+        () => parseBatchResponse(body: '$other\n$one', request: request),
+        _throwsCode('INVALID_JSON'),
+      );
+      // 前言含花括号的示例对象，再跟真实结果。
+      expect(
+        () => parseBatchResponse(body: '示例 $other，结果：\n$one', request: request),
+        _throwsCode('INVALID_JSON'),
+      );
+      // 两段代码围栏。
+      expect(
+        () => parseBatchResponse(
+          body: '```json\n$other\n```\n```json\n$one\n```',
+          request: request,
+        ),
+        _throwsCode('INVALID_JSON'),
+      );
+      // 围栏外又追加一个对象。
+      expect(
+        () => parseBatchResponse(body: '```json\n$one\n```\n$other', request: request),
+        _throwsCode('INVALID_JSON'),
+      );
+    });
+  });
 }

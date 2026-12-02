@@ -1,5 +1,6 @@
 import 'package:echofold_app/data/echo_database.dart';
 import 'package:echofold_app/data/transcript_store.dart';
+import 'package:echofold_app/domain/models.dart';
 import 'package:echofold_app/playback/recording_catalog.dart';
 import 'package:echofold_app/ui/recording/recording_app_controller.dart';
 import 'package:echofold_app/ui/recording/recording_controller.dart';
@@ -21,6 +22,16 @@ Future<void> _pumpSettle(WidgetTester tester) => tester.pumpAndSettle(
       EnginePhase.sendSemanticsUpdate,
       const Duration(seconds: 3),
     );
+
+/// 打开录音要走保存/重开/读回投影的真实异步，循环推进真实时间与帧。
+Future<void> _openSettle(WidgetTester tester) async {
+  for (int i = 0; i < 8; i++) {
+    await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 20)));
+    await tester.pump();
+  }
+  await _pumpSettle(tester);
+}
 
 void main() {
   late EchoDatabase database;
@@ -80,15 +91,14 @@ void main() {
     expect(find.text('删除'), findsOneWidget);
 
     await tester.tap(find.text('打开'));
-    await _settle(tester);
+    await _openSettle(tester);
     expect(app.selectedSessionId, 's1');
     expect(opened, <String>['s1']);
   });
 
-  testWidgets('录音中打开历史会话被拒绝时不切页', (WidgetTester tester) async {
+  testWidgets('录音中打开历史会话先保存当前再切到该会话', (WidgetTester tester) async {
     catalog.catalog = <RecordingCatalogEntry>[catalogEntry(sessionId: 's1')];
     await tester.runAsync(app.initialize);
-    await tester.runAsync(() => app.selectSession('s1'));
     // 模拟正在录音的活动会话。
     platform.publish('RECORDING', sessionId: 'active', capturedMs: 1000);
     await _settle(tester);
@@ -96,10 +106,12 @@ void main() {
     final List<String> opened = <String>[];
     await pumpPanel(tester, opened);
     await tester.tap(find.byKey(const ValueKey<String>('session-card-s1')));
-    await _settle(tester);
-    expect(opened, isEmpty);
-    expect(app.selectedSessionId, 'active');
-    expect(app.notice, isNotNull);
+    await _openSettle(tester);
+    expect(opened, <String>['s1']);
+    expect(app.selectedSessionId, 's1');
+    expect(app.recording.sessionId, 's1');
+    expect(app.recording.state, SessionState.paused);
+    expect(platform.commands, contains('STOP'));
   });
 
   testWidgets('删除取消无副作用，确认后卡片消失', (WidgetTester tester) async {

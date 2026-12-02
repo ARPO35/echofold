@@ -65,6 +65,22 @@ final class TranscriptStore {
     return rows.map((row) => AsrEvent.fromJson(Map<String, Object?>.from(jsonDecode(row.read<String>('payload')) as Map))).toList();
   }
 
+  /// 续录时新事件必须从已有尾部继续：返回该会话已持久化事件的最大 seq + 1（无事件为 0）。
+  Future<int> nextEventSeq(String session) async {
+    final rows = await database.customSelect(
+      'SELECT payload FROM transcript_events WHERE session_id = ?',
+      variables: [Variable<String>(session)],
+    ).get();
+    int next = 0;
+    for (final QueryRow row in rows) {
+      final Object? decoded = jsonDecode(row.read<String>('payload'));
+      if (decoded is! Map) continue;
+      final Object? seq = decoded['seq'];
+      if (seq is int && seq >= next) next = seq + 1;
+    }
+    return next;
+  }
+
   Future<List<QueryRow>> edits(String session) => database.customSelect(
     'SELECT * FROM speaker_edits WHERE session_id = ? ORDER BY id', variables: [Variable<String>(session)]).get();
 

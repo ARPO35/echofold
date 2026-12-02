@@ -1,6 +1,7 @@
-/// 段级动作入口：长按菜单、说话人改名/归属、GAP 详情。
+/// 段级动作入口：更多抽屉、说话人改名/归属、GAP 详情。
 ///
 /// 连续排版与单段卡片共用同一入口；只把用户意图转交控制器，不在界面里改数据。
+/// 胶囊“更多”复用本文件但只列其他功能；长按已改由阅读区进入多选。
 library;
 
 import 'dart:async';
@@ -19,29 +20,36 @@ import 'segment_menu.dart';
 enum LocalSegmentAction { rerecognize, viewEvidence }
 
 /// 复制提示用的层名称。
-String segmentCopyLabel(contract.SegmentView segment) => segment.isGap
-    ? 'GAP 缺口（…）'
-    : semanticLayerLabel(segment.visibleLayer);
+String segmentCopyLabel(contract.SegmentView segment) =>
+    segment.isGap ? 'GAP 缺口（…）' : semanticLayerLabel(segment.visibleLayer);
 
 /// 应用级段菜单：编辑、回听、复制与重新识别。
+///
+/// [showCommonActions] 为 false 时只列“其他功能”，供胶囊“更多”打开原抽屉。
 Future<void> showAppSegmentActions(
   BuildContext context, {
   required contract.SegmentView segment,
   required contract.EchoAppController controller,
+  bool showCommonActions = true,
 }) async {
-  final bool recordingActive = controller.recording.state == SessionState.recording;
+  final bool recordingActive =
+      controller.recording.state == SessionState.recording;
   final SegmentMenuAction? action = await showSegmentMenu(
     context,
     isGap: segment.isGap,
     copyLabel: segmentCopyLabel(segment),
     recordingActive: recordingActive,
+    showCommonActions: showCommonActions,
+    canExpand: segment.isFolded,
+    canCollapse: segment.isLocked,
+    canRetryProcessing: segment.processingFailed,
   );
   if (action == null || !context.mounted) {
     return;
   }
   switch (action) {
     case SegmentMenuAction.edit:
-      await _editSegment(context, segment: segment, controller: controller);
+      await editSegmentText(context, segment: segment, controller: controller);
     case SegmentMenuAction.play:
       if (recordingActive) {
         await controller.requestPlaybackWhileRecording(segment.segment.id);
@@ -50,6 +58,12 @@ Future<void> showAppSegmentActions(
       }
     case SegmentMenuAction.copy:
       await copySegmentText(context, segment: segment, controller: controller);
+    case SegmentMenuAction.expand:
+      await controller.expandSegment(segment.segment.id);
+    case SegmentMenuAction.collapse:
+      await controller.collapseSegment(segment.segment.id);
+    case SegmentMenuAction.retryProcessing:
+      await controller.retryProcessing(segment.segment.id);
     case SegmentMenuAction.rerecognize:
       await controller.rerecognizeSegment(segment.segment.id);
     case SegmentMenuAction.evidence:
@@ -57,12 +71,30 @@ Future<void> showAppSegmentActions(
   }
 }
 
-Future<void> _editSegment(
+/// 胶囊“更多”：只打开抽屉里的其余功能，避免与常用操作重复。
+Future<void> showMoreSegmentActions(
+  BuildContext context, {
+  required contract.SegmentView segment,
+  required contract.EchoAppController controller,
+}) {
+  return showAppSegmentActions(
+    context,
+    segment: segment,
+    controller: controller,
+    showCommonActions: false,
+  );
+}
+
+/// 编辑 L1 校订；保存/删除都交给控制器。
+Future<void> editSegmentText(
   BuildContext context, {
   required contract.SegmentView segment,
   required contract.EchoAppController controller,
 }) async {
-  final SegmentEditResult? result = await showSegmentEditDialog(context, segment: segment);
+  final SegmentEditResult? result = await showSegmentEditDialog(
+    context,
+    segment: segment,
+  );
   if (result == null || !context.mounted) {
     return;
   }
@@ -82,16 +114,17 @@ Future<void> copySegmentText(
   required contract.SegmentView segment,
   required contract.EchoAppController controller,
 }) async {
-  final String text =
-      segment.isGap ? TranscriptSegment.gapDisplayText : segment.visibleText;
+  final String text = segment.isGap
+      ? TranscriptSegment.gapDisplayText
+      : segment.visibleText;
   await Clipboard.setData(ClipboardData(text: text));
   await controller.copySegment(segment.segment.id);
   if (!context.mounted) {
     return;
   }
-  ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-    SnackBar(content: Text('已复制${segmentCopyLabel(segment)}')),
-  );
+  ScaffoldMessenger.maybeOf(
+    context,
+  )?.showSnackBar(SnackBar(content: Text('已复制${segmentCopyLabel(segment)}')));
 }
 
 /// 本地阅读器段菜单：重新识别与原始证据。
@@ -100,34 +133,37 @@ Future<void> showLocalSegmentActions(
   required contract.SegmentView segment,
   required contract.LocalTranscriptActions controller,
 }) async {
-  final LocalSegmentAction? action = await showModalBottomSheet<LocalSegmentAction>(
-    context: context,
-    useSafeArea: true,
-    showDragHandle: true,
-    builder: (BuildContext context) => SafeArea(
-      top: false,
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: <Widget>[
-          ListTile(
-            key: const ValueKey<String>('segment-menu-local-rerecognize'),
-            leading: const Icon(Icons.autorenew),
-            title: const Text('重新识别'),
-            subtitle: const Text('使用本会话固定的本地模型，可离线运行'),
-            enabled: !segment.rerecognizing,
-            onTap: () => Navigator.of(context).pop(LocalSegmentAction.rerecognize),
+  final LocalSegmentAction? action =
+      await showModalBottomSheet<LocalSegmentAction>(
+        context: context,
+        useSafeArea: true,
+        showDragHandle: true,
+        builder: (BuildContext context) => SafeArea(
+          top: false,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              ListTile(
+                key: const ValueKey<String>('segment-menu-local-rerecognize'),
+                leading: const Icon(Icons.autorenew),
+                title: const Text('重新识别'),
+                subtitle: const Text('使用本会话固定的本地模型，可离线运行'),
+                enabled: !segment.rerecognizing,
+                onTap: () =>
+                    Navigator.of(context).pop(LocalSegmentAction.rerecognize),
+              ),
+              ListTile(
+                key: const ValueKey<String>('segment-menu-local-evidence'),
+                leading: const Icon(Icons.article_outlined),
+                title: const Text('查看原始证据'),
+                onTap: () =>
+                    Navigator.of(context).pop(LocalSegmentAction.viewEvidence),
+              ),
+              const SizedBox(height: 8),
+            ],
           ),
-          ListTile(
-            key: const ValueKey<String>('segment-menu-local-evidence'),
-            leading: const Icon(Icons.article_outlined),
-            title: const Text('查看原始证据'),
-            onTap: () => Navigator.of(context).pop(LocalSegmentAction.viewEvidence),
-          ),
-          const SizedBox(height: 8),
-        ],
-      ),
-    ),
-  );
+        ),
+      );
   if (action == null || !context.mounted) {
     return;
   }
@@ -165,8 +201,9 @@ Future<void> showRenameSpeakerDialog(
   required contract.LocalTranscriptActions controller,
   required String speakerId,
 }) async {
-  final TextEditingController editor =
-      TextEditingController(text: controller.speakers[speakerId]);
+  final TextEditingController editor = TextEditingController(
+    text: controller.speakers[speakerId],
+  );
   final String? name = await showEchoDialog<String>(
     context: context,
     builder: (BuildContext context) => AlertDialog(
@@ -193,7 +230,9 @@ Future<void> showRenameSpeakerDialog(
     ),
   );
   // 对话框退出动画仍可能访问 controller，延至下一帧释放。
-  WidgetsBinding.instance.addPostFrameCallback((Duration _) => editor.dispose());
+  WidgetsBinding.instance.addPostFrameCallback(
+    (Duration _) => editor.dispose(),
+  );
   if (name != null) {
     await controller.renameSpeaker(speakerId, name);
   }
@@ -222,7 +261,8 @@ Future<void> showAssignSpeakerDialog(
           onPressed: () => Navigator.of(context).pop('__OVERLAP__'),
           child: const Text('重叠'),
         ),
-        for (final MapEntry<String, String> entry in controller.speakers.entries)
+        for (final MapEntry<String, String> entry
+            in controller.speakers.entries)
           SimpleDialogOption(
             onPressed: () => Navigator.of(context).pop(entry.key),
             child: Text(entry.value),
@@ -233,7 +273,10 @@ Future<void> showAssignSpeakerDialog(
   if (selected == null || !context.mounted) {
     return;
   }
-  await controller.assignSpeaker(segment.segment.id, selected.isEmpty ? null : selected);
+  await controller.assignSpeaker(
+    segment.segment.id,
+    selected.isEmpty ? null : selected,
+  );
 }
 
 /// GAP 缺口详情。

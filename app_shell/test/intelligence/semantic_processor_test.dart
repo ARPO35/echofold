@@ -86,6 +86,21 @@ LlmHttpResponse _chatResponse(Map<String, Object?> payload) => LlmHttpResponse(
       }),
     );
 
+/// 模拟提供商把结构化结果包进 Markdown 代码围栏的响应。
+LlmHttpResponse _fencedChatResponse(Map<String, Object?> payload) => LlmHttpResponse(
+      statusCode: 200,
+      headers: const <String, String>{},
+      body: jsonEncode(<String, Object?>{
+        'choices': <Object?>[
+          <String, Object?>{
+            'message': <String, Object?>{
+              'content': '```json\n${jsonEncode(payload)}\n```',
+            },
+          },
+        ],
+      }),
+    );
+
 Map<String, Object?> _autoPayload(Map<String, Object?> payload) {
   final String task = payload['task']! as String;
   final List<Object?> sources = payload['sources']! as List<Object?>;
@@ -797,5 +812,38 @@ void main() {
     expect(after.chains.single.l1Text, isNull);
     final List<JobRow> rows = await db.select(db.jobs).get();
     expect(rows.single.state, 'FAILED');
+  });
+
+  test('提供商以代码围栏返回时，L1/L2 仍提交且段视图不再标记失败', () async {
+    await configure(
+      thresholds: const BatchThresholds(
+        l1Chars: 1,
+        l1Seconds: 1000,
+        l2Chars: 1,
+        l2Seconds: 1000,
+        l3Chars: 100000,
+        l3Seconds: 100000,
+      ),
+    );
+    transport.responder = (Map<String, Object?> payload) async =>
+        _fencedChatResponse(_autoPayload(payload));
+    await seedText(
+      segmentId: 'seg1',
+      ordinal: 0,
+      text: '数据库管理',
+      readyAtUtcMs: clock.value,
+    );
+    await notify();
+
+    expect(tasks(), <String>['l1', 'l2']);
+    final SemanticSnapshot after = await snapshot();
+    expect(after.chains.single.l1Text, '数据库管理');
+    expect(after.chains.single.l2Text, 'l2:5');
+    final List<SegmentView> views =
+        SemanticProjection(db).segmentViews(after);
+    expect(views.single.processingFailed, isFalse);
+    expect(views.single.visibleText, 'l2:5');
+    final List<JobRow> jobs = await db.select(db.jobs).get();
+    expect(jobs.every((JobRow job) => job.state == 'SUCCEEDED'), isTrue);
   });
 }

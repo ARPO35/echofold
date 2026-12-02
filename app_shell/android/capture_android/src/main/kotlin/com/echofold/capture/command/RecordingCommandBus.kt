@@ -3,7 +3,7 @@ package com.echofold.capture.command
 import com.echofold.core.model.SessionStatus
 
 /** 录音控制命令类型；命令只来自可见界面的用户操作。 */
-enum class RecordingCommandType { START, PAUSE, RESUME, STOP }
+enum class RecordingCommandType { START, OPEN, PAUSE, RESUME, STOP }
 
 /**
  * 一条录音控制命令。

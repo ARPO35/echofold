@@ -146,6 +146,8 @@ void main() {
 
     await tester.tap(find.byKey(const Key('recording-nav-settings')));
     await _pumpSettle(tester);
+    await tester.tap(find.byKey(const Key('settings-category-debug')));
+    await _pumpSettle(tester);
     await tester.ensureVisible(find.byKey(const Key('export-audio')));
     await tester.tap(find.byKey(const Key('export-audio')));
     await _pumpSettle(tester);

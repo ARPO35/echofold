@@ -69,7 +69,21 @@ class AudioRecordSourceTest {
     private fun source(
         factory: FakeFactory = FakeFactory(),
         config: AudioRecordConfig = AudioRecordConfig(),
-    ) = AudioRecordSource(factory = factory, config = config, clock = clock)
+        baseCapturedMs: Long = 0L,
+    ) = AudioRecordSource(factory = factory, config = config, clock = clock, baseCapturedMs = baseCapturedMs)
+
+    @Test
+    fun `续录旧会话的采集时间轴从已有尾部继续`() {
+        val factory = FakeFactory(handle = FakeHandle(sampleRate = 1000))
+        val source = source(factory, baseCapturedMs = 60_000L)
+
+        source.open()
+        val first = source.read(ShortArray(250)) as FrameReadResult.Read
+        val second = source.read(ShortArray(250)) as FrameReadResult.Read
+
+        assertEquals(60_000L, first.capturedStartMs)
+        assertEquals(60_250L, second.capturedStartMs)
+    }
 
     @Test
     fun `打开后上报设备实际采样率与声道数`() {

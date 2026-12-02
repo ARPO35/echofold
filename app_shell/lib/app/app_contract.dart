@@ -379,6 +379,11 @@ abstract class EchoAppController extends TranscriptReaderController {
 
   Future<void> selectSession(String sessionId);
 
+  /// 从录音列表打开已保存录音：先完整保存当前活动录音（含最后 ASR 事件落盘），
+  /// 再用同一 recordingId 绑定为可续录 PAUSED；不自动播放、不创建新会话。
+  /// 失败或空 ID 不改当前会话，原因写入 [notice]。
+  Future<void> openRecording(String recordingId);
+
   Future<void> createIdleSession();
 
   Future<void> deleteSession(String sessionId);

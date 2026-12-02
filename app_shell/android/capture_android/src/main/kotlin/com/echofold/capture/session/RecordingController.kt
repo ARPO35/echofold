@@ -67,6 +67,7 @@ class RecordingController(private val environment: RecordingEnvironment) {
         val result = try {
             when (command.type) {
                 RecordingCommandType.START -> start(command)
+                RecordingCommandType.OPEN -> open(command)
                 RecordingCommandType.PAUSE -> pause(command)
                 RecordingCommandType.RESUME -> resume(command)
                 RecordingCommandType.STOP -> stop(command)
@@ -92,6 +93,14 @@ class RecordingController(private val environment: RecordingEnvironment) {
     fun reportStartupFailure() {
         status = SessionStatus.IDLE
         dispatchState = DispatchState.BLOCKED
+    }
+
+    /** 续录旧会话的延迟运行时失败：保留可续录暂停，不把已存会话降成 FAILED。 */
+    fun restorePausedAfterResumeFailure() {
+        if (status == SessionStatus.FAILED) {
+            status = SessionStatus.PAUSED
+            dispatchState = DispatchState.RUNNING
+        }
     }
 
     /** 服务销毁时调用：释放资源并回到 `IDLE`（幂等）。 */
@@ -125,6 +134,17 @@ class RecordingController(private val environment: RecordingEnvironment) {
             return rejected(command, RecordingError.PIPELINE_UNAVAILABLE)
         }
         status = SessionStatus.RECORDING
+        dispatchState = DispatchState.RUNNING
+        return accepted(command, status)
+    }
+
+    /**
+     * 绑定已保存会话为可续录暂停：不打开麦克风、不写入新块；真正 RESUME 时才建管线。
+     * 只接受一次空闲状态，避免把新会话身份覆盖成旧 ID。
+     */
+    private fun open(command: RecordingCommand): RecordingCommandResult {
+        if (status != SessionStatus.IDLE) return rejected(command, RecordingError.ILLEGAL_STATE)
+        status = SessionStatus.PAUSED
         dispatchState = DispatchState.RUNNING
         return accepted(command, status)
     }
