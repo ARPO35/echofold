@@ -28,6 +28,9 @@ final class FakeSemanticProcessing implements SemanticProcessingPort {
       <({String sessionId, int throughCapturedMs})>[];
   final List<({String sessionId, String segmentId})> retries =
       <({String sessionId, String segmentId})>[];
+  final List<String> titles = <String>[];
+  /// null 表示成功；非 null 作为可见失败原因返回。
+  String? titleError;
   bool started = false;
   bool disposed = false;
   bool overloaded = false;
@@ -38,6 +41,12 @@ final class FakeSemanticProcessing implements SemanticProcessingPort {
   @override
   Future<void> flush(String sessionId, {required int throughCapturedMs}) async {
     flushes.add((sessionId: sessionId, throughCapturedMs: throughCapturedMs));
+  }
+
+  @override
+  Future<String?> generateTitle(String sessionId) async {
+    titles.add(sessionId);
+    return titleError;
   }
 
   @override

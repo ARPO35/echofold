@@ -71,6 +71,9 @@ abstract interface class SemanticProcessingPort {
 
   Future<void> flush(String sessionId, {required int throughCapturedMs});
 
+  /// 手动生成标题：返回 null 表示已提交成功，否则为可见失败原因。
+  Future<String?> generateTitle(String sessionId);
+
   Future<void> retry(String sessionId, String segmentId);
 
   void setAsrOverloaded(bool value);
@@ -90,6 +93,10 @@ final class SemanticProcessorPort implements SemanticProcessingPort {
   @override
   Future<void> flush(String sessionId, {required int throughCapturedMs}) =>
       processor.flush(sessionId, throughCapturedMs: throughCapturedMs);
+
+  @override
+  Future<String?> generateTitle(String sessionId) =>
+      processor.generateTitle(sessionId);
 
   @override
   Future<void> retry(String sessionId, String segmentId) =>

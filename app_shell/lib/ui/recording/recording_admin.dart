@@ -4,12 +4,18 @@
 /// 一次性提示属于本机录音壳，放在窄接口里，测试适配器也只实现这里列出的能力。
 library;
 
+import 'package:flutter/foundation.dart';
+
 import '../../app/app_contract.dart';
 import '../../intelligence/llm_settings.dart';
 
 abstract interface class RecordingAdmin {
-  /// 页面设置区直接复用应用生命周期里的同一个设置实例。
+  /// 组件设置区直接复用应用生命周期里的同一个设置实例。
   LlmSettings get llmSettings;
+
+  /// 录音页高频视图：只包含 [RecordingUiState]；纯振幅/计时变化不触发
+  /// [EchoAppController] 的全局通知，列表与设置不随录音刷新重建。
+  ValueListenable<RecordingUiState> get recordingLive;
 
   bool get modelReady;
   String get modelMessage;
@@ -51,6 +57,10 @@ abstract interface class RecordingAdmin {
   Future<void> openPermissionSettings();
 
   Future<void> refreshSessions();
+
+  /// 手动为指定历史会话生成标题；由 BYOK 门禁决定能否请求，
+  /// 失败原因写入一次性提示，不伪造成功。
+  Future<void> generateTitle(String sessionId);
 
   Future<void> retryExportWithReencode();
 

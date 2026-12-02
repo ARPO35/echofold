@@ -26,6 +26,18 @@ Future<void> _pumpSettle(WidgetTester tester) => tester.pumpAndSettle(
       const Duration(seconds: 3),
     );
 
+/// 普通录音已无「结束并保存」第二入口，结束走左滑达标。
+Future<void> _swipeToEnd(WidgetTester tester) async {
+  final Offset start = tester.getCenter(find.byKey(const Key('recording-drag-button')));
+  final TestGesture gesture = await tester.startGesture(start);
+  for (int step = 1; step <= 8; step++) {
+    await tester.pump(const Duration(milliseconds: 120));
+    await gesture.moveTo(start.translate(-150 * step / 8, 0));
+  }
+  await gesture.up();
+  await tester.pumpAndSettle();
+}
+
 void main() {
   late EchoDatabase database;
   late FakeRecordingPlatform platform;
@@ -112,9 +124,7 @@ void main() {
     await _pumpSettle(tester);
     platform.publish('RECORDING', capturedMs: 7000);
     await tester.pump();
-    await tester.ensureVisible(find.byKey(const Key('recording-stop-button')));
-    await tester.tap(find.byKey(const Key('recording-stop-button')));
-    await _pumpSettle(tester);
+    await _swipeToEnd(tester);
     await _settle(tester);
     expect(processing.flushes, hasLength(2));
     expect(processing.flushes.last.throughCapturedMs, 7000);

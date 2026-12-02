@@ -12,6 +12,18 @@ import '../../domain/models.dart';
 import '../../native/platform_contracts.dart';
 import 'recording_platform.dart';
 
+/// 最近一次录音通知的影响面；应用层据此区分高频重建与全局业务通知。
+enum RecordingEmitKind {
+  /// 只有原生振幅批变化。
+  amplitude,
+
+  /// 只有 elapsedMs/振幅等录音页时钟字段变化。
+  clock,
+
+  /// 状态、会话、存储、失败、dispatch、onlyRecording 或连接/忙碌等业务变化。
+  state,
+}
+
 final class RecordingController extends ChangeNotifier {
   RecordingController({RecordingPlatform? platform})
       : _platform = platform ?? const ChannelRecordingPlatform();
@@ -33,8 +45,12 @@ final class RecordingController extends ChangeNotifier {
   bool _pcmDispatching = false;
   bool _onlyRecording = true;
   bool _refreshingModel = false;
+  RecordingEmitKind _lastEmitKind = RecordingEmitKind.state;
   String modelMessage = '尚未读取本地模型状态';
   bool modelAvailable = false;
+
+  /// 最近一次通知的影响面；振幅/时钟变化可只重建录音页高频视图。
+  RecordingEmitKind get lastEmitKind => _lastEmitKind;
 
   /// 最近一次成功命令确认的实际采集长度。
   ///
@@ -302,16 +318,23 @@ final class RecordingController extends ChangeNotifier {
     if (_disposed) return;
     try {
       if (payload is! Map) throw const FormatException('无效快照');
-      _applySnapshot(payload);
+      final bool wasReady = _ready;
+      final RecordingEmitKind? kind = _applySnapshot(payload);
       _ready = true;
-      _emit();
+      // 原生 100ms 重投同 sequence、暂停期重复同值快照都不应触发任何重建；
+      // 只改变时钟字段的快照只推录音页视图；业务变化仍走全局通知。
+      if (kind != null) {
+        _emit(kind: kind);
+      } else if (!wasReady) {
+        _emit();
+      }
     } catch (error) {
       _failure = _describe(error);
       _emit();
     }
   }
 
-  void _applySnapshot(Map<Object?, Object?> map) {
+  RecordingEmitKind? _applySnapshot(Map<Object?, Object?> map) {
     final Object? sequence = map['sequence'];
     final Object? captured = map['capturedMs'];
     final Object? id = map['sessionId'];
@@ -326,7 +349,11 @@ final class RecordingController extends ChangeNotifier {
       throw const FormatException('录音快照格式不正确');
     }
     final SessionState next = SessionState.fromWireName(status);
-    if (sequence <= _sequence) return;
+    // 只拒绝更旧的 sequence；同 sequence 重投仍允许应用幂等的业务字段。
+    if (sequence < _sequence) return null;
+    final RecordingUiState before = _snapshot;
+    final bool beforeOnlyRecording = _onlyRecording;
+    final bool beforeDispatching = _pcmDispatching;
     _onlyRecording = map['onlyRecording']! as bool;
     _pcmDispatching = dispatch == 'DISPATCHING';
     final bool newSession = id != _snapshot.sessionId;
@@ -353,7 +380,27 @@ final class RecordingController extends ChangeNotifier {
               : null,
     );
     _sequence = sequence;
+    if (!_sameSnapshotStructure(before, _snapshot) ||
+        beforeOnlyRecording != _onlyRecording ||
+        beforeDispatching != _pcmDispatching) {
+      return RecordingEmitKind.state;
+    }
+    if (before.elapsedMs != _snapshot.elapsedMs ||
+        !identical(before.amplitudes, _snapshot.amplitudes)) {
+      return RecordingEmitKind.clock;
+    }
+    return null;
   }
+
+  /// 业务字段比较（不含 elapsedMs 与振幅历史），决定是否需要全局通知。
+  static bool _sameSnapshotStructure(RecordingUiState a, RecordingUiState b) =>
+      a.state == b.state &&
+      a.sessionId == b.sessionId &&
+      a.transcriptAvailable == b.transcriptAvailable &&
+      a.storageWarning == b.storageWarning &&
+      a.isDispatching == b.isDispatching &&
+      a.failure?.code == b.failure?.code &&
+      a.failure?.message == b.failure?.message;
 
   /// 处理原生批量振幅事件：一次 tick 可能携带多个按序样本。
   ///
@@ -402,7 +449,7 @@ final class RecordingController extends ChangeNotifier {
       failure: _snapshot.failure,
       isDispatching: false,
     );
-    _emit();
+    _emit(kind: RecordingEmitKind.amplitude);
   }
 
   AppFailure _describe(Object error) {
@@ -431,7 +478,8 @@ final class RecordingController extends ChangeNotifier {
     );
   }
 
-  void _emit() {
+  void _emit({RecordingEmitKind kind = RecordingEmitKind.state}) {
+    _lastEmitKind = kind;
     if (!_disposed) notifyListeners();
   }
 

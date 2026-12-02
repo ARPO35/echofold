@@ -257,10 +257,40 @@ void main() {
     catalog.deleteError = const export_ops.SessionOperationsException(
         PlatformErrorCodes.sessionActive, '活动会话');
     await app.deleteSession('session-1');
-    expect(app.notice, contains('不能删除'));
+    expect(app.notice, contains('暂时无法删除'));
+    expect(app.notice, contains('活动会话'));
 
     catalog.deleteError = null;
     await app.deleteSession('session-1');
     expect(catalog.deleted, <String>['session-1']);
+  });
+
+  test('录音期间删除其他历史会话不被当前会话保护误拦', () async {
+    catalog.catalog = <RecordingCatalogEntry>[
+      catalogEntry(sessionId: 'session-1'),
+      catalogEntry(sessionId: 'hist-2', createdAtUtcMs: 1600000000000),
+    ];
+    await app.startOnlyRecording();
+    platform.publish('RECORDING', capturedMs: 1000);
+    await _settle();
+
+    await app.deleteSession('hist-2');
+    expect(catalog.deleted, <String>['hist-2']);
+    expect(app.notice, isNull);
+    expect(app.recording.sessionId, 'session-1');
+  });
+
+  test('手动标题失败原因可见且成功提示只在真实提交后出现', () async {
+    catalog.catalog = <RecordingCatalogEntry>[catalogEntry(sessionId: 'hist-1')];
+    await app.refreshSessions();
+
+    processing.titleError = '未配置折叠模型，无法生成标题。';
+    await app.generateTitle('hist-1');
+    expect(processing.titles, <String>['hist-1']);
+    expect(app.notice, '未配置折叠模型，无法生成标题。');
+
+    processing.titleError = null;
+    await app.generateTitle('hist-1');
+    expect(app.notice, '标题已生成');
   });
 }

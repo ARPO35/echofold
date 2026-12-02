@@ -8,6 +8,7 @@ library;
 import 'dart:async';
 
 import 'package:drift/drift.dart' show QueryRow;
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import '../../app/app_contract.dart';
@@ -55,6 +56,7 @@ final class RecordingAppController extends EchoAppController
         _llmSettings = llmSettings,
         _titlesStore = TranscriptStore(database),
         _reader = ReaderContext() {
+    _recordingLive = ValueNotifier<RecordingUiState>(this.recording);
     _recording.addListener(_onRecordingChanged);
     _transcript.addListener(_onTranscriptChanged);
     _llmSettings.state.addListener(_onSettingsChanged);
@@ -89,6 +91,7 @@ final class RecordingAppController extends EchoAppController
 
   final TranscriptStore _titlesStore;
   final ReaderContext _reader;
+  late final ValueNotifier<RecordingUiState> _recordingLive;
   StreamSubscription<List<TitleRow>>? _titlesSubscription;
 
   final Map<String, TitlePresentation> _titles = <String, TitlePresentation>{};
@@ -174,6 +177,9 @@ final class RecordingAppController extends EchoAppController
 
   @override
   LlmSettings get llmSettings => _llmSettings;
+
+  @override
+  ValueListenable<RecordingUiState> get recordingLive => _recordingLive;
 
   @override
   bool get modelReady => _recording.modelReady;
@@ -309,8 +315,24 @@ final class RecordingAppController extends EchoAppController
           code: 'SESSIONS_READ', message: '录音列表读取失败：$error');
     } finally {
       _sessionsLoading = false;
+      _publishRecording();
       _notify();
     }
+  }
+
+  @override
+  Future<void> generateTitle(String sessionId) async {
+    if (sessionId.isEmpty) return;
+    final String? reason = await processing.generateTitle(sessionId);
+    if (_disposed) return;
+    if (reason != null) {
+      _notice = reason;
+      _notify();
+      return;
+    }
+    await refreshSessions();
+    _notice = '标题已生成';
+    _notify();
   }
 
   @override
@@ -450,8 +472,9 @@ final class RecordingAppController extends EchoAppController
 
   @override
   Future<void> deleteSession(String sessionId) async {
-    if (_recordingActiveForOther(sessionId) ||
-        recordingState.sessionId == sessionId) {
+    final RecordingUiState state = recordingState;
+    // 只保护正在录音/暂停/封存的活动会话本身；录音期间删除其他历史会话是允许的。
+    if (state.isActive && state.sessionId == sessionId) {
       _notice = '录音进行中，不能删除当前会话。';
       _notify();
       return;
@@ -461,8 +484,9 @@ final class RecordingAppController extends EchoAppController
       if (selectedSessionId == sessionId) _syncSession(null);
       await refreshSessions();
     } on export_ops.SessionOperationsException catch (error) {
+      // 原生错误已区分“录音/播放/导出/另一删除占用”，不再一律说成当前会话。
       _notice = error.code == PlatformErrorCodes.sessionActive
-          ? '录音进行中，不能删除当前会话。'
+          ? '暂时无法删除：${error.message}'
           : '删除失败：${error.message}';
       _notify();
     } catch (error) {
@@ -710,6 +734,7 @@ final class RecordingAppController extends EchoAppController
     if (ownsOperations) await operations.dispose();
     if (ownsSettings) _llmSettings.dispose();
     if (ownsRecording) _recording.dispose();
+    _recordingLive.dispose();
     if (ownsDatabase) await database.close();
     super.dispose();
   }
@@ -719,8 +744,34 @@ final class RecordingAppController extends EchoAppController
   void _onRecordingChanged() {
     if (_disposed) return;
     if (_commandDepth == 0) _syncSessionFromRecording();
-    _notify();
+    _publishRecording();
+    // 只有纯振幅/时钟变化可以跳过全局通知；连接、权限、忙碌、模型、模式与
+    // 快照业务字段等 state 通知即使没有改变 RecordingUiState 也必须全局重建。
+    if (_recording.lastEmitKind == RecordingEmitKind.state) _notify();
   }
+
+  /// 更新录音页视图快照；内容完全相同（含同值振幅引用）时不触发胶囊重建。
+  void _publishRecording() {
+    if (_disposed) return;
+    final RecordingUiState next = recording;
+    if (_sameRecordingView(_recordingLive.value, next)) return;
+    _recordingLive.value = next;
+  }
+
+  /// 高频字段（elapsedMs/amplitudes）允许变化；其余字段任何变化都必须全局通知。
+  /// 振幅列表由控制器复用同一实例，故这里只比较引用，不做深比较或重建。
+  static bool _sameRecordingView(RecordingUiState a, RecordingUiState b) =>
+      a.state == b.state &&
+      a.sessionId == b.sessionId &&
+      a.sessionTitle == b.sessionTitle &&
+      a.elapsedMs == b.elapsedMs &&
+      a.gapCount == b.gapCount &&
+      a.transcriptAvailable == b.transcriptAvailable &&
+      a.storageWarning == b.storageWarning &&
+      a.isDispatching == b.isDispatching &&
+      a.failure?.code == b.failure?.code &&
+      a.failure?.message == b.failure?.message &&
+      identical(a.amplitudes, b.amplitudes);
 
   void _onTranscriptChanged() {
     if (_disposed) return;
@@ -740,6 +791,7 @@ final class RecordingAppController extends EchoAppController
       _titles[row.sessionId] = _presentation(row);
     }
     _recomputeSessions();
+    _publishRecording();
     _notify();
   }
 

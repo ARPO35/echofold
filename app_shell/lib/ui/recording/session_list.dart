@@ -19,6 +19,7 @@ class SessionListPanel extends StatefulWidget {
     required this.app,
     required this.admin,
     required this.active,
+    this.onOpenSession,
   });
 
   final EchoAppController app;
@@ -26,6 +27,10 @@ class SessionListPanel extends StatefulWidget {
 
   /// 列表页是否当前可见；隐藏时即使布局相交也不消耗标题首展资格。
   final bool active;
+
+  /// 仅在控制器接受选中会话后通知壳层切到对应页面；
+  /// 录音中拒绝切换历史会话时不会调用。
+  final ValueChanged<String>? onOpenSession;
 
   @override
   State<SessionListPanel> createState() => _SessionListPanelState();
@@ -56,6 +61,20 @@ class _SessionListPanelState extends State<SessionListPanel> {
   void _onAppChanged() {
     if (!mounted) return;
     setState(() {});
+  }
+
+  /// 打开会话：先由控制器决定是否接受（录音中切历史会话会被拒绝），
+  /// 只有选中项确实变成该会话时才让壳层切换页面。
+  Future<void> _open(SessionCardView card) async {
+    final String id = card.session.id;
+    await widget.app.selectSession(id);
+    if (!mounted || widget.app.selectedSessionId != id) return;
+    widget.onOpenSession?.call(id);
+  }
+
+  /// 手动生成标题：由控制器走既有 BYOK/隐私门禁并把失败原因作为可见提示。
+  Future<void> _generateTitle(SessionCardView card) async {
+    await widget.admin.generateTitle(card.session.id);
   }
 
   Future<void> _delete(SessionCardView card) async {
@@ -91,65 +110,70 @@ class _SessionListPanelState extends State<SessionListPanel> {
     final ColorScheme colors = Theme.of(context).colorScheme;
     final List<SessionCardView> sessions = widget.app.sessions;
     final AppFailure? failure = widget.admin.sessionsFailure;
-    final Widget body;
+    const EdgeInsets padding = EdgeInsets.fromLTRB(24, 0, 24, 24);
+
+    final List<Widget> leading = <Widget>[];
     if (failure != null) {
-      body = Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: <Widget>[
-          Text(
-            failure.message,
-            key: const Key('session-list-error'),
-            style: text.bodyLarge?.copyWith(color: colors.error),
+      leading.add(Text(
+        failure.message,
+        key: const Key('session-list-error'),
+        style: text.bodyLarge?.copyWith(color: colors.error),
+      ));
+      leading.add(const SizedBox(height: 8));
+      leading.add(Align(
+        alignment: Alignment.centerLeft,
+        child: EchoPress(
+          child: TextButton.icon(
+            key: const Key('session-list-retry'),
+            onPressed: widget.admin.refreshSessions,
+            icon: const Icon(Icons.refresh),
+            label: const Text('重新读取录音列表'),
           ),
-          const SizedBox(height: 8),
-          Align(
-            alignment: Alignment.centerLeft,
-            child: EchoPress(
-              child: TextButton.icon(
-                key: const Key('session-list-retry'),
-                onPressed: widget.admin.refreshSessions,
-                icon: const Icon(Icons.refresh),
-                label: const Text('重新读取录音列表'),
-              ),
-            ),
-          ),
-          if (sessions.isNotEmpty) ...<Widget>[
-            const SizedBox(height: 16),
-            Text('已缓存的会话', style: text.titleSmall),
-            const SizedBox(height: 8),
-            for (final SessionCardView card in sessions) _card(card),
-          ],
-        ],
-      );
-    } else if (widget.admin.sessionsLoading && sessions.isEmpty) {
-      body = const Padding(
-        padding: EdgeInsets.symmetric(vertical: 24),
-        child: LinearProgressIndicator(key: Key('session-list-loading')),
-      );
-    } else if (sessions.isEmpty) {
-      body = Text(
-        '还没有录音。开始录音后，音频与转写会保存在此设备。',
-        key: const Key('session-list-empty'),
-        style: text.bodyLarge?.copyWith(color: colors.onSurfaceVariant),
-      );
-    } else {
-      body = Column(children: <Widget>[
-        for (final SessionCardView card in sessions) _card(card),
-      ]);
+        ),
+      ));
     }
-    return SingleChildScrollView(
-      padding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: <Widget>[
-          Text('录音列表', style: text.headlineLarge),
-          const SizedBox(height: 8),
-          Text('原生目录是音频权威；标题与转写按已提交版本展示。',
-              style: text.bodySmall?.copyWith(color: colors.onSurfaceVariant)),
-          const SizedBox(height: 20),
-          body,
+
+    if (sessions.isNotEmpty) {
+      if (failure != null) {
+        leading.add(const SizedBox(height: 16));
+        leading.add(Text('已缓存的会话', style: text.titleSmall));
+        leading.add(const SizedBox(height: 8));
+      }
+      // 单一惰性列表：只为可见卡片建元素，不把全部卡片塞进 Column。
+      return ListView.builder(
+        key: const PageStorageKey<String>('session-list-scroll'),
+        padding: padding,
+        itemCount: leading.length + sessions.length,
+        itemBuilder: (BuildContext context, int index) {
+          if (index < leading.length) return leading[index];
+          return _card(sessions[index - leading.length]);
+        },
+      );
+    }
+
+    if (failure != null) {
+      return ListView(padding: padding, children: leading);
+    }
+    if (widget.admin.sessionsLoading) {
+      return ListView(
+        padding: padding,
+        children: const <Widget>[
+          Padding(
+            padding: EdgeInsets.symmetric(vertical: 24),
+            child: LinearProgressIndicator(key: Key('session-list-loading')),
+          ),
         ],
-      ),
+      );
+    }
+    return ListView(
+      padding: padding,
+      children: <Widget>[
+        Text(
+          '还没有录音。开始录音后，音频与转写会保存在此设备。',
+          key: const Key('session-list-empty'),
+          style: text.bodyLarge?.copyWith(color: colors.onSurfaceVariant),
+        ),
+      ],
     );
   }
 
@@ -159,13 +183,14 @@ class _SessionListPanelState extends State<SessionListPanel> {
     final bool selected = widget.app.selectedSessionId == id;
     final ColorScheme colors = Theme.of(context).colorScheme;
     return Padding(
+      key: ValueKey<String>('session-card-$id'),
       padding: const EdgeInsets.only(bottom: 10),
       child: Material(
         color: selected ? colors.secondaryContainer : colors.surfaceContainerLow,
         borderRadius: BorderRadius.circular(18),
         clipBehavior: Clip.antiAlias,
         child: ListTile(
-        onTap: () => widget.app.selectSession(id),
+        onTap: () => unawaited(_open(card)),
         title: Text(card.title.displayTitle,
             maxLines: 2, overflow: TextOverflow.ellipsis),
         subtitle: Text(
@@ -176,10 +201,25 @@ class _SessionListPanelState extends State<SessionListPanel> {
         trailing: PopupMenuButton<String>(
           tooltip: '会话操作',
           onSelected: (String value) {
-            if (value == 'delete') unawaited(_delete(card));
+            switch (value) {
+              case 'open':
+                unawaited(_open(card));
+                break;
+              case 'title':
+                unawaited(_generateTitle(card));
+                break;
+              case 'delete':
+                unawaited(_delete(card));
+                break;
+            }
           },
-          itemBuilder: (BuildContext context) => const <PopupMenuEntry<String>>[
-            PopupMenuItem<String>(value: 'delete', child: Text('删除')),
+          itemBuilder: (BuildContext context) => <PopupMenuEntry<String>>[
+            const PopupMenuItem<String>(value: 'open', child: Text('打开')),
+            PopupMenuItem<String>(
+              value: 'title',
+              child: Text(card.title.latestTitle == null ? '生成标题' : '重新生成标题'),
+            ),
+            const PopupMenuItem<String>(value: 'delete', child: Text('删除')),
           ],
         ),
         ),

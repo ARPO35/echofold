@@ -118,6 +118,63 @@ final class SemanticProcessor {
     _requestDrain(userForced: true);
   }
 
+  /// 用户手动为指定历史会话生成/重新生成标题。
+  ///
+  /// 严格绑定该会话、沿用现有 BYOK/隐私门禁（启用、主机同意、Key、折叠模型），
+  /// 绕过自动任务的 300 字阈值，但不绕过来源/输出校验。返回 `null` 表示标题已
+  /// 提交，否则为可直接展示的失败原因；不伪造成功。
+  Future<String?> generateTitle(String sessionId) {
+    return _serialize(() async {
+      if (_disposed) return '应用已关闭，无法生成标题。';
+      final ByokUiState config = settings.state.value;
+      if (!config.enabled) return 'AI 处理未启用，请先在设置中开启。';
+      if (!config.hasKey) return '未配置 API Key，无法生成标题。';
+      if (!config.hostConsentGranted) return '尚未同意把文字发送到 AI 主机。';
+      final String? model = settings.modelFor(ProcessingStage.title);
+      if (model == null) return '未配置折叠模型，无法生成标题。';
+      final String? endpointIdentity = settings.endpointIdentity;
+      if (endpointIdentity == null) return 'AI 端点无效，请重新保存设置。';
+
+      final SemanticSnapshot snapshot = await store.projection.load(sessionId);
+      final List<SemanticInput> pending =
+          await store.pending(sessionId, ProcessingStage.title);
+      final List<SemanticInput> inputs = pending.isNotEmpty
+          ? pending
+          : <SemanticInput>[
+              for (final SemanticChain chain in snapshot.chains)
+                if (chain.l1Source != null &&
+                    chain.l1Text != null &&
+                    chain.l1Text!.trim().isNotEmpty)
+                  SemanticInput(
+                    segmentId: chain.segment.id,
+                    source: chain.l1Source!,
+                    text: chain.l1Text!,
+                    readyAtUtcMs: chain.l1ReadyAtUtcMs ?? 0,
+                    capturedEndMs: chain.segment.capturedEndMs,
+                  ),
+            ];
+      if (inputs.isEmpty) {
+        return snapshot.chains.isEmpty
+            ? '该会话还没有转写文字，无法生成标题。'
+            : '该会话还没有可用于标题的有效文字（需要先完成 L1 矫正）。';
+      }
+      final SemanticBatch batch = _makeBatch(
+        sessionId: sessionId,
+        stage: ProcessingStage.title,
+        inputs: inputs,
+        model: model,
+        identity: _speakerRefs(snapshot),
+        nonce: 'manual-${DateTime.now().microsecondsSinceEpoch}',
+        userInitiated: true,
+      );
+      final bool stored = await store.enqueue(batch);
+      if (!stored) return '标题任务队列已满，请稍后再试。';
+      final SemanticBatch? claimed = await store.claimByKey(batch.idempotencyKey);
+      if (claimed == null) return '标题任务未能启动，请稍后再试。';
+      return _execute(claimed);
+    });
+  }
+
   /// ASR 过载时暂停后台任务；恢复后重新扫描。冲刷与显式重试不受影响。
   void setAsrOverloaded(bool value) {
     if (_overloaded == value) return;
@@ -174,12 +231,12 @@ final class SemanticProcessor {
     });
   }
 
-  Future<void> _serialize(Future<void> Function() action) {
-    final Completer<void> completer = Completer<void>();
+  Future<T> _serialize<T>(Future<T> Function() action) {
+    final Completer<T> completer = Completer<T>();
     _chain = _chain.then((_) async {
       try {
-        await action();
-        if (!completer.isCompleted) completer.complete();
+        final T value = await action();
+        if (!completer.isCompleted) completer.complete(value);
       } catch (error, stackTrace) {
         if (!completer.isCompleted) completer.completeError(error, stackTrace);
       }
@@ -399,6 +456,8 @@ final class SemanticProcessor {
     required List<SemanticInput> inputs,
     required String model,
     required List<SourceVersionRef> identity,
+    String? nonce,
+    bool userInitiated = false,
   }) {
     final String endpointIdentity = settings.endpointIdentity!;
     final List<SourceVersionRef> ordered = <SourceVersionRef>[
@@ -416,6 +475,7 @@ final class SemanticProcessor {
       'maxSources': maxSourcesPerRequest,
       'maxUnits': maxUnitsPerRequest,
       'l2UnitChars': l2UnitChars,
+      'manualNonce': ?nonce,
     });
     return SemanticBatch(
       sessionId: sessionId,
@@ -425,7 +485,7 @@ final class SemanticProcessor {
       promptVersion: promptVersionFor(stage),
       idempotencyKey:
           'job:${stage.name}:${sha256.convert(utf8.encode(material)).toString()}',
-      userInitiated: false,
+      userInitiated: userInitiated,
       endpointIdentity: endpointIdentity,
       identityDependencies: identity,
     );
@@ -443,45 +503,47 @@ final class SemanticProcessor {
     ];
   }
 
-  /// 领取到的任务在当前配置下执行；配置身份变化时整批丢弃且不自动重试。
-  Future<void> _execute(SemanticBatch batch) async {
-    if (_disposed) return;
+  /// 领取到的任务在当前配置下执行；成功返回 null，失败返回可脱敏展示的原因。
+  Future<String?> _execute(SemanticBatch batch) async {
+    if (_disposed) return '应用已关闭，任务未执行。';
     final String? model = settings.modelFor(batch.layer);
     if (model == null) {
       await store.fail(batch, 'MODEL_UNCONFIGURED');
-      return;
+      return '未配置该层可用的模型。';
     }
     if (model != batch.model ||
         settings.endpointIdentity != batch.endpointIdentity) {
       await store.fail(batch, 'CONFIG_CHANGED');
-      return;
+      return 'AI 配置已改变，请重试。';
     }
     final int generation = settings.generation;
     final String? key = await settings.apiKey();
     if (key == null || key.isEmpty) {
       await store.fail(batch, 'NO_KEY');
-      return;
+      return '缺少 API Key，无法请求模型。';
     }
     final ApiRoot root;
     try {
       root = ApiRoot.parse(batch.endpointIdentity);
     } on LlmFailure {
       await store.fail(batch, 'CONFIG_CHANGED');
-      return;
+      return 'AI 端点已改变，请重试。';
     }
     List<SemanticOutput> outputs;
     try {
       outputs = await _runBatch(batch, root, key);
     } on LlmFailure catch (failure) {
-      if (_disposed) return;
+      if (_disposed) return '应用已关闭，任务未执行。';
       await store.fail(batch, failure.code.name);
-      return;
+      return failure.message.trim().isEmpty
+          ? 'AI 请求失败（${failure.code.name}）。'
+          : failure.message;
     } on PromptContractFailure catch (failure) {
-      if (_disposed) return;
+      if (_disposed) return '应用已关闭，任务未执行。';
       await store.fail(batch, failure.code);
-      return;
+      return '模型返回格式无法使用：${failure.code}。';
     }
-    if (_disposed) return;
+    if (_disposed) return '应用已关闭，任务未执行。';
     if (!settings.isCurrent(
       generation: generation,
       layer: batch.layer,
@@ -490,9 +552,11 @@ final class SemanticProcessor {
     )) {
       // 关闭、改端点或改角色：丢弃在途结果，不自动重试。
       await store.fail(batch, 'CONFIG_CHANGED');
-      return;
+      return 'AI 配置已改变，请重试。';
     }
-    await store.commit(batch, outputs);
+    final bool accepted = await store.commit(batch, outputs);
+    if (!accepted) return '结果未通过来源或格式校验，请重试。';
+    return null;
   }
 
   Future<List<SemanticOutput>> _runBatch(

@@ -123,6 +123,30 @@ final class SemanticStore {
     return batch;
   }
 
+  /// 原子领取指定幂等键的 QUEUED 任务；只用于用户显式触发、需要立即执行并回报结果的路径。
+  Future<SemanticBatch?> claimByKey(String idempotencyKey) async {
+    final int now = DateTime.now().millisecondsSinceEpoch;
+    final SemanticBatch? batch = await database.transaction(() async {
+      final QueryRow? row = await database.customSelect(
+        "SELECT * FROM jobs WHERE id = ? AND state = 'QUEUED'",
+        variables: <Variable<Object>>[Variable<String>(idempotencyKey)],
+      ).getSingleOrNull();
+      if (row == null) return null;
+      final int updated = await database.customUpdate(
+        "UPDATE jobs SET state = 'RUNNING', updated_at_utc = ? "
+        "WHERE id = ? AND state = 'QUEUED'",
+        variables: <Variable<Object>>[
+          Variable<int>(now),
+          Variable<String>(idempotencyKey),
+        ],
+      );
+      if (updated == 0) return null;
+      return _batchFromRow(row);
+    });
+    if (batch != null) database.notifySemanticChange();
+    return batch;
+  }
+
   /// 整批接受或整批丢弃：来源或输出不可信时不写产物并返回 false。
   Future<bool> commit(SemanticBatch batch, List<SemanticOutput> outputs) async {
     final bool accepted = await database.transaction(() async {

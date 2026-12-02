@@ -7,8 +7,10 @@ import 'package:echofold_app/native/platform_contracts.dart';
 import 'package:echofold_app/native/asr_event_bridge.dart';
 import 'package:echofold_app/ui/recording/recording_platform.dart';
 import 'package:echofold_app/ui/recording/amplitude_strip.dart';
+import 'package:echofold_app/ui/recording/recording_app_controller.dart';
 import 'package:echofold_app/ui/recording/recording_controller.dart';
 import 'package:echofold_app/ui/recording/recording_page.dart';
+import 'package:echofold_app/ui/recording/session_list.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/rendering.dart';
@@ -20,14 +22,18 @@ import 'app_test_harness.dart';
 const Key _main = Key('recording-main-action');
 const Key _dragButton = Key('recording-drag-button');
 
-Future<void> _mount(WidgetTester tester, RecordingController controller,
-    {bool reduceMotion = false, double textScale = 1, AsrEventBridge? asrBridge}) async {
+Future<RecordingAppController> _mount(WidgetTester tester, RecordingController controller,
+    {bool reduceMotion = false,
+    double textScale = 1,
+    AsrEventBridge? asrBridge,
+    FakeCatalogPort? catalog}) async {
   final database = EchoDatabase.inMemory();
   final app = buildTestAppController(
     database: database,
     recording: controller,
     bridge: asrBridge ??
         AsrEventBridge(eventStream: const Stream<Object?>.empty()),
+    catalog: catalog,
   );
   addTearDown(() async {
     await app.disposeController();
@@ -45,6 +51,7 @@ Future<void> _mount(WidgetTester tester, RecordingController controller,
     home: RecordingPage(app: app),
   ));
   await tester.pumpAndSettle();
+  return app;
 }
 
 Future<void> _start(WidgetTester tester) async {
@@ -147,7 +154,9 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('recording-nav-list')));
     await tester.pumpAndSettle();
-    expect(find.text('录音列表'), findsOneWidget);
+    // 列表页不显示录音胶囊与状态/计时；列表标题由列表模块负责。
+    expect(find.byKey(_main), findsNothing);
+    expect(find.byKey(const Key('recording-status')), findsNothing);
   });
 
   testWidgets('模型可用时主控制直接开始转写并保留暂停继续保存', (WidgetTester tester) async {
@@ -214,7 +223,9 @@ void main() {
     await tester.tap(find.byKey(_main));
     await tester.pumpAndSettle();
     expect(find.text('已暂停'), findsOneWidget);
-    await tester.tap(find.widgetWithText(OutlinedButton, '结束并保存'));
+    // 普通录音不再有「结束并保存」第二入口；结束只走左滑。
+    expect(find.byKey(const Key('recording-stop-button')), findsNothing);
+    await _swipe(tester, 140, const Duration(seconds: 1));
     await tester.pumpAndSettle();
     expect(find.text('准备录音'), findsOneWidget);
     expect(find.text('已确认的现场内容'), findsNothing);
@@ -333,9 +344,10 @@ void main() {
         reason: 'ready=${controller.ready}, connected=${controller.connected}, '
             'busy=${controller.busy}, state=${controller.state.state}, '
             'failure=${controller.state.failure?.message}');
-    expect(tester.widget<FilledButton>(find.byKey(_main)).onPressed, isNotNull);
+    // 主控制只在录音 Tab 显示；先切回再检查可操作性。
     await tester.tap(find.byKey(const Key('recording-nav-record')));
     await tester.pumpAndSettle();
+    expect(tester.widget<FilledButton>(find.byKey(_main)).onPressed, isNotNull);
     await tester.tap(find.byKey(_main));
     await tester.pumpAndSettle();
     expect(platform.snapshot['onlyRecording'], isFalse);
@@ -480,7 +492,7 @@ void main() {
     expect(controller.state.state, SessionState.recording);
   });
 
-  testWidgets('导航保留会话和阅读位置，不重连或暂停，权限入口真实可操作', (WidgetTester tester) async {
+  testWidgets('导航保留会话与阅读位置，不重连或暂停，权限入口真实可操作', (WidgetTester tester) async {
     final _CountingPlatform counted = _CountingPlatform();
     final RecordingController retained = RecordingController(platform: counted);
     addTearDown(() async { retained.dispose(); await counted.delegate.dispose(); });
@@ -491,22 +503,20 @@ void main() {
     await _mount(tester, retained, textScale: 1.5);
     await _start(tester);
     final int connections = counted.snapshots;
-    // 会话动作（结束并保存）挂在中央区域底部；无真实结果时这是唯一可滚动内容。
-    await tester.drag(find.byKey(const Key('recording-stop-button')), const Offset(0, -120));
-    await tester.pumpAndSettle();
     final ScrollableState reading = tester.state<ScrollableState>(find.descendant(
       of: find.byKey(const PageStorageKey<String>('recording-transcript-scroll')),
       matching: find.byType(Scrollable),
     ));
     final double offset = reading.position.pixels;
-    expect(offset, greaterThanOrEqualTo(0));
+    // 列表页不显示录音胶囊/状态，也不再预留空白。
     await tester.tap(find.byKey(const Key('recording-nav-list')));
     await tester.pumpAndSettle();
+    expect(find.byKey(_main), findsNothing);
+    expect(find.byKey(const Key('recording-status')), findsNothing);
     counted.delegate.publish('RECORDING', capturedMs: 4567);
     await tester.pumpAndSettle();
     expect(retained.state.sessionId, 'session-1');
     expect(retained.state.state, SessionState.recording);
-    expect(find.textContaining('00:00:04'), findsNWidgets(2));
     await tester.tap(find.byKey(const Key('recording-nav-settings')));
     await tester.pumpAndSettle();
     await tester.ensureVisible(find.byKey(const Key('recording-permission-settings')));
@@ -515,11 +525,105 @@ void main() {
     expect(counted.delegate.settingsOpened, 1);
     await tester.tap(find.byKey(const Key('recording-nav-record')));
     await tester.pumpAndSettle();
+    expect(find.byKey(_main), findsOneWidget);
     expect(reading.position.pixels, offset);
     expect(retained.state.sessionId, 'session-1');
     expect(counted.snapshots, connections);
     expect(counted.delegate.commands, isEmpty);
     expect(counted.delegate.starts, 1);
+  });
+
+  testWidgets('普通录音不显示第二结束入口，自定义语义动作与左滑都能真实结束', (WidgetTester tester) async {
+    await _mount(tester, controller);
+    final SemanticsHandle semantics = tester.ensureSemantics();
+    try {
+      // 空闲时不允许结束：没有可执行的自定义动作，也没有可见的第二入口。
+      await tester.pump();
+      expect(
+          tester
+              .getSemantics(find.byKey(const Key('recording-main-semantics')))
+              .getSemanticsData()
+              .customSemanticsActionIds,
+          isEmpty);
+      await _start(tester);
+      expect(find.byKey(const Key('recording-stop-button')), findsNothing);
+      expect(find.text('结束并保存'), findsNothing);
+      expect(find.text('向左拖动按钮，结束并保存'), findsNothing);
+      SemanticsNode node =
+          tester.getSemantics(find.byKey(const Key('recording-main-semantics')));
+      expect(node.label, '暂停录音；向左拖动结束并保存');
+      final List<int> actionIds =
+          node.getSemanticsData().customSemanticsActionIds!;
+      expect(actionIds, hasLength(1));
+      final CustomSemanticsAction endAction =
+          CustomSemanticsAction.getAction(actionIds.single)!;
+      expect(endAction.label, '结束并保存');
+      // 真实发出自定义语义动作，而不是只检查提示文字。
+      node.owner!
+          .performAction(node.id, SemanticsAction.customAction, actionIds.single);
+      await tester.pumpAndSettle();
+      expect(platform.commands, <String>['STOP']);
+      expect(find.text('准备录音'), findsOneWidget);
+
+      // 物理左滑仍是独立可用的结束路径。
+      await _start(tester);
+      await _swipe(tester, 140, const Duration(seconds: 1));
+      expect(platform.commands, <String>['STOP', 'STOP']);
+      expect(find.text('准备录音'), findsOneWidget);
+    } finally {
+      semantics.dispose();
+    }
+  });
+
+  testWidgets('性能监测默认关，开启后各页显示折线，切页不重置，关闭移除', (WidgetTester tester) async {
+    await _mount(tester, controller);
+    expect(find.byKey(const Key('frame-timing-chart')), findsNothing);
+    await tester.tap(find.byKey(const Key('recording-nav-settings')));
+    await tester.pumpAndSettle();
+    final Finder toggle = find.byKey(const Key('performance-monitoring-toggle'));
+    await tester.ensureVisible(toggle);
+    expect(tester.widget<SwitchListTile>(toggle).value, isFalse);
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+    expect(tester.widget<SwitchListTile>(toggle).value, isTrue);
+    expect(find.byKey(const Key('frame-timing-chart')), findsOneWidget);
+    // 切页不重置开关，折线在每个 Tab 都在且不挡底栏。
+    await tester.tap(find.byKey(const Key('recording-nav-record')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('frame-timing-chart')), findsOneWidget);
+    expect(find.byKey(const Key('recording-main-action')), findsOneWidget);
+    await tester.tap(find.byKey(const Key('recording-nav-list')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('frame-timing-chart')), findsOneWidget);
+    await tester.tap(find.byKey(const Key('recording-nav-settings')));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(toggle);
+    expect(tester.widget<SwitchListTile>(toggle).value, isTrue);
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('frame-timing-chart')), findsNothing);
+  });
+
+  testWidgets('列表点击历史会话按控制器接受结果切到阅读页，不开始录音', (WidgetTester tester) async {
+    final FakeCatalogPort catalog = FakeCatalogPort()
+      ..catalog = [catalogEntry(sessionId: 'history-1')];
+    final RecordingAppController app = await _mount(tester, controller, catalog: catalog);
+    expect(app.sessions, isNotEmpty);
+    await tester.tap(find.byKey(const Key('recording-nav-list')));
+    await tester.pumpAndSettle();
+    final Finder card = find.descendant(
+      of: find.byType(SessionListPanel),
+      matching: find.byType(ListTile),
+    );
+    expect(card, findsOneWidget);
+    await tester.tap(card);
+    await tester.pumpAndSettle();
+    expect(app.selectedSessionId, 'history-1');
+    expect(app.transcript.sessionId, 'history-1');
+    // 切到录音/阅读 Tab 看到胶囊，但没有启动新的录音。
+    expect(find.byKey(_main), findsOneWidget);
+    expect(platform.starts, 0);
+    expect(platform.commands, isEmpty);
   });
 
   testWidgets('状态轮廓连续变形并支持快速反向，减少动画立即到终态', (WidgetTester tester) async {
