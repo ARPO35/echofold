@@ -1,8 +1,11 @@
 /// 连续排版、段背景、胶囊、多选与播放光标的阅读区测试。
 library;
 
+import 'dart:ui' as ui;
+
 import 'package:echofold_app/app/app_contract.dart';
 import 'package:echofold_app/domain/models.dart';
+import 'package:echofold_app/ui/reading/transcript_flow.dart';
 import 'package:echofold_app/ui/reading/transcript_reader.dart';
 import 'package:echofold_app/ui/theme/echo_theme.dart';
 import 'package:flutter/gestures.dart';
@@ -19,7 +22,6 @@ Widget _app(
   bool reduceMotion = false,
   bool tickerEnabled = true,
   int? playbackPositionMs,
-  ValueChanged<int>? onSeekPlayback,
   ValueChanged<SegmentView>? onPlaySegment,
 }) {
   return MaterialApp(
@@ -38,7 +40,6 @@ Widget _app(
           controller: controller,
           active: active,
           playbackPositionMs: playbackPositionMs,
-          onSeekPlayback: onSeekPlayback,
           onPlaySegment: onPlaySegment,
         ),
       ),
@@ -126,6 +127,33 @@ String _shown(RichText rich) {
 }
 
 String _plain(RichText rich) => rich.text.toPlainText();
+
+/// 把路径光栅化到透明画布，供逐像素检查连续性与收边。
+Future<ui.Image> _rasterize(Path path, Size size, Color color) async {
+  final ui.PictureRecorder recorder = ui.PictureRecorder();
+  final Canvas canvas = Canvas(recorder);
+  canvas.drawPath(path, Paint()..color = color);
+  final ui.Picture picture = recorder.endRecording();
+  return picture.toImage(size.width.ceil(), size.height.ceil());
+}
+
+Future<int> _alphaAt(ui.Image image, int x, int y) async {
+  final data = await image.toByteData(
+    format: ui.ImageByteFormat.rawRgba,
+  );
+  if (data == null) {
+    return 0;
+  }
+  return data.getUint8((y * image.width + x) * 4 + 3);
+}
+
+/// 段文字在段落本地坐标里的首个盒体中心。
+Offset _boxCenter(RenderParagraph paragraph, int start, int length) {
+  final List<TextBox> boxes = paragraph.getBoxesForSelection(
+    TextSelection(baseOffset: start, extentOffset: start + length),
+  );
+  return boxes.first.toRect().center;
+}
 
 List<SegmentView> _letters() => <SegmentView>[
   for (int index = 0; index < 12; index++)
@@ -300,8 +328,13 @@ void main() {
       find.byKey(const ValueKey<String>('segment-menu-rerecognize')),
       findsOneWidget,
     );
+    // L0 的可见文字就是证据，原始证据入口没有意义。
     expect(
       find.byKey(const ValueKey<String>('segment-menu-evidence')),
+      findsNothing,
+    );
+    expect(
+      find.byKey(const ValueKey<String>('segment-menu-header')),
       findsOneWidget,
     );
     await tester.tapAt(const Offset(10, 10));
@@ -738,7 +771,7 @@ void main() {
     );
   });
 
-  testWidgets('播放光标可见并随源片段拖动 seek', (tester) async {
+  testWidgets('播放位置按可见段区间整段命中，不再显示可拖动竖线', (tester) async {
     final controller = FakeReaderController();
     addTearDown(controller.dispose);
     controller.publish(
@@ -748,32 +781,190 @@ void main() {
         textSegment(id: 'b', text: 'BBBBB', startMs: 1000, endMs: 2000),
       ],
     );
-    final List<int> seeks = <int>[];
-    await tester.pumpWidget(
-      _app(
-        controller,
-        reduceMotion: true,
-        playbackPositionMs: 250,
-        onSeekPlayback: seeks.add,
-      ),
+    int? position = 250;
+    Widget buildReader() => _app(
+      controller,
+      reduceMotion: true,
+      playbackPositionMs: position,
     );
-    await tester.pumpAndSettle();
-    final Finder cursor = find.byKey(
-      const ValueKey<String>('reading-playback-cursor'),
-    );
-    expect(cursor, findsOneWidget);
 
-    final Offset target = _segmentCenter(tester, 'a', 8);
-    final TestGesture gesture = await tester.startGesture(
-      tester.getCenter(cursor),
-    );
-    await tester.pump();
-    await gesture.moveTo(target);
-    await tester.pump();
-    await gesture.up();
+    await tester.pumpWidget(buildReader());
     await tester.pumpAndSettle();
-    expect(seeks, isNotEmpty);
-    expect(seeks.last, inInclusiveRange(1000, 2000));
+    expect(
+      find.byKey(const ValueKey<String>('reading-playback-cursor')),
+      findsNothing,
+    );
+    expect(_painter(tester, 'a').playbackId, 'a');
+
+    // 同段内位置前进不改变命中段（ID 不变即不重算/重绘）。
+    position = 999;
+    await tester.pumpWidget(buildReader());
+    expect(_painter(tester, 'a').playbackId, 'a');
+
+    // 区间左闭右开：1000 命中下一段，2000 已越界。
+    position = 1000;
+    await tester.pumpWidget(buildReader());
+    expect(_painter(tester, 'a').playbackId, 'b');
+    position = 1999;
+    await tester.pumpWidget(buildReader());
+    expect(_painter(tester, 'a').playbackId, 'b');
+    position = 2000;
+    await tester.pumpWidget(buildReader());
+    expect(_painter(tester, 'a').playbackId, isNull);
+    position = null;
+    await tester.pumpWidget(buildReader());
+    expect(_painter(tester, 'a').playbackId, isNull);
+  });
+
+  test('命中段 ID 不变时绘制器不重绘，且播放色与选中色可区别', () {
+    final GlobalKey key = GlobalKey();
+    final TranscriptFlow flow = groupTranscriptFlows(<SegmentView>[
+      textSegment(id: 'a', text: 'A'),
+    ]).single;
+    SegmentBackgroundPainter build(String? playbackId) =>
+        SegmentBackgroundPainter(
+          paragraphKey: key,
+          flow: flow,
+          selected: const <String>{'a'},
+          pressedId: null,
+          hoveredId: null,
+          playbackId: playbackId,
+          playbackColor: const Color(0xFF112233),
+          selectionColor: const Color(0xFF445566),
+          pressColor: const Color(0xFF000000),
+          hoverColor: const Color(0xFF000000),
+          errorColor: const Color(0xFF000000),
+          warningColor: const Color(0xFF000000),
+          progressColor: const Color(0xFF000000),
+        );
+    expect(build('a').playbackColor, isNot(build('a').selectionColor));
+    expect(build('a').shouldRepaint(build('a')), isFalse);
+    expect(build('a').shouldRepaint(build('b')), isTrue);
+    expect(build(null).shouldRepaint(build('a')), isTrue);
+  });
+
+  testWidgets('多行轮廓连续无接缝且首末按文字收边', (tester) async {
+    final List<int> samples = (await tester.runAsync(() async {
+      final Path path = SegmentBackgroundPainter.debugShape(const <Rect>[
+        Rect.fromLTRB(10, 0, 200, 20),
+        Rect.fromLTRB(10, 20, 200, 40),
+        Rect.fromLTRB(10, 40, 120, 60),
+      ]);
+      final ui.Image image = await _rasterize(
+        path,
+        const Size(220, 60),
+        const Color(0xFFFFFFFF),
+      );
+      final List<int> result = <int>[
+        await _alphaAt(image, 100, 20), // 行缝：垂直连续
+        await _alphaAt(image, 100, 21),
+        await _alphaAt(image, 8, 30), // 中间行向左扩 3.5
+        await _alphaAt(image, 202, 30), // 中间行向右扩 3.5
+        await _alphaAt(image, 8, 10), // 首行不向左扩
+        await _alphaAt(image, 124, 50), // 末行不向右扩
+        await _alphaAt(image, 100, 0), // 首行顶部 1.5px 内边距
+        await _alphaAt(image, 100, 4),
+      ];
+      image.dispose();
+      return result;
+    }))!;
+    expect(samples[0], greaterThan(0));
+    expect(samples[1], greaterThan(0));
+    expect(samples[2], greaterThan(0));
+    expect(samples[3], greaterThan(0));
+    expect(samples[4], 0);
+    expect(samples[5], 0);
+    expect(samples[6], 0);
+    expect(samples[7], greaterThan(0));
+  });
+
+  testWidgets('单行段两侧都按文字收边', (tester) async {
+    final List<int> samples = (await tester.runAsync(() async {
+      final Path path = SegmentBackgroundPainter.debugShape(
+        const <Rect>[Rect.fromLTRB(10, 0, 120, 20)],
+      );
+      final ui.Image image = await _rasterize(
+        path,
+        const Size(140, 24),
+        const Color(0xFFFFFFFF),
+      );
+      final List<int> result = <int>[
+        await _alphaAt(image, 8, 10),
+        await _alphaAt(image, 122, 10),
+        await _alphaAt(image, 30, 10),
+      ];
+      image.dispose();
+      return result;
+    }))!;
+    expect(samples[0], 0);
+    expect(samples[1], 0);
+    expect(samples[2], greaterThan(0));
+  });
+
+  testWidgets('真实换行段首行取整行宽、末行按文字收边', (tester) async {
+    tester.view.physicalSize = const Size(240, 640);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final controller = FakeReaderController();
+    addTearDown(controller.dispose);
+    const String text = '这是一段足够长的文字用来在窄屏上换行成多行显示以验证背景轮廓';
+    controller.publish(
+      sessionId: 's',
+      segments: <SegmentView>[textSegment(id: 'a', text: text)],
+    );
+    await tester.pumpWidget(_app(controller, reduceMotion: true));
+    await tester.pumpAndSettle();
+    final RenderParagraph paragraph = _paragraph(tester, 'a');
+    final List<Rect> lines = SegmentBackgroundPainter.debugLineRects(
+      paragraph,
+      0,
+      text.length,
+    );
+    expect(lines.length, greaterThanOrEqualTo(2));
+    expect(lines.first.right, closeTo(paragraph.size.width, 0.5));
+    expect(lines.last.left, 0);
+    for (int index = 1; index < lines.length - 1; index++) {
+      expect(lines[index].left, 0);
+      expect(lines[index].right, closeTo(paragraph.size.width, 0.5));
+    }
+  });
+
+  testWidgets('播放只高亮命中的段而不是整条流', (tester) async {
+    final controller = FakeReaderController();
+    addTearDown(controller.dispose);
+    controller.publish(
+      sessionId: 's',
+      segments: <SegmentView>[
+        textSegment(id: 'a', text: 'AAAAA', startMs: 0, endMs: 1000),
+        textSegment(id: 'b', text: 'BBBBB', startMs: 1000, endMs: 2000),
+      ],
+    );
+    await tester.pumpWidget(
+      _app(controller, reduceMotion: true, playbackPositionMs: 1200),
+    );
+    await tester.pumpAndSettle();
+    final SegmentBackgroundPainter painter = _painter(tester, 'a');
+    expect(painter.playbackId, 'b');
+    final RenderParagraph paragraph = _paragraph(tester, 'a');
+    final List<int> samples = (await tester.runAsync(() async {
+      final ui.PictureRecorder recorder = ui.PictureRecorder();
+      final Canvas canvas = Canvas(recorder);
+      painter.paint(canvas, paragraph.size);
+      final ui.Image image = await recorder.endRecording().toImage(
+        paragraph.size.width.ceil(),
+        paragraph.size.height.ceil(),
+      );
+      final Offset b = _boxCenter(paragraph, painter.flow.starts['b']!, 5);
+      final Offset a = _boxCenter(paragraph, 0, 5);
+      final List<int> result = <int>[
+        await _alphaAt(image, b.dx.floor(), b.dy.floor()),
+        await _alphaAt(image, a.dx.floor(), a.dy.floor()),
+      ];
+      image.dispose();
+      return result;
+    }))!;
+    expect(samples[0], greaterThan(0));
+    expect(samples[1], 0);
   });
 
   testWidgets('播放态收起选段胶囊，重选时位于倍速胶囊下方且不出回到最新', (tester) async {

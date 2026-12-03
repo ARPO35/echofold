@@ -2,7 +2,7 @@ import 'dart:math' as math;
 import 'dart:ui';
 
 import 'package:echofold_app/app/app_contract.dart';
-import 'package:echofold_app/ui/recording/amplitude_curve.dart';
+import 'package:echofold_app/ui/waveform/waveform_envelope.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 AmplitudePoint _point(int timeMs, double rms, {double peak = 0}) =>

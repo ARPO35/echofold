@@ -9,7 +9,7 @@ import 'package:flutter/scheduler.dart';
 
 import '../../app/app_contract.dart';
 import '../motion/echo_motion.dart';
-import 'amplitude_curve.dart';
+import '../waveform/waveform_envelope.dart';
 
 /// 顶部实时振幅曲线。
 class AmplitudeStrip extends StatefulWidget {
@@ -266,19 +266,8 @@ final class _AmplitudePainter extends CustomPainter {
     required this.color,
     required this.emphasis,
     required Size size,
-  }) : baseline = (Paint()..strokeWidth = 1),
-       envelope = (Paint()..style = PaintingStyle.fill),
-       super(repaint: Listenable.merge(<Listenable>[cursor, emphasis])) {
-    // Shader 只在尺寸或样式变化时创建；采样平移不会带动屏幕两侧的渐隐。
-    final Shader shader = LinearGradient(
-      colors: <Color>[
-        color.withValues(alpha: 0), color, color, color.withValues(alpha: 0),
-      ],
-      stops: const <double>[0, 0.22, 0.78, 1],
-    ).createShader(Offset.zero & size);
-    baseline.shader = shader;
-    envelope.shader = shader;
-  }
+  }) : _envelope = WaveformEnvelopePainter(color: color, size: size),
+       super(repaint: Listenable.merge(<Listenable>[cursor, emphasis]));
 
   final Path path;
   final ValueListenable<double> cursor;
@@ -286,27 +275,21 @@ final class _AmplitudePainter extends CustomPainter {
   final int windowMs;
   final Color color;
   final Animation<double> emphasis;
-  final Paint baseline;
-  final Paint envelope;
+  final WaveformEnvelopePainter _envelope;
 
   @override
   void paint(Canvas canvas, Size size) {
-    final double mid = size.height / 2;
-    baseline.color = color.withValues(alpha: emphasis.value * 0.16);
-    envelope.color = color.withValues(alpha: emphasis.value);
-    canvas.drawLine(Offset(0, mid), Offset(size.width, mid), baseline);
-    if (firstCapturedMs == null) return;
-
-    final double pixelsPerMs = size.width / windowMs.clamp(1, 1 << 31);
-    final double translation =
-        size.width - (cursor.value - firstCapturedMs!) * pixelsPerMs;
-    canvas.save();
-    canvas.translate(translation, 0);
-    canvas.clipPath(path);
-    // clipPath 已固定裁切区域；恢复画布坐标后绘制，渐变与游标完全解耦。
-    canvas.translate(-translation, 0);
-    canvas.drawRect(Offset.zero & size, envelope);
-    canvas.restore();
+    final int safeWindow = windowMs < 1 ? 1 : windowMs;
+    _envelope.paint(
+      canvas,
+      size,
+      path: path,
+      originMs: (firstCapturedMs ?? 0).toDouble(),
+      anchorX: size.width,
+      positionMs: cursor.value,
+      pixelsPerMs: size.width / safeWindow,
+      opacity: emphasis.value,
+    );
   }
 
   @override

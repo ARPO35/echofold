@@ -10,6 +10,7 @@ import 'package:flutter/semantics.dart' show CustomSemanticsAction;
 import '../../app/app_contract.dart';
 import '../../domain/models.dart';
 import '../../playback/playback_controller.dart';
+import '../floating_capsule_metrics.dart';
 import '../motion/echo_motion.dart';
 import '../motion/echo_press.dart';
 import '../playback/playback_waveform.dart';
@@ -62,6 +63,10 @@ class _RecordingPageState extends State<RecordingPage>
   int _destination = 1;
   final Set<int> _visiblePages = <int>{1};
   String? _shownNotice;
+
+  /// 阅读区选段（常用）胶囊是否可见；由阅读组件帧末真实可见性回调驱动，
+  /// 播放倍速胶囊据此上移或落回同一底线。
+  bool _commonCapsuleVisible = false;
   late final ValueNotifier<RecordingUiState> _fallbackRecording;
   AppSettings? _fallbackSettings;
 
@@ -378,16 +383,22 @@ class _RecordingPageState extends State<RecordingPage>
     );
   }
 
-  /// 转写区挂载点：播放模式把绝对采音毫秒位置与 seek 回调透传给阅读组件。
+  /// 阅读区常用胶囊真实可见性：帧末回调，更新倍速胶囊的底部位置。
+  void _onCommonCapsuleVisibilityChanged(bool visible) {
+    if (!mounted || _commonCapsuleVisible == visible) return;
+    setState(() => _commonCapsuleVisible = visible);
+  }
+
+  /// 转写区挂载点：播放模式把绝对采音毫秒位置透传给阅读组件。
   Widget _buildTranscriptSurface() {
     final PlaybackController? playback = _admin?.playback;
-    Widget build({int? positionMs, ValueChanged<int>? onSeek}) => KeyedSubtree(
+    Widget build({int? positionMs}) => KeyedSubtree(
           key: const PageStorageKey<String>('recording-transcript-scroll'),
           child: TranscriptReader(
             controller: _app,
             active: _recordPageActive,
             playbackPositionMs: positionMs,
-            onSeekPlayback: onSeek,
+            onCapsuleVisibilityChanged: _onCommonCapsuleVisibilityChanged,
             onPlaySegment: playback == null
                 ? null
                 : (SegmentView segment) =>
@@ -397,10 +408,8 @@ class _RecordingPageState extends State<RecordingPage>
     if (playback == null) return build();
     return ValueListenableBuilder<PlaybackUi>(
       valueListenable: playback,
-      builder: (BuildContext context, PlaybackUi p, Widget? _) => build(
-        positionMs: p.active ? p.positionMs : null,
-        onSeek: p.active ? (int ms) => unawaited(playback.seek(ms)) : null,
-      ),
+      builder: (BuildContext context, PlaybackUi p, Widget? _) =>
+          build(positionMs: p.active ? p.positionMs : null),
     );
   }
 
@@ -879,14 +888,21 @@ class _RecordingPageState extends State<RecordingPage>
                     ValueListenableBuilder<PlaybackUi>(
                       valueListenable: _admin!.playback!,
                       builder: (BuildContext context, PlaybackUi playback, Widget? _) {
-                        if (_destination != 1) {
-                          return const SizedBox.shrink();
-                        }
-                        final bool show = playback.active;
-                        return Positioned(
+                        // 离开录音页或退出回放时保留挂载，让浮层滑出/淡出而不瞬移；
+                        // 常用胶囊可见时整体抬到其上方，隐藏时缓动沉回同一底线。
+                        final bool show = _destination == 1 && playback.active;
+                        final double bottom =
+                            FloatingCapsuleMetrics.speedCapsuleBottom(
+                          commonCapsuleVisible: _commonCapsuleVisible,
+                        );
+                        return AnimatedPositioned(
                           left: 0,
                           right: 0,
-                          bottom: 72,
+                          bottom: bottom,
+                          duration: motion.reduceMotion
+                              ? Duration.zero
+                              : motion.base,
+                          curve: motion.geometryCurve,
                           child: SafeArea(
                             top: false,
                             child: Center(

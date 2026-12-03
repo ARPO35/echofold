@@ -7,12 +7,13 @@ library;
 
 import 'dart:async';
 import 'dart:math' as math;
-import 'dart:ui' as ui;
 
+import 'package:flutter/gestures.dart' show DragStartBehavior;
 import 'package:flutter/material.dart';
 
 import '../../app/app_contract.dart';
 import '../motion/echo_motion.dart';
+import '../waveform/waveform_envelope.dart';
 
 class PlaybackWaveform extends StatefulWidget {
   const PlaybackWaveform({
@@ -25,9 +26,6 @@ class PlaybackWaveform extends StatefulWidget {
     this.height = 96,
     this.windowMs = defaultWindowMs,
     this.scratchEnabled = true,
-    this.onScrubStart,
-    this.onScrubPreview,
-    this.onScrubEnd,
     this.onScratchStart,
     this.onScratchDeltaMs,
     this.onScratchRate,
@@ -46,9 +44,6 @@ class PlaybackWaveform extends StatefulWidget {
   final double height;
   final int windowMs;
   final bool scratchEnabled;
-  final VoidCallback? onScrubStart;
-  final ValueChanged<int>? onScrubPreview;
-  final ValueChanged<bool>? onScrubEnd;
   final VoidCallback? onScratchStart;
 
   /// 本次事件真实位移（时间轴毫秒，向右/向前为正），与速率同源、只推进一次位置。
@@ -65,16 +60,22 @@ class _PlaybackWaveformState extends State<PlaybackWaveform>
   late final AnimationController _entry;
 
   bool _reduceMotion = false;
-  bool _dragging = false;
-  int? _previewMs;
   double _dragStartX = 0;
-  int _dragStartMs = 0;
 
   bool _scratching = false;
   double _lastScratchDx = 0;
   Duration? _lastScratchStamp;
   double _scratchRate = 0;
+  // 本手势已经上报的累计绝对位移（毫秒，取整）；逐事件取整会累积舍入漂移，
+  // 只发“累计取整之差”可保证长距离拖动仍精确回到 1:1。
+  int _reportedCumulativeMs = 0;
   Timer? _scratchHoldTimer;
+
+  // 固定渐隐画笔按尺寸/配色缓存；位置变化只平移路径，不重建 shader。
+  WaveformEnvelopePainter? _envelope;
+  Size _envelopeSize = Size.zero;
+  Color? _envelopeWaveColor;
+  Color? _envelopeBaselineColor;
 
   @override
   void initState() {
@@ -116,16 +117,8 @@ class _PlaybackWaveformState extends State<PlaybackWaveform>
     }
     if (!widget.active && oldWidget.active) {
       _entry.value = 0;
-      _previewMs = null;
-      _dragging = false;
       _scratchHoldTimer?.cancel();
       _scratching = false;
-    }
-    if (!_dragging &&
-        !_scratching &&
-        _previewMs != null &&
-        widget.positionMs != oldWidget.positionMs) {
-      _previewMs = null;
     }
   }
 
@@ -136,72 +129,54 @@ class _PlaybackWaveformState extends State<PlaybackWaveform>
     super.dispose();
   }
 
-  int get _positionMs => _previewMs ?? widget.positionMs;
-
-  bool get _useScratchCallbacks =>
-      widget.onScratchStart != null ||
-      widget.onScratchDeltaMs != null ||
-      widget.onScratchRate != null ||
-      widget.onScratchEnd != null;
-
-  int _clamp(int value) => value.clamp(0, math.max(widget.durationMs, 0));
+  int get _positionMs => widget.positionMs;
 
   double _pxPerMs(double width) => width / math.max(widget.windowMs, 1);
 
   void _onDragStart(DragStartDetails details) {
     if (!widget.active || widget.durationMs <= 0) return;
     _dragStartX = details.localPosition.dx;
-    // 只要页面接了搓碟回调就始终走同一条手势链；设备无有声能力时由控制器在
-    // 同一链路里静默定位，避免另一套 scrub 映射出现方向/暂停先后差异。
-    if (_useScratchCallbacks) {
-      _scratchHoldTimer?.cancel();
-      setState(() {
-        _scratching = true;
-        _previewMs = null;
-        _lastScratchDx = 0;
-        _lastScratchStamp = null;
-        _scratchRate = 0;
-      });
-      widget.onScratchStart?.call();
-    } else {
-      setState(() {
-        _dragging = true;
-        _previewMs = _positionMs;
-        _dragStartMs = _positionMs;
-      });
-      widget.onScrubStart?.call();
-    }
+    _scratchHoldTimer?.cancel();
+    setState(() {
+      _scratching = true;
+      _lastScratchDx = 0;
+      _lastScratchStamp = null;
+      _scratchRate = 0;
+      _reportedCumulativeMs = 0;
+    });
+    widget.onScratchStart?.call();
   }
 
   void _onDragUpdate(DragUpdateDetails details, double width) {
-    if (_scratching) {
-      final double cumulative = details.localPosition.dx - _dragStartX;
-      final double dx = cumulative - _lastScratchDx;
-      _lastScratchDx = cumulative;
-      int deltaMs = 16;
-      final Duration? stamp = details.sourceTimeStamp;
-      if (stamp != null) {
-        final Duration? previous = _lastScratchStamp;
-        _lastScratchStamp = stamp;
-        if (previous != null) {
-          final int raw = (stamp - previous).inMilliseconds;
-          if (raw > 0 && raw <= 200) deltaMs = raw;
-        }
+    if (!_scratching) return;
+    final double pixelsPerMs = _pxPerMs(width);
+    if (!pixelsPerMs.isFinite || pixelsPerMs <= 0) return;
+    final double cumulative = details.localPosition.dx - _dragStartX;
+    final double dx = cumulative - _lastScratchDx;
+    _lastScratchDx = cumulative;
+    int sampleMs = 16;
+    final Duration? stamp = details.sourceTimeStamp;
+    if (stamp != null) {
+      final Duration? previous = _lastScratchStamp;
+      _lastScratchStamp = stamp;
+      if (previous != null) {
+        final int raw = (stamp - previous).inMilliseconds;
+        if (raw > 0 && raw <= 200) sampleMs = raw;
       }
-      // 手指向右 = 向前播放；位移与倍率同源，但位置只由位移推进一次。
-      final double displacementMs = dx / _pxPerMs(width);
-      widget.onScratchDeltaMs?.call(displacementMs.round());
-      final double raw = displacementMs / deltaMs;
-      _scratchRate = (_scratchRate * 0.55 + raw * 0.45).clamp(-4.0, 4.0);
-      widget.onScratchRate?.call(_scratchRate);
-      _scheduleScratchHold();
-      return;
     }
-    if (!_dragging) return;
-    final double dx = details.localPosition.dx - _dragStartX;
-    final int next = _clamp(_dragStartMs - (dx / _pxPerMs(width)).round());
-    setState(() => _previewMs = next);
-    widget.onScrubPreview?.call(next);
+    // 指针与视口包络同向等距：指尖右移(dx>0)让内容右移 dx，时间轴位置按
+    // -dx/scale 后退、音轨为负速率；左移反之。位置只由累计位移推进一次。
+    // 用“累计取整之差”上报，长距离拖动不会因逐事件取整而漂移。
+    final int roundedCumulativeMs = (-cumulative / pixelsPerMs).round();
+    final int positionDeltaMs = roundedCumulativeMs - _reportedCumulativeMs;
+    _reportedCumulativeMs = roundedCumulativeMs;
+    if (positionDeltaMs != 0) {
+      widget.onScratchDeltaMs?.call(positionDeltaMs);
+    }
+    final double rate = (-dx / pixelsPerMs) / sampleMs;
+    _scratchRate = (_scratchRate * 0.55 + rate * 0.45).clamp(-4.0, 4.0);
+    widget.onScratchRate?.call(_scratchRate);
+    _scheduleScratchHold();
   }
 
   /// 手指停住不再产生拖动事件时，把速率归零，避免沿用上一帧速率持续滑行。
@@ -216,31 +191,39 @@ class _PlaybackWaveformState extends State<PlaybackWaveform>
 
   void _onDragEnd(DragEndDetails details) {
     _scratchHoldTimer?.cancel();
-    if (_scratching) {
-      _scratching = false;
-      widget.onScratchEnd?.call();
-      return;
-    }
-    if (!_dragging) return;
-    final int finalMs = _positionMs;
-    setState(() => _dragging = false);
-    widget.onScrubEnd?.call(false);
-    // 等外部位置流追上后再清预览，避免一帧跳回旧位置。
-    Future<void>.microtask(() {
-      if (mounted) setState(() => _previewMs = finalMs);
-    });
+    if (!_scratching) return;
+    _scratching = false;
+    widget.onScratchEnd?.call();
   }
 
   void _onDragCancel() {
     _scratchHoldTimer?.cancel();
-    if (_scratching) {
-      _scratching = false;
-      widget.onScratchEnd?.call();
-      return;
+    if (!_scratching) return;
+    _scratching = false;
+    widget.onScratchEnd?.call();
+  }
+
+  WaveformEnvelopePainter _envelopeFor(Size size, ColorScheme colors) {
+    final Color waveColor = colors.onSurface;
+    final Color baselineColor = colors.outlineVariant;
+    final WaveformEnvelopePainter? current = _envelope;
+    if (current == null ||
+        _envelopeSize != size ||
+        _envelopeWaveColor != waveColor ||
+        _envelopeBaselineColor != baselineColor) {
+      final WaveformEnvelopePainter next = WaveformEnvelopePainter(
+        color: waveColor,
+        size: size,
+        baselineColor: baselineColor,
+        baselineAlpha: 0.4,
+      );
+      _envelope = next;
+      _envelopeSize = size;
+      _envelopeWaveColor = waveColor;
+      _envelopeBaselineColor = baselineColor;
+      return next;
     }
-    if (!_dragging) return;
-    setState(() => _dragging = false);
-    widget.onScrubEnd?.call(false);
+    return current;
   }
 
   @override
@@ -259,8 +242,11 @@ class _PlaybackWaveformState extends State<PlaybackWaveform>
         child: LayoutBuilder(
           builder: (BuildContext context, BoxConstraints constraints) {
             final double width = constraints.maxWidth;
+            final Size size = Size(width, height);
+            final WaveformEnvelopePainter envelope = _envelopeFor(size, colors);
             return GestureDetector(
               behavior: HitTestBehavior.opaque,
+              dragStartBehavior: DragStartBehavior.down,
               onHorizontalDragStart: _onDragStart,
               onHorizontalDragUpdate: (DragUpdateDetails details) =>
                   _onDragUpdate(details, width),
@@ -272,7 +258,7 @@ class _PlaybackWaveformState extends State<PlaybackWaveform>
                   final double t = _entry.value.clamp(0.0, 1.0);
                   final double playheadX = width * (0.5 - 0.5 * (1 - t));
                   return CustomPaint(
-                    size: Size(width, height),
+                    size: size,
                     painter: _PlaybackWavePainter(
                       points: widget.amplitudes,
                       positionMs: _positionMs,
@@ -280,9 +266,8 @@ class _PlaybackWaveformState extends State<PlaybackWaveform>
                       playheadX: playheadX,
                       active: widget.active,
                       playing: widget.playing,
-                      waveformColor: colors.onSurface,
                       playheadColor: colors.primary,
-                      baselineColor: colors.outlineVariant,
+                      envelope: envelope,
                     ),
                   );
                 },
@@ -310,9 +295,8 @@ class _PlaybackWavePainter extends CustomPainter {
     required this.playheadX,
     required this.active,
     required this.playing,
-    required this.waveformColor,
     required this.playheadColor,
-    required this.baselineColor,
+    required this.envelope,
   });
 
   final List<AmplitudePoint> points;
@@ -321,23 +305,20 @@ class _PlaybackWavePainter extends CustomPainter {
   final double playheadX;
   final bool active;
   final bool playing;
-  final Color waveformColor;
   final Color playheadColor;
-  final Color baselineColor;
+  final WaveformEnvelopePainter envelope;
+
+  /// 相邻样本间隔超过它即视为真实音频缺口，断开包络。
+  ///
+  /// 原生波形按约 40ms 分桶解码；4 个桶的容差既能跨越块内正常抖动，也不会把
+  /// 真实缺失的音频段连成实心波形。
+  static const int _gapBreakMs = 160;
 
   @override
   void paint(Canvas canvas, Size size) {
-    final double baselineY = size.height / 2;
-    // 零点基线：没有样本或样本为零时用户仍能看到时间轴中心。
-    canvas.drawLine(
-      Offset(0, baselineY),
-      Offset(size.width, baselineY),
-      Paint()
-        ..color = baselineColor.withValues(alpha: 0.4)
-        ..strokeWidth = 1,
-    );
-
-    if (points.isNotEmpty && pxPerMs > 0) {
+    Path path = Path();
+    double originMs = positionMs.toDouble();
+    if (points.isNotEmpty && pxPerMs.isFinite && pxPerMs > 0) {
       // 可见区必须以实际绘制坐标求：进入播放时 playheadX 仍从左侧缓动到中央，
       // 若按“位置居中”估算会把真正落在屏幕内的样本裁掉，表现为回放波形空白。
       const double marginMs = 40;
@@ -350,73 +331,30 @@ class _PlaybackWavePainter extends CustomPainter {
         fromMs,
         toMs,
       );
-
-      // 播放器专用视口：绝对坐标为 x = playheadX + (采样毫秒 - 位置毫秒) * px，
-      // 与文本光标/播放位置共用同一会话毫秒轴，不再复用录音视口的路径变换。
-      // 固定列宽把同一列的多个点压成一列并取最大幅值；空白与音频缺口保持空。
-      const double columnWidth = 2.5;
-      final int columnCount = (size.width / columnWidth).ceil() + 1;
-      final double amplitudeHeight = size.height * 0.42;
-      final Paint stroke = Paint()
-        ..style = PaintingStyle.stroke
-        ..strokeCap = StrokeCap.round
-        ..strokeWidth = columnWidth * 0.72
-        ..shader = ui.Gradient.linear(
-          Offset.zero,
-          Offset(size.width, 0),
-          <Color>[
-            waveformColor.withValues(alpha: 0.0),
-            waveformColor.withValues(alpha: 0.92),
-            waveformColor.withValues(alpha: 0.92),
-            waveformColor.withValues(alpha: 0.0),
-          ],
-          <double>[0.0, 0.18, 0.82, 1.0],
-        );
-
-      canvas.save();
-      canvas.clipRect(Offset.zero & size);
-      int column = -1;
-      double peak = 0;
-      double rms = 0;
-
-      void flushColumn() {
-        if (column < 0 || column >= columnCount) return;
-        if (peak <= 0 && rms <= 0) return;
-        final double x = column * columnWidth + columnWidth / 2;
-        // 极轻样本也保留可见线；正高度画实测峰，负高度画实测 RMS。
-        final double up = math.max(peak * amplitudeHeight, 0.8);
-        final double down = math.max(rms * amplitudeHeight, 0.8);
-        canvas.drawLine(
-          Offset(x, baselineY - up),
-          Offset(x, baselineY + down),
-          stroke,
+      if (endIndex > startIndex) {
+        originMs = points[startIndex].capturedEndMs.toDouble();
+        path = buildAmplitudeEnvelope(
+          points,
+          pixelsPerMs: pxPerMs,
+          height: size.height,
+          originMs: originMs.toInt(),
+          startIndex: startIndex,
+          endIndex: endIndex,
+          maxGapMs: _gapBreakMs,
+          minTickPx: 1.2,
         );
       }
-
-      for (int index = startIndex; index < endIndex; index++) {
-        final AmplitudePoint point = points[index];
-        final double x =
-            playheadX + (point.capturedEndMs - positionMs) * pxPerMs;
-        if (x < 0 || x > size.width) continue;
-        final int next = (x / columnWidth).floor();
-        if (next != column) {
-          flushColumn();
-          column = next;
-          peak = 0;
-          rms = 0;
-        }
-        final double pointPeak = point.peak.isFinite
-            ? point.peak.clamp(0.0, 1.0).toDouble()
-            : 0.0;
-        final double pointRms = point.rms.isFinite
-            ? point.rms.clamp(0.0, 1.0).toDouble()
-            : pointPeak;
-        if (pointPeak > peak) peak = pointPeak;
-        if (pointRms > rms) rms = pointRms;
-      }
-      flushColumn();
-      canvas.restore();
     }
+    // 与录音共用双边平滑包络与固定渐隐；只有平移量随播放位置/进入动效变化。
+    envelope.paint(
+      canvas,
+      size,
+      path: path,
+      originMs: originMs,
+      anchorX: playheadX,
+      positionMs: positionMs.toDouble(),
+      pixelsPerMs: pxPerMs,
+    );
 
     if (!active) return;
     final Paint playhead = Paint()
@@ -473,7 +411,6 @@ class _PlaybackWavePainter extends CustomPainter {
       oldDelegate.playheadX != playheadX ||
       oldDelegate.active != active ||
       oldDelegate.playing != playing ||
-      oldDelegate.waveformColor != waveformColor ||
       oldDelegate.playheadColor != playheadColor ||
-      oldDelegate.baselineColor != baselineColor;
+      oldDelegate.envelope != envelope;
 }

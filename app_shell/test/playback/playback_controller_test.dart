@@ -190,6 +190,9 @@ final class _FakeScratch implements ScratchAudioPort {
 
   /// 只作用于下一次 start；测试可在第二次拖动前替换。
   Completer<ScratchSession>? gate;
+
+  /// 只作用于下一次 release；用于验证 TapeStop 结果迟到不覆盖新手势。
+  Completer<int>? releaseGate;
   ScratchException? startError;
   bool positionUnavailable = false;
   final List<List<ScratchSegment>> startedSegments = <List<ScratchSegment>>[];
@@ -278,9 +281,15 @@ final class _FakeScratch implements ScratchAudioPort {
     if (_activeGesture != gestureId) return currentPosition;
     releaseCalls += 1;
     releaseTapeStopMs = tapeStopMs;
-    currentPosition = releaseResult;
-    _activeGesture = null;
-    return releaseResult;
+    final Completer<int>? pending = releaseGate;
+    releaseGate = null;
+    final int result = pending != null ? await pending.future : releaseResult;
+    // 只为仍属本手势的会话写回；旧手势的迟到结果不得改动已接管的新手势。
+    if (_activeGesture == gestureId) {
+      currentPosition = result;
+      _activeGesture = null;
+    }
+    return result;
   }
 
   @override
@@ -412,7 +421,7 @@ void main() {
       final _FakeSource source = _FakeSource(<String, PlaybackPlan>{
         's1': _plan('s1'),
       });
-      final _FakeScratch scratch = _FakeScratch()..releaseResult = 2300;
+      final _FakeScratch scratch = _FakeScratch()..releaseResult = 1800;
       final PlaybackController controller = _controller(
         engine: engine,
         source: source,
@@ -433,8 +442,12 @@ void main() {
       await controller.endScratch();
 
       expect(controller.value.phase, PlaybackPhase.paused);
-      expect(controller.value.positionMs, 2300);
-      expect(engine.seeks.last, 2300);
+      expect(
+        controller.value.positionMs,
+        2500,
+        reason: '暂停落点固定为最后的手指位置，不采用 TapeStop 滞后读头',
+      );
+      expect(engine.seeks.last, 2500);
       expect(scratch.releaseTapeStopMs, 180);
       expect(engine.playCalls, 1, reason: 'TapeStop 结束不得自动恢复普通播放');
     });
@@ -454,12 +467,14 @@ void main() {
 
       await controller.startAt('s1', 2900);
       await controller.beginScratch();
+      controller.updateScratchDisplacement(500);
       await controller.endScratch();
       expect(controller.value.positionMs, 3000, reason: '块尾钳制，不发生本地游标回卷');
 
       scratch.releaseResult = -500;
       await controller.startAt('s1', 2100);
       await controller.beginScratch();
+      controller.updateScratchDisplacement(-500);
       await controller.endScratch();
       expect(
         controller.value.positionMs,
@@ -487,6 +502,7 @@ void main() {
       expect(scratch.startedSegments.single, hasLength(2));
       expect(scratch.startedSegments.single.first.path, '/data/s1-0.m4a');
       expect(scratch.startedSegments.single.last.path, '/data/s1-1.m4a');
+      controller.updateScratchDisplacement(600);
       await controller.endScratch();
       expect(controller.value.positionMs, 1500, reason: '可跨真实相邻块到 1.5 秒');
     });
@@ -515,7 +531,7 @@ void main() {
       expect(engine.seeks.last, 500);
     });
 
-    test('拖动只预览，松手只 seek 一次且保持暂停', () async {
+    test('拖动只移动位置，松手只 seek 一次且保持暂停', () async {
       final _FakeEngine engine = _FakeEngine();
       final _FakeSource source = _FakeSource(<String, PlaybackPlan>{
         's1': _plan('s1'),
@@ -530,13 +546,14 @@ void main() {
       await controller.startAt('s1', 2500);
       await controller.play();
       final int seeksBefore = engine.seeks.length;
-      await controller.beginScrub();
-      controller.previewSeek(100);
-      controller.previewSeek(200);
+      await controller.beginScratch();
+      controller.updateScratchDisplacement(-300);
+      controller.updateScratchDisplacement(-200);
       expect(engine.seeks.length, seeksBefore, reason: '拖动过程不得频繁 seek');
-      await controller.endScrub();
+      expect(controller.value.positionMs, 2000);
+      await controller.endScratch();
       expect(engine.seeks.length, seeksBefore + 1);
-      expect(engine.seeks.last, 200);
+      expect(engine.seeks.last, 2000);
       expect(controller.value.phase, PlaybackPhase.paused);
       expect(engine.playCalls, 1, reason: '松手默认不恢复播放');
     });
@@ -833,6 +850,69 @@ void main() {
       expect(controller.value.positionMs, 2500, reason: '块切换的本地 0 不能撞回会话起点');
       engine.emitPosition(2600);
       expect(controller.value.positionMs, 2600);
+    });
+
+    test('手势进行中原生读头漂移不改写画面位置', () async {
+      final _FakeEngine engine = _FakeEngine();
+      final _FakeSource source = _FakeSource(<String, PlaybackPlan>{
+        's1': _contiguousPlan('s1'),
+      });
+      final _FakeScratch scratch = _FakeScratch();
+      final PlaybackController controller = _controller(
+        engine: engine,
+        source: source,
+        scratch: scratch,
+      );
+      addTearDown(controller.dispose);
+
+      await controller.startAt('s1', 1000);
+      await controller.beginScratch();
+      // 手指已把位置推进到 1000；后台读头此刻却停在一个不同值。
+      controller.updateScratchDisplacement(-300);
+      expect(controller.value.positionMs, 700);
+      scratch.currentPosition = 1900;
+      // 超过轮询周期，读头即使漂移也不得回写 _positionMs。
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+      expect(
+        controller.value.positionMs,
+        700,
+        reason: '手势进行中画面位置只来自手指，原生读头不得争夺位置',
+      );
+      await controller.endScratch();
+    });
+
+    test('旧手势 TapeStop 迟到结果不覆盖已开始的新手势', () async {
+      final _FakeEngine engine = _FakeEngine();
+      final _FakeSource source = _FakeSource(<String, PlaybackPlan>{
+        's1': _contiguousPlan('s1'),
+      });
+      final Completer<int> releaseGate = Completer<int>();
+      final _FakeScratch scratch = _FakeScratch()..releaseGate = releaseGate;
+      final PlaybackController controller = _controller(
+        engine: engine,
+        source: source,
+        scratch: scratch,
+      );
+      addTearDown(controller.dispose);
+
+      await controller.startAt('s1', 1000);
+      await controller.beginScratch();
+      // 旧手势松手，但 TapeStop 结果尚未返回。
+      final Future<void> ending = controller.endScratch();
+      await Future<void>.delayed(Duration.zero);
+      // 新手势已接手并被推进到 1200。
+      await controller.beginScratch();
+      controller.updateScratchDisplacement(200);
+      expect(controller.value.positionMs, 1200);
+      // 旧 TapeStop 现在返回一个陈旧落点。
+      releaseGate.complete(500);
+      await ending;
+      expect(
+        controller.value.positionMs,
+        1200,
+        reason: '旧手势的迟到结果不得把新手势位置拉回',
+      );
+      expect(controller.value.phase, PlaybackPhase.scratching);
     });
   });
 }

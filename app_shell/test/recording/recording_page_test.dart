@@ -17,6 +17,7 @@ import 'package:echofold_app/ui/recording/recording_app_controller.dart';
 import 'package:echofold_app/ui/recording/recording_controller.dart';
 import 'package:echofold_app/ui/recording/recording_page.dart';
 import 'package:echofold_app/ui/recording/playback_speed_capsule.dart';
+import 'package:echofold_app/ui/floating_capsule_metrics.dart';
 import 'package:echofold_app/ui/recording/session_list.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -1016,6 +1017,28 @@ void main() {
       final Rect rect = tester.getRect(find.byType(PlaybackSpeedCapsule));
       expect(rect.left, greaterThanOrEqualTo(0));
       expect(rect.right, lessThanOrEqualTo(320));
+    });
+
+    testWidgets('倍速胶囊与阅读区共用同一底部胶囊高度', (WidgetTester tester) async {
+      await tester.pumpWidget(const _SpeedCapsuleHost(initialSpeed: 1));
+      await tester.pumpAndSettle();
+      expect(
+        tester.getSize(find.byType(PlaybackSpeedCapsule)).height,
+        closeTo(FloatingCapsuleMetrics.height, 0.5),
+      );
+    });
+
+    test('倍速胶囊在常用胶囊可见时抬高一个胶囊高度加间距', () {
+      expect(
+        FloatingCapsuleMetrics.speedCapsuleBottom(commonCapsuleVisible: false),
+        FloatingCapsuleMetrics.bottomInset,
+      );
+      expect(
+        FloatingCapsuleMetrics.speedCapsuleBottom(commonCapsuleVisible: true),
+        FloatingCapsuleMetrics.bottomInset +
+            FloatingCapsuleMetrics.height +
+            FloatingCapsuleMetrics.stackGap,
+      );
     });
   });
 

@@ -12,6 +12,7 @@ import 'package:flutter/material.dart';
 
 import '../../data/echo_database.dart';
 import '../diagnostics/frame_timing_monitor.dart';
+import '../motion/echo_motion.dart';
 
 /// 设置页与性能叠图共享的可持久化 UI 偏好。
 final class AppSettings extends ChangeNotifier {
@@ -144,9 +145,12 @@ final class AppSettings extends ChangeNotifier {
   }
 }
 
-/// 性能叠图：总开关关闭时完全不占位；开启时在页面右上角显示更大的半透明图。
+/// 性能叠图：总开关关闭后不参与布局；开启时在页面右上角显示半透明图。
 ///
-/// 直接放在页面 Stack 里；返回 [Positioned] 或空，不参与其余布局。
+/// 直接放在页面 Stack 里。进、退都用 [AnimatedSwitcher] 做淡入淡出并附带小幅
+/// 垂直位移，曲线与时长取 [EchoMotion]；减少动态效果时不做过渡、立即切换。
+/// 悬浮层始终 [IgnorePointer] 点击穿透，退出开始即屏蔽语义；淡出结束由
+/// [AnimatedSwitcher] 释放 [FrameTimingChart]，动画期间不残留可命中组件。
 class PerformanceChartOverlay extends StatelessWidget {
   const PerformanceChartOverlay({
     super.key,
@@ -159,16 +163,64 @@ class PerformanceChartOverlay extends StatelessWidget {
   final double top;
   final double right;
 
+  static const Key _chartKey = ValueKey<String>('performance-chart');
+  static const Key _hiddenKey = ValueKey<String>('performance-chart-hidden');
+
   @override
   Widget build(BuildContext context) {
+    final EchoMotion motion = EchoMotion.of(context);
     return ListenableBuilder(
       listenable: settings,
       builder: (BuildContext context, Widget? _) {
-        if (!settings.performanceEnabled) return const SizedBox.shrink();
+        final bool enabled = settings.performanceEnabled;
+        final Widget chart = FrameTimingChart(
+          key: _chartKey,
+          monitor: settings.performance,
+        );
+        final Widget child = enabled ? chart : const SizedBox.shrink(key: _hiddenKey);
+        // 减少动态效果：直接换子节点，不保留任何过渡帧。
+        final Widget content = motion.reduceMotion
+            ? child
+            : AnimatedSwitcher(
+                duration: motion.fade,
+                reverseDuration: motion.fade,
+                switchInCurve: motion.fadeCurve,
+                switchOutCurve: motion.fadeCurve,
+                // 默认 Stack 会裁剪位移出的部分，这里不裁剪以免淡出时削顶。
+                layoutBuilder: (Widget? currentChild, List<Widget> previousChildren) =>
+                    Stack(
+                      clipBehavior: Clip.none,
+                      alignment: Alignment.center,
+                      children: <Widget>[
+                        ...previousChildren,
+                        if (currentChild case final Widget child) child,
+                      ],
+                    ),
+                transitionBuilder:
+                    (Widget child, Animation<double> animation) => FadeTransition(
+                  opacity: animation,
+                  child: AnimatedBuilder(
+                    animation: animation,
+                    builder: (BuildContext context, Widget? inner) => Transform.translate(
+                      offset: Offset(0, -motion.titleShift * (1 - animation.value)),
+                      child: inner,
+                    ),
+                    child: child,
+                  ),
+                ),
+                child: child,
+              );
         return Positioned(
           top: top,
           right: right,
-          child: FrameTimingChart(monitor: settings.performance),
+          // 悬浮层始终让出点击，动画各阶段都不挡下层按钮。
+          child: IgnorePointer(
+            child: ExcludeSemantics(
+              // 退出开始即屏蔽语义；不再等待淡出结束。
+              excluding: !enabled,
+              child: content,
+            ),
+          ),
         );
       },
     );

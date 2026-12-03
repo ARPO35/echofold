@@ -222,8 +222,9 @@ void main() {
     expect(find.text('42.0%'), findsOneWidget);
 
     await settings.setPerformanceEnabled(false);
-    await tester.pump();
-    expect(find.byKey(const Key('frame-timing-chart')), findsNothing);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('frame-timing-chart')), findsNothing,
+        reason: '淡出结束释放折线图，总开关关闭后不占位');
   });
 
   testWidgets('性能卡片区域穿透：开启与关闭时下方重叠按钮都可点击', (WidgetTester tester) async {
@@ -275,14 +276,54 @@ void main() {
     await tester.pump();
     expect(taps, 1, reason: '卡片已有 IgnorePointer，点击应穿透到下方按钮');
 
-    // 关闭：卡片不占位，同样位置仍可点击。
+    // 关闭：淡出过程中仍然挂载但必须保持穿透，结束后释放折线图。
     await settings.setPerformanceEnabled(false);
-    await tester.pump();
-    expect(find.byKey(const Key('frame-timing-chart')), findsNothing);
+    await tester.pump(const Duration(milliseconds: 70));
+    expect(find.byKey(const Key('frame-timing-chart')), findsOneWidget,
+        reason: '退出动画未结束，折线图仍在树上');
     await tester.tapAt(chartRect.center);
     await tester.pump();
-    expect(taps, 2);
+    expect(taps, 2, reason: '淡出动画期间点击仍穿透到下方按钮');
+
     await tester.pumpAndSettle();
+    expect(find.byKey(const Key('frame-timing-chart')), findsNothing,
+        reason: '退出完成释放折线图');
+    await tester.tapAt(chartRect.center);
+    await tester.pump();
+    expect(taps, 3);
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('减少动态效果时叠图立即切换，不排退出动画', (WidgetTester tester) async {
+    final AppSettings settings = AppSettings(
+      null,
+      performance: FrameTimingMonitor(source: _FakeSource()),
+    );
+    addTearDown(settings.dispose);
+    await settings.load();
+
+    await tester.pumpWidget(MaterialApp(
+      builder: (BuildContext context, Widget? child) => MediaQuery(
+        data: MediaQuery.of(context).copyWith(disableAnimations: true),
+        child: child!,
+      ),
+      home: Scaffold(
+        body: Stack(
+          children: <Widget>[PerformanceChartOverlay(settings: settings)],
+        ),
+      ),
+    ));
+    await tester.pump();
+
+    await settings.setPerformanceEnabled(true);
+    await tester.pump();
+    expect(find.byKey(const Key('frame-timing-chart')), findsOneWidget);
+
+    await settings.setPerformanceEnabled(false);
+    await tester.pump();
+    expect(find.byKey(const Key('frame-timing-chart')), findsNothing,
+        reason: '减少动态效果不保留淡出帧');
+    expect(tester.binding.transientCallbackCount, 0);
   });
 }
 

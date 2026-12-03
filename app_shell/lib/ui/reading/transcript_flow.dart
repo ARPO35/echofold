@@ -50,6 +50,22 @@ final class TranscriptFlow {
     }
     return id;
   }
+
+  /// 旧流文字中仍属于 [retainedIds] 的首段连续前缀。
+  ///
+  /// 分流规则变化（折叠边界、层级切换、合并/拆分）时，原流的部分段可能移出
+  /// 本流；过渡快照只能覆盖仍留在本流的连续前缀，否则会把已经独立成新流的
+  /// 正文重复画一遍。没有共享前缀时返回 null。
+  String? textForRetainedPrefix(Set<String> retainedIds) {
+    int end = 0;
+    for (final contract.SegmentView segment in segments) {
+      if (!retainedIds.contains(segment.segment.id)) {
+        break;
+      }
+      end = starts[segment.segment.id]! + segment.visibleText.length;
+    }
+    return end <= 0 ? null : text.substring(0, end);
+  }
 }
 
 /// 未恢复识别的 GAP 段：单独居中一行，不并入正文。

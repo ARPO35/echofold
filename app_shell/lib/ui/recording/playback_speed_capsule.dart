@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../floating_capsule_metrics.dart';
 import '../motion/echo_motion.dart';
 
 /// 底部播放倍速胶囊：4 个 48px 槽位共用一个滑动圆点标记，右末为退出按钮。
@@ -28,7 +29,7 @@ class PlaybackSpeedCapsule extends StatelessWidget {
 
   final List<double> speeds;
 
-  static const double _slot = 48;
+  static const double _slot = FloatingCapsuleMetrics.controlSize;
   static const double _marker = 40;
 
   int get _selectedIndex {
@@ -61,7 +62,10 @@ class PlaybackSpeedCapsule extends StatelessWidget {
       borderRadius: BorderRadius.circular(999),
       clipBehavior: Clip.antiAlias,
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 4),
+        padding: const EdgeInsets.symmetric(
+          horizontal: 4,
+          vertical: FloatingCapsuleMetrics.verticalPadding,
+        ),
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: <Widget>[

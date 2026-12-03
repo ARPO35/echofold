@@ -43,10 +43,30 @@ class _SpringFoldState extends State<SpringFold> with SingleTickerProviderStateM
   /// 当前用于布局的高度；为空表示尚未测量，先按自然高度显示。
   double? _height;
 
+  /// 当前是否允许 ticker 推进；隐藏页（[TickerMode] 关闭）时直接落位。
+  bool _tickerEnabled = true;
+
   @override
   void initState() {
     super.initState();
     _controller.addListener(_handleTick);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final bool enabled = TickerMode.valuesOf(context).enabled;
+    final bool wasEnabled = _tickerEnabled;
+    _tickerEnabled = enabled;
+    if (!enabled && wasEnabled) {
+      // 页面被隐藏：立即落位到最新自然高度，切回可见时不补播弹簧。
+      final double? target = _measured;
+      if (target != null) {
+        _controller.stop();
+        _controller.value = target;
+        _height = target;
+      }
+    }
   }
 
   @override
@@ -93,13 +113,18 @@ class _SpringFoldState extends State<SpringFold> with SingleTickerProviderStateM
     _animateTo(measured);
   }
 
+  void _settle(double target) {
+    _controller.stop();
+    _controller.value = target;
+    if (_height != target) {
+      setState(() => _height = target);
+    }
+  }
+
   void _animateTo(double target) {
-    if (widget.motion.reduceMotion) {
-      _controller.stop();
-      _controller.value = target;
-      if (_height != target) {
-        setState(() => _height = target);
-      }
+    // 减少动态效果或离开页面直接落位，不排队弹簧，避免切回可见时补播。
+    if (widget.motion.reduceMotion || !_tickerEnabled) {
+      _settle(target);
       return;
     }
     final double current = _height ?? target;

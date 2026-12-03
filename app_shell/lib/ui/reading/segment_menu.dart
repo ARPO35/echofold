@@ -1,11 +1,15 @@
 /// 段菜单。
 ///
-/// 常用胶囊只放复制/编辑/播放；“更多”才用本下方抽屉，且只列其余功能（展开、
-/// 收起、重新识别、原始证据）。GAP 段没有“编辑”。内容可滚动，短屏或大字号下
-/// 不会溢出。
+/// 常用胶囊只放复制/编辑/播放；“更多”才用本下方抽屉，且只列其余功能。GAP 段
+/// 没有“编辑”。顶部一行小字显示等级、处理状态、字数和绝对采音区间；原始证据
+/// 与展开类入口只在段已位于 L0 之上时出现，避免没有意义的操作。内容可滚动，
+/// 短屏或大字号下不会溢出。复用 Material 底部抽屉的既有过渡，系统减少动态效果
+/// 时直接显示。
 library;
 
 import 'package:flutter/material.dart';
+
+import '../motion/echo_motion.dart';
 
 /// 段菜单可执行的动作。
 enum SegmentMenuAction {
@@ -19,23 +23,33 @@ enum SegmentMenuAction {
   evidence,
 }
 
+/// 底部抽屉沿用 Material 既有过渡；系统减少动态效果时直接显示。
+AnimationStyle? segmentMenuSheetAnimationStyle(EchoMotion motion) =>
+    motion.reduceMotion ? AnimationStyle.noAnimation : null;
+
 /// 打开段菜单；取消时返回空。
 ///
+/// [headerLabel] 是顶部小字（等级/状态/字数/时间）。
 /// [showCommonActions] 为 false 时只列“其他功能”，供胶囊“更多”复用。
+/// [showEvidence] 为 false 时不列“原始证据”（段本身即 L0 时无意义）。
 Future<SegmentMenuAction?> showSegmentMenu(
   BuildContext context, {
   required bool isGap,
   required String copyLabel,
   required bool recordingActive,
+  required String headerLabel,
   bool showCommonActions = true,
   bool canExpand = false,
   bool canCollapse = false,
   bool canRetryProcessing = false,
+  bool showEvidence = true,
 }) {
+  final EchoMotion motion = EchoMotion.of(context);
   return showModalBottomSheet<SegmentMenuAction>(
     context: context,
     useSafeArea: true,
     showDragHandle: true,
+    sheetAnimationStyle: segmentMenuSheetAnimationStyle(motion),
     builder: (BuildContext context) {
       return SafeArea(
         top: false,
@@ -43,6 +57,7 @@ Future<SegmentMenuAction?> showSegmentMenu(
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: <Widget>[
+              SegmentMenuHeader(label: headerLabel),
               if (showCommonActions && !isGap)
                 ListTile(
                   key: const ValueKey<String>('segment-menu-edit'),
@@ -105,14 +120,15 @@ Future<SegmentMenuAction?> showSegmentMenu(
                 onTap: () =>
                     Navigator.of(context).pop(SegmentMenuAction.rerecognize),
               ),
-              ListTile(
-                key: const ValueKey<String>('segment-menu-evidence'),
-                leading: const Icon(Icons.article_outlined),
-                title: const Text('查看原始证据'),
-                subtitle: const Text('不可变 L0 识别文字'),
-                onTap: () =>
-                    Navigator.of(context).pop(SegmentMenuAction.evidence),
-              ),
+              if (showEvidence)
+                ListTile(
+                  key: const ValueKey<String>('segment-menu-evidence'),
+                  leading: const Icon(Icons.article_outlined),
+                  title: const Text('查看原始证据'),
+                  subtitle: const Text('不可变 L0 识别文字'),
+                  onTap: () =>
+                      Navigator.of(context).pop(SegmentMenuAction.evidence),
+                ),
               const SizedBox(height: 8),
             ],
           ),
@@ -120,4 +136,27 @@ Future<SegmentMenuAction?> showSegmentMenu(
       );
     },
   );
+}
+
+/// 段菜单顶部的一行小字：等级 / 状态 / 字数 / 时间。
+
+  final String label;
+
+  @override
+  Widget build(BuildContext context) {
+    final ThemeData theme = Theme.of(context);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+      child: Align(
+        alignment: AlignmentDirectional.centerStart,
+        child: Text(
+          label,
+          key: const ValueKey<String>('segment-menu-header'),
+          style: theme.textTheme.bodySmall?.copyWith(
+            color: theme.colorScheme.onSurfaceVariant,
+          ),
+        ),
+      ),
+    );
+  }
 }

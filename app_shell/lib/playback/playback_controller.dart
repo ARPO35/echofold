@@ -25,7 +25,6 @@ enum PlaybackPhase {
   ready,
   playing,
   paused,
-  scrubbing,
   scratching,
   ended,
   failed,
@@ -376,10 +375,7 @@ final class PlaybackController extends ValueNotifier<PlaybackUi> {
   }
 
   Future<void> pause() async {
-    if (_phase == PlaybackPhase.scratching ||
-        _phase == PlaybackPhase.scrubbing) {
-      return;
-    }
+    if (_phase == PlaybackPhase.scratching) return;
     await _engine.pause();
     if (_phase == PlaybackPhase.playing) {
       _phase = PlaybackPhase.paused;
@@ -413,46 +409,6 @@ final class PlaybackController extends ValueNotifier<PlaybackUi> {
     _speed = clamped;
     _emit();
     await _engine.setSpeed(clamped);
-  }
-
-  // ---- 波形拖动（暂停 + 松手只 seek 一次） ----
-
-  Future<void> beginScrub() async {
-    if (_timeline == null ||
-        _phase == PlaybackPhase.loading ||
-        _phase == PlaybackPhase.failed) {
-      return;
-    }
-    if (_phase == PlaybackPhase.scratching) return;
-    await _engine.pause();
-    _phase = PlaybackPhase.scrubbing;
-    _emit();
-  }
-
-  void previewSeek(int positionMs) {
-    if (_phase != PlaybackPhase.scrubbing) return;
-    final PlaybackTimeline? timeline = _timeline;
-    if (timeline == null) return;
-    _positionMs = timeline.clampSeekMs(positionMs);
-    _emit();
-    unawaited(ensureWaveform());
-  }
-
-  Future<void> endScrub({bool resume = false}) async {
-    if (_phase != PlaybackPhase.scrubbing) return;
-    final PlaybackTimeline? timeline = _timeline;
-    if (timeline == null) {
-      _phase = PlaybackPhase.idle;
-      _emit();
-      return;
-    }
-    final int target = timeline.clampSeekMs(_positionMs);
-    _positionMs = target;
-    _phase = PlaybackPhase.paused;
-    _emit();
-    unawaited(ensureWaveform());
-    await _engine.seekToSessionMs(target);
-    if (resume) await play();
   }
 
   // ---- DJ 搓碟 ----
@@ -609,19 +565,20 @@ final class PlaybackController extends ValueNotifier<PlaybackUi> {
           _emit();
           return;
         }
-        _positionMs = actual.clamp(_scratchWindowStartMs, _scratchWindowEndMs);
-        _emit();
-        unawaited(ensureWaveform());
+        // 手势进行中，画面位置只来自手指累计位移；原生读头仅用于探测音轨健康，
+        // 绝不回写 _positionMs，避免后台读头与手势争夺位置造成逐帧抖动。
+
       } catch (_) {
         // 单次轮询失败保留目标映射；下一次继续校正。
       }
     });
   }
 
-  /// 手势位移（时间轴毫秒，向右/向前为正）；一次事件只推进一次绝对位置。
+  /// 手势位移（时间轴毫秒，正向推进为正值）；一次事件只推进一次绝对位置。
   ///
-  /// 与 [updateScratchRate] 分离：速率只驱动原生音高，位置不再按速率二次积分，
-  /// 因此单事件短拖也能立即落在真实拖动目标，而不是因首个时间差为 0 留在起手处。
+  /// 画面采用“内容跟随手指”的直接操作：指尖右移会让包络右移，对应位置后退，
+  /// 因此波形会在右移时传入负值。速率只驱动原生音高，位置不再按速率二次积分，
+  /// 所以单事件短拖也能立即落到真实拖动目标，而不是因首个时间差为 0 留在起手处。
   void updateScratchDisplacement(int deltaMs) {
     if (_phase != PlaybackPhase.scratching) return;
     if (_scratchToken == 0 || deltaMs == 0) return;
@@ -646,7 +603,7 @@ final class PlaybackController extends ValueNotifier<PlaybackUi> {
     if (token == 0) return;
     final double clamped = rate.isFinite ? rate.clamp(-4.0, 4.0) : 0;
     _scratchLastRate = clamped;
-    _emit();
+    // 速率只驱动原生音高与采样游标；PlaybackUi 不暴露实时速率，无需重建界面。
     // 启动未就绪前只记录最新速率，绝不提前出声；就绪后由 beginScratch 交接。
     if (_scratchReady && !_scratchFallback) {
       unawaited(_setScratchRate(token, clamped));
@@ -667,8 +624,11 @@ final class PlaybackController extends ValueNotifier<PlaybackUi> {
 
   Future<void> endScratch() async {
     if (_phase != PlaybackPhase.scratching) return;
-    final int generation = _generation;
     final int token = _scratchToken;
+    // 松手已在进行时 token 已被清零，但 phase 仍是 scratching；重复松手必须幂等，
+    // 否则会再发一次 release，或多个 TapeStop 争用同一条音轨。
+    if (token == 0) return;
+    final int generation = _generation;
     final bool ready = _scratchReady;
     final bool fallback = _scratchFallback;
     // 立即失效当前手势，任何迟到的 start/release 都不得写入之后的手势。
@@ -676,23 +636,21 @@ final class PlaybackController extends ValueNotifier<PlaybackUi> {
     _scratchReady = false;
     _scratchFallback = false;
     _scratchPoll?.cancel();
+    // 落点固定为手指最后累计的位置。TapeStop 仍可有声收尾，但原生读头会滞后于
+    // 手势目标，其 release 返回值绝不回写波形，避免松手瞬间回跳。
     int finalPosition = _positionMs;
     if (ready && !fallback) {
       try {
-        finalPosition = await _scratch.release(
+        await _scratch.release(
           gestureId: token,
           tapeStopMs: _config.enabled ? _config.tapeStopMs : 0,
           easing: _config.easing,
         );
       } catch (_) {
-        // 原生停止失败时保留拖动估算位置，不静默跳到别处。
+        // 原生停止失败也不影响已确定的手指落点。
       }
       if (_disposed || generation != _generation) return;
       if (token != _scratchLatestToken) return; // 已有更新手势，旧结果不得污染。
-      finalPosition = finalPosition.clamp(
-        _scratchWindowStartMs,
-        _scratchWindowEndMs,
-      );
     } else {
       // 短拖未就绪或后端不可用：静默落到手势目标，不等待、不出声。
       final PlaybackTimeline? timeline = _timeline;
@@ -709,29 +667,6 @@ final class PlaybackController extends ValueNotifier<PlaybackUi> {
     if (token != _scratchLatestToken) return;
     // TapeStop/静默回退结束后只同步普通播放器的暂停位置，绝不自动恢复播放。
     await _engine.seekToSessionMs(_positionMs);
-  }
-
-  Future<void> cancelScratch() async {
-    if (_phase != PlaybackPhase.scratching) return;
-    final int generation = _generation;
-    final int token = _scratchToken;
-    final bool ready = _scratchReady;
-    final bool fallback = _scratchFallback;
-    _scratchToken = 0;
-    _scratchReady = false;
-    _scratchFallback = false;
-    _scratchPoll?.cancel();
-    await _stopScratchToken(token);
-    if (_disposed || generation != _generation) return;
-    if (token != _scratchLatestToken) return;
-    if (ready && !fallback) {
-      _positionMs = _positionMs.clamp(
-        _scratchWindowStartMs,
-        _scratchWindowEndMs,
-      );
-    }
-    _phase = PlaybackPhase.paused;
-    _emit();
   }
 
   /// 只停止指定手势；原生按 token 忽略已被新手势覆盖的迟到停止。
@@ -895,7 +830,6 @@ final class PlaybackController extends ValueNotifier<PlaybackUi> {
   void _onEnginePosition(int positionMs) {
     if (_phase == PlaybackPhase.loading ||
         _phase == PlaybackPhase.idle ||
-        _phase == PlaybackPhase.scrubbing ||
         _phase == PlaybackPhase.scratching) {
       return;
     }
@@ -911,7 +845,6 @@ final class PlaybackController extends ValueNotifier<PlaybackUi> {
 
   void _onEnginePlaying(bool playing) {
     if (_phase == PlaybackPhase.loading ||
-        _phase == PlaybackPhase.scrubbing ||
         _phase == PlaybackPhase.scratching ||
         _phase == PlaybackPhase.failed) {
       return;

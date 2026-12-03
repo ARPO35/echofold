@@ -23,6 +23,36 @@ enum LocalSegmentAction { rerecognize, viewEvidence }
 String segmentCopyLabel(contract.SegmentView segment) =>
     segment.isGap ? 'GAP 缺口（…）' : semanticLayerLabel(segment.visibleLayer);
 
+/// “更多”抽屉里各动作的真实可见性。
+///
+/// L0 是证据本身：没有更深的展开目标，“原始证据”也与可见文字相同，因此不列。
+/// 其余等级按当前真实可操作项给出：折叠过才可展开、手动展开后才可收起、失败才
+/// 可重试；重识别始终可用。
+final class SegmentMenuVisibility {
+  const SegmentMenuVisibility({
+    required this.canExpand,
+    required this.canCollapse,
+    required this.canRetryProcessing,
+    required this.showEvidence,
+  });
+
+  final bool canExpand;
+  final bool canCollapse;
+  final bool canRetryProcessing;
+  final bool showEvidence;
+}
+
+SegmentMenuVisibility segmentMenuVisibility(contract.SegmentView segment) {
+  final bool aboveBase =
+      !segment.isGap && segment.visibleLayer != SemanticLayer.l0;
+  return SegmentMenuVisibility(
+    canExpand: aboveBase && segment.isFolded,
+    canCollapse: aboveBase && segment.isLocked,
+    canRetryProcessing: segment.processingFailed,
+    showEvidence: aboveBase,
+  );
+}
+
 /// 应用级段菜单：编辑、回听、复制与重新识别。
 ///
 /// [showCommonActions] 为 false 时只列“其他功能”，供胶囊“更多”打开原抽屉。
@@ -34,15 +64,20 @@ Future<void> showAppSegmentActions(
 }) async {
   final bool recordingActive =
       controller.recording.state == SessionState.recording;
+  // L0 就是证据本身：展开类入口与“原始证据”没有意义，只保留真实的重识别、
+  // 改名与失败重试等动作。
+  final SegmentMenuVisibility visibility = segmentMenuVisibility(segment);
   final SegmentMenuAction? action = await showSegmentMenu(
     context,
     isGap: segment.isGap,
     copyLabel: segmentCopyLabel(segment),
     recordingActive: recordingActive,
+    headerLabel: segmentMenuHeaderLabel(segment),
     showCommonActions: showCommonActions,
-    canExpand: segment.isFolded,
-    canCollapse: segment.isLocked,
-    canRetryProcessing: segment.processingFailed,
+    canExpand: visibility.canExpand,
+    canCollapse: visibility.canCollapse,
+    canRetryProcessing: visibility.canRetryProcessing,
+    showEvidence: visibility.showEvidence,
   );
   if (action == null || !context.mounted) {
     return;
@@ -133,16 +168,20 @@ Future<void> showLocalSegmentActions(
   required contract.SegmentView segment,
   required contract.LocalTranscriptActions controller,
 }) async {
+  final bool showEvidence = segmentMenuVisibility(segment).showEvidence;
+  final EchoMotion motion = EchoMotion.of(context);
   final LocalSegmentAction? action =
       await showModalBottomSheet<LocalSegmentAction>(
         context: context,
         useSafeArea: true,
         showDragHandle: true,
+        sheetAnimationStyle: segmentMenuSheetAnimationStyle(motion),
         builder: (BuildContext context) => SafeArea(
           top: false,
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: <Widget>[
+              SegmentMenuHeader(label: segmentMenuHeaderLabel(segment)),
               ListTile(
                 key: const ValueKey<String>('segment-menu-local-rerecognize'),
                 leading: const Icon(Icons.autorenew),
@@ -152,13 +191,14 @@ Future<void> showLocalSegmentActions(
                 onTap: () =>
                     Navigator.of(context).pop(LocalSegmentAction.rerecognize),
               ),
-              ListTile(
-                key: const ValueKey<String>('segment-menu-local-evidence'),
-                leading: const Icon(Icons.article_outlined),
-                title: const Text('查看原始证据'),
-                onTap: () =>
-                    Navigator.of(context).pop(LocalSegmentAction.viewEvidence),
-              ),
+              if (showEvidence)
+                ListTile(
+                  key: const ValueKey<String>('segment-menu-local-evidence'),
+                  leading: const Icon(Icons.article_outlined),
+                  title: const Text('查看原始证据'),
+                  onTap: () =>
+                      Navigator.of(context).pop(LocalSegmentAction.viewEvidence),
+                ),
               const SizedBox(height: 8),
             ],
           ),
