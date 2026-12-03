@@ -662,26 +662,55 @@ class _RecordingPageState extends State<RecordingPage>
                             left: 8,
                             right: buttonSize + 12,
                             child: playbackMode
-                                ? PlaybackWaveform(
-                                    key: ValueKey<String>(
-                                        'playback-waveform-${playback.sessionId}'),
-                                    amplitudes: playback.amplitudes,
-                                    positionMs: playback.positionMs,
-                                    durationMs: playback.durationMs,
-                                    active: playback.active,
-                                    playing: playback.playing,
-                                    height: 48,
-                                    scratchEnabled: playback.scratchAvailable,
-                                    onScrubStart: () =>
-                                        unawaited(_playbackNow.beginScrub()),
-                                    onScrubPreview: _playbackNow.previewSeek,
-                                    onScrubEnd: (bool resume) => unawaited(
-                                        _playbackNow.endScrub(resume: resume)),
-                                    onScratchStart: () =>
-                                        unawaited(_playbackNow.beginScratch()),
-                                    onScratchRate: _playbackNow.updateScratchRate,
-                                    onScratchEnd: () =>
-                                        unawaited(_playbackNow.endScratch()),
+                                ? Stack(
+                                    fit: StackFit.passthrough,
+                                    children: <Widget>[
+                                      PlaybackWaveform(
+                                        key: ValueKey<String>(
+                                            'playback-waveform-${playback.sessionId}'),
+                                        amplitudes: playback.amplitudes,
+                                        positionMs: playback.positionMs,
+                                        durationMs: playback.durationMs,
+                                        active: playback.active,
+                                        playing: playback.playing,
+                                        height: 48,
+                                        scratchEnabled: playback.scratchAvailable,
+                                        onScratchStart: () =>
+                                            unawaited(_playbackNow.beginScratch()),
+                                        onScratchRate: _playbackNow.updateScratchRate,
+                                        onScratchDeltaMs:
+                                            _playbackNow.updateScratchDisplacement,
+                                        onScratchEnd: () =>
+                                            unawaited(_playbackNow.endScratch()),
+                                      ),
+                                      // 只有当前视口没有任何真实包络时才提示；缓存里
+                                      // 远处旧点或相邻块成功都不算“有波形”。绝不拿
+                                      // 录音实时振幅冒充历史波形，也不阻塞播放。
+                                      if (!playback.hasWaveformNear(
+                                        playback.positionMs,
+                                        PlaybackWaveform.defaultWindowMs ~/ 2 +
+                                            200,
+                                      ))
+                                        Positioned.fill(
+                                          child: IgnorePointer(
+                                            child: Center(
+                                              child: Text(
+                                                playback.waveformMessage ??
+                                                    (playback.waveformLoading
+                                                        ? '正在加载波形…'
+                                                        : '此处暂无波形'),
+                                                key: const Key(
+                                                    'playback-waveform-status'),
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: text.bodySmall?.copyWith(
+                                                    color:
+                                                        colors.onSurfaceVariant),
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                    ],
                                   )
                                 : EchoPress(
                                     scale: 0.996,

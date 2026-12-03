@@ -21,6 +21,8 @@ internal class ScratchPcmSampler(
     }
 
     private val frameCount: Int = samples.size / channels
+    val frameCountValue: Int
+        get() = frameCount
 
     private val lastFrame: Double
         get() = (frameCount - 1).coerceAtLeast(0).toDouble()
@@ -57,6 +59,12 @@ internal class ScratchPcmSampler(
         val start = offsetFrames * channels
         val needed = start + frames * channels
         require(needed <= out.size) { "输出缓冲不足：需要 $needed，实际 ${out.size}" }
+        if (step == 0.0) {
+            // 停住/速率为 0 时必须静音，不能把同一采样反复写出形成直流嗡声。
+            java.util.Arrays.fill(out, start, needed, 0.toShort())
+            atBoundary = false
+            return frames
+        }
         if (frameCount == 0) {
             java.util.Arrays.fill(out, start, needed, 0.toShort())
             atBoundary = true

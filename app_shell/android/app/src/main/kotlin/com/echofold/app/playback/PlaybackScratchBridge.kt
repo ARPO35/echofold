@@ -57,25 +57,39 @@ class PlaybackScratchBridge(private val context: Context) : MethodChannel.Method
             "scratch.start" -> handleStart(call, result)
             "scratch.rate" -> {
                 player.setRate(
+                    call.argument<Int>("gestureId") ?: 0,
                     call.argument<Double>("rate") ?: 0.0,
                     call.argument<Boolean>("smoothing") ?: true,
                 )
                 result.success(emptyMap<String, Any?>())
             }
+            "scratch.seek" -> {
+                player.seekTo(
+                    call.argument<Int>("gestureId") ?: 0,
+                    call.argument<Int>("positionMs") ?: 0,
+                )
+                result.success(emptyMap<String, Any?>())
+            }
             "scratch.release" -> submit(result) {
+                val gestureId = call.argument<Int>("gestureId") ?: 0
                 val position = player.release(
+                    gestureId = gestureId,
                     tapeStopMs = call.argument<Int>("tapeStopMs") ?: 0,
                     easing = TapeStopEasing.fromWire(call.argument<String>("easing")),
                 )
-                releaseLease()
+                if (player.activeGestureId() == gestureId) releaseLease()
                 mapOf("positionMs" to position)
             }
             "scratch.stop", "scratch.dispose" -> submit(result) {
-                val position = player.stop()
-                releaseLease()
+                val gestureId = call.argument<Int>("gestureId")
+                val current = player.activeGestureId()
+                val position = player.stop(gestureId)
+                if (gestureId == null || gestureId == current) releaseLease()
                 mapOf("positionMs" to position)
             }
-            "scratch.position" -> result.success(mapOf("positionMs" to player.positionMs()))
+            "scratch.position" -> result.success(
+                mapOf("positionMs" to player.positionMs(call.argument<Int>("gestureId"))),
+            )
             "waveform.chunk" -> handleWaveform(call, result)
             else -> result.notImplemented()
         }
@@ -89,6 +103,7 @@ class PlaybackScratchBridge(private val context: Context) : MethodChannel.Method
     }
 
     private fun handleStart(call: MethodCall, result: MethodChannel.Result) {
+        val gestureId = call.argument<Int>("gestureId") ?: 0
         val sessionId = call.argument<String>("sessionId").orEmpty()
         val positionMs = call.argument<Int>("positionMs") ?: 0
         val rate = call.argument<Double>("rate") ?: 0.0
@@ -100,19 +115,28 @@ class PlaybackScratchBridge(private val context: Context) : MethodChannel.Method
         }
         submit(result) {
             acquireLease(sessionId)
-            val window = PcmWindowDecoder().decodeSegments(segments, positionMs.toLong())
-            if (window.samples.isEmpty() || window.durationMs <= 0) {
-                throw ScratchUnavailable("DECODE_EMPTY", "该位置没有可解码的音频")
+            try {
+                val window = PcmWindowDecoder().decodeSegments(segments, positionMs.toLong())
+                if (window.samples.isEmpty() || window.durationMs <= 0) {
+                    throw ScratchUnavailable("DECODE_EMPTY", "该位置没有可解码的音频")
+                }
+                val windowStart = window.startMs.toInt()
+                val windowEnd = (window.startMs + window.durationMs).toInt()
+                val clamped = positionMs.coerceIn(windowStart, windowEnd)
+                val started = player.start(gestureId, window, clamped, rate, smoothing)
+                if (!started) {
+                    throw ScratchUnavailable("PLAYBACK_UNAVAILABLE", "设备音频输出无法启动")
+                }
+                mapOf(
+                    "positionMs" to clamped,
+                    "windowStartMs" to windowStart,
+                    "windowEndMs" to windowEnd,
+                )
+            } catch (error: Throwable) {
+                // 启动/解码失败必须立即归还读租约，不能让会话被旧手势占住。
+                releaseLease()
+                throw error
             }
-            val windowStart = window.startMs.toInt()
-            val windowEnd = (window.startMs + window.durationMs).toInt()
-            val clamped = positionMs.coerceIn(windowStart, windowEnd)
-            player.start(window, clamped, rate, smoothing)
-            mapOf(
-                "positionMs" to clamped,
-                "windowStartMs" to windowStart,
-                "windowEndMs" to windowEnd,
-            )
         }
     }
 
@@ -124,7 +148,8 @@ class PlaybackScratchBridge(private val context: Context) : MethodChannel.Method
             val path = map["path"] as? String ?: return@mapNotNull null
             val start = (map["sessionStartMs"] as? Number)?.toLong() ?: return@mapNotNull null
             val end = (map["sessionEndMs"] as? Number)?.toLong() ?: return@mapNotNull null
-            if (end <= start) null else ScratchSegment(path, start, end)
+            val startMs = (map["startMs"] as? Number)?.toLong() ?: 0L
+            if (end <= start) null else ScratchSegment(path, start, end, startMs)
         }
     }
 
@@ -147,7 +172,14 @@ class PlaybackScratchBridge(private val context: Context) : MethodChannel.Method
                 val points = ChunkWaveformDecoder().decode(path, intervalMs)
                 mapOf(
                     "sampleRate" to 0,
-                    "points" to points.map { mapOf("offsetMs" to it.offsetMs, "rms" to it.rms) },
+                    "points" to points.map {
+                        mapOf(
+                            "offsetMs" to it.offsetMs,
+                            "endOffsetMs" to it.endOffsetMs,
+                            "rms" to it.rms,
+                            "peak" to it.peak,
+                        )
+                    },
                 )
             } finally {
                 ownLease?.close()

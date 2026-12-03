@@ -28,6 +28,7 @@ Future<void> _mount(
   ValueChanged<int>? onScrubPreview,
   ValueChanged<bool>? onScrubEnd,
   VoidCallback? onScratchStart,
+  ValueChanged<int>? onScratchDeltaMs,
   ValueChanged<double>? onScratchRate,
   VoidCallback? onScratchEnd,
 }) async {
@@ -48,6 +49,7 @@ Future<void> _mount(
               onScrubPreview: onScrubPreview,
               onScrubEnd: onScrubEnd,
               onScratchStart: onScratchStart,
+              onScratchDeltaMs: onScratchDeltaMs,
               onScratchRate: onScratchRate,
               onScratchEnd: onScratchEnd,
             ),
@@ -187,29 +189,63 @@ void main() {
     expect(rates.last, lessThan(0));
   });
 
-  testWidgets('平台无搓碟能力时退化为静默 seek 单一路径', (WidgetTester tester) async {
+  testWidgets('搓碟同时上报带符号真实位移', (WidgetTester tester) async {
+    final List<int> deltas = <int>[];
+    await _mount(tester, positionMs: 3000, onScratchDeltaMs: deltas.add);
+    await tester.drag(find.byType(PlaybackWaveform), const Offset(120, 0));
+    await tester.pump();
+    expect(deltas, isNotEmpty);
+    expect(deltas.last, greaterThan(0), reason: '向右拖动 = 向前的时间轴毫秒');
+
+    deltas.clear();
+    await tester.drag(find.byType(PlaybackWaveform), const Offset(-120, 0));
+    await tester.pump();
+    expect(deltas, isNotEmpty);
+    expect(deltas.last, lessThan(0));
+  });
+
+  testWidgets('手指停住不继续滑行，速率归零', (WidgetTester tester) async {
+    final List<double> rates = <double>[];
+    await _mount(tester, positionMs: 3000, onScratchRate: rates.add);
+    final TestGesture gesture = await tester.startGesture(
+      tester.getCenter(find.byType(PlaybackWaveform)),
+    );
+    await gesture.moveBy(const Offset(80, 0));
+    await tester.pump();
+    expect(rates, isNotEmpty);
+    expect(rates.last, greaterThan(0));
+
+    final int beforeHold = rates.length;
+    await tester.pump(const Duration(milliseconds: 120));
+    expect(rates.length, greaterThan(beforeHold));
+    expect(rates.last, 0, reason: '停住后必须停止滑行');
+    await gesture.up();
+    await tester.pump();
+  });
+
+  testWidgets('无有声能力时仍走同一搓碟手势链并给出静默位移', (WidgetTester tester) async {
     bool scrubStarted = false;
-    bool? scrubEnded;
     bool scratchStarted = false;
-    final List<int> previews = <int>[];
+    bool scratchEnded = false;
+    final List<int> deltas = <int>[];
     await _mount(
       tester,
       positionMs: 3000,
       scratchEnabled: false,
-      onScrubStart: () => scrubStarted = true,
-      onScrubPreview: previews.add,
-      onScrubEnd: (bool value) => scrubEnded = value,
       onScratchStart: () => scratchStarted = true,
+      onScratchDeltaMs: deltas.add,
+      onScratchEnd: () => scratchEnded = true,
+      onScrubStart: () => scrubStarted = true,
     );
 
     await tester.drag(find.byType(PlaybackWaveform), const Offset(200, 0));
     await tester.pump();
 
-    expect(scrubStarted, isTrue);
-    expect(previews, isNotEmpty);
-    expect(previews.last, 0, reason: '约 0.033px/ms，200px 右拖越过起点应钳到 0');
-    expect(scrubEnded, isFalse);
-    expect(scratchStarted, isFalse);
+    expect(scratchStarted, isTrue);
+    expect(scrubStarted, isFalse, reason: '静默定位不得再走另一套 scrub 映射');
+    expect(deltas, isNotEmpty);
+    expect(deltas.last, greaterThan(0), reason: '维持与有声搓碟相同的拖动方向');
+    expect(scratchEnded, isTrue);
   });
 
   testWidgets('静默 seek 向左拖动向前且不越过时长上界', (WidgetTester tester) async {

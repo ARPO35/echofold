@@ -156,6 +156,8 @@ internal data class ScratchSegment(
     val path: String,
     val sessionStartMs: Long,
     val sessionEndMs: Long,
+    /** 块内文件偏移：`sessionStartMs` 对应的文件毫秒。 */
+    val startMs: Long = 0L,
 )
 
 /** 解码有界 PCM 窗口；可跨首尾相接的真实相邻块。 */
@@ -186,8 +188,8 @@ internal class PcmWindowDecoder {
     fun decodeSegments(
         segments: List<ScratchSegment>,
         positionMs: Long,
-        backMs: Long = 6_000,
-        aheadMs: Long = 15_000,
+        backMs: Long = 3_000,
+        aheadMs: Long = 6_000,
     ): Window {
         if (segments.isEmpty()) {
             return Window(ShortArray(0), 44_100, 1, positionMs, 0)
@@ -210,14 +212,18 @@ internal class PcmWindowDecoder {
             val trimStart = maxOf(windowStart, segment.sessionStartMs)
             val trimEnd = minOf(windowEnd, segment.sessionEndMs)
             if (trimEnd <= trimStart) continue
-            val range = decodeRange(segment.path, trimStart - segment.sessionStartMs, trimEnd - segment.sessionStartMs)
+            // 片段可能只是块的一部分：块内偏移 = 片段起点偏移 + 片段内偏移。
+            val chunkStartMs = segment.startMs + (trimStart - segment.sessionStartMs)
+            val chunkEndMs = segment.startMs + (trimEnd - segment.sessionStartMs)
+            val range = decodeRange(segment.path, chunkStartMs, chunkEndMs)
             if (range.frameCount <= 0) continue
             if (rate == 0) {
                 rate = range.sampleRate
                 channels = range.channels
             }
             if (range.sampleRate != rate || range.channels != channels) break
-            val actualStart = segment.sessionStartMs + range.startMsInChunk
+            // 解码器保留 seek 前导；PTS 是文件内偏移，要扣掉片段自身的块内起点。
+            val actualStart = segment.sessionStartMs + (range.startMsInChunk - segment.startMs)
             if (includedStartMs == null) includedStartMs = maxOf(actualStart, trimStart)
             val startFrame = (((trimStart - actualStart).coerceAtLeast(0)) * rate / 1000)
                 .toInt().coerceIn(0, range.frameCount)
@@ -286,9 +292,15 @@ internal class PcmWindowDecoder {
     }
 }
 
-/** 整块流式解码并下采样为 RMS 包络，内存只保留包络点。 */
+/** 整块流式解码并下采样为 RMS/峰值包络，内存只保留包络点。 */
 internal class ChunkWaveformDecoder {
-    data class Point(val offsetMs: Int, val rms: Double)
+    data class Point(
+        val offsetMs: Int,
+        /** 桶实际音频结束偏移；最后一个不满桶不会被画成整个 interval。 */
+        val endOffsetMs: Int,
+        val rms: Double,
+        val peak: Double,
+    )
 
     fun decode(path: String, intervalMs: Int = 40): List<Point> {
         val step = intervalMs.coerceIn(10, 1000)
@@ -298,6 +310,7 @@ internal class ChunkWaveformDecoder {
         var bucketStartFrame = 0L
         var bucketFrames = 0L
         var sumSquares = 0.0
+        var maxAbs = 0.0
         var totalFrames = 0L
         PcmStreamDecoder().decode(
             path = path,
@@ -318,20 +331,37 @@ internal class ChunkWaveformDecoder {
                 for (channel in 0 until channelsHere) {
                     val value = samples[base + channel].toDouble() / 32768.0
                     sumSquares += value * value
+                    val magnitude = kotlin.math.abs(value)
+                    if (magnitude > maxAbs) maxAbs = magnitude
                 }
                 bucketFrames += 1
                 totalFrames += 1
                 if (bucketFrames >= windowFrames) {
-                    points.add(Point((bucketStartFrame * 1000 / rate).toInt(), rms(sumSquares, bucketFrames * channelsHere)))
+                    points.add(
+                        Point(
+                            (bucketStartFrame * 1000 / rate).toInt(),
+                            (totalFrames * 1000 / rate).toInt(),
+                            rms(sumSquares, bucketFrames * channelsHere),
+                            maxAbs.coerceIn(0.0, 1.0),
+                        ),
+                    )
                     bucketStartFrame = totalFrames
                     bucketFrames = 0
                     sumSquares = 0.0
+                    maxAbs = 0.0
                 }
             }
             true
         }
         if (bucketFrames > 0) {
-            points.add(Point((bucketStartFrame * 1000 / rate).toInt(), rms(sumSquares, bucketFrames * channels)))
+            points.add(
+                Point(
+                    (bucketStartFrame * 1000 / rate).toInt(),
+                    (totalFrames * 1000 / rate).toInt(),
+                    rms(sumSquares, bucketFrames * channels),
+                    maxAbs.coerceIn(0.0, 1.0),
+                ),
+            )
         }
         return points
     }

@@ -15,6 +15,7 @@ import 'package:echofold_app/export/session_operations.dart' as export_ops;
 import 'package:echofold_app/intelligence/llm_settings.dart';
 import 'package:echofold_app/intelligence/secret_store.dart';
 import 'package:echofold_app/native/asr_event_bridge.dart';
+import 'package:echofold_app/playback/playback_controller.dart';
 import 'package:echofold_app/playback/recording_catalog.dart';
 import 'package:echofold_app/playback/session_playback_service.dart' show PlaybackException;
 import 'package:echofold_app/ui/recording/app_ports.dart';
@@ -152,6 +153,7 @@ RecordingAppController buildTestAppController({
   FakeDiagnosticsPort? diagnostics,
   LlmSettings? settings,
   TranscriptController? transcript,
+  PlaybackController? playback,
   bool ownsTranscript = true,
   bool ownsSettings = true,
 }) {
@@ -175,6 +177,7 @@ RecordingAppController buildTestAppController({
     processing: semantic,
     operations: catalog ?? FakeCatalogPort(),
     diagnosticsPort: diagnostics ?? FakeDiagnosticsPort(),
+    playback: playback,
     ownsTranscript: ownsTranscript,
     ownsSettings: ownsSettings,
   );

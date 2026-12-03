@@ -14,8 +14,8 @@ import '../recording/recording_admin.dart';
 import 'app_settings.dart';
 import 'llm_settings.dart';
 
-/// 设置页四项顶层入口。
-enum _SettingsCategory { model, llm, correction, debug }
+/// 设置页顶层入口；「回放」与「调试配置」相互独立，搓碟缓动归入回放。
+enum _SettingsCategory { model, llm, correction, playback, debug }
 
 /// 设置页宿主；由录音壳替换原设置子块。
 class SettingsSurface extends StatefulWidget {
@@ -52,6 +52,7 @@ class _SettingsSurfaceState extends State<SettingsSurface> {
       _modelPage(),
       _llmPage(),
       _correctionPage(),
+      _playbackPage(),
       _debugPage(),
     ];
     return PopScope(
@@ -93,6 +94,12 @@ class _SettingsSurfaceState extends State<SettingsSurface> {
             icon: Icons.text_fields,
             title: '文本矫正',
             onTap: () => _open(_SettingsCategory.correction),
+          ),
+          _CategoryTile(
+            key: const Key('settings-category-playback'),
+            icon: Icons.graphic_eq,
+            title: '回放',
+            onTap: () => _open(_SettingsCategory.playback),
           ),
           _CategoryTile(
             key: const Key('settings-category-debug'),
@@ -257,12 +264,19 @@ class _SettingsSurfaceState extends State<SettingsSurface> {
     );
   }
 
+  Widget _playbackPage() {
+    return _subpage(
+      title: '回放',
+      children: <Widget>[
+        _scrubSection(),
+      ],
+    );
+  }
+
   Widget _debugPage() {
     return _subpage(
       title: '调试配置',
       children: <Widget>[
-        _scrubSection(),
-        const SizedBox(height: 24),
         _performanceSection(),
         const SizedBox(height: 24),
         _diagnosticsSection(),
@@ -272,21 +286,19 @@ class _SettingsSurfaceState extends State<SettingsSurface> {
     );
   }
 
+  /// 搓碟缓动跟随运行时值：启动加载与切换都通过 [ValueListenable] 即时刷新。
   Widget _scrubSection() {
-    final TextTheme text = Theme.of(context).textTheme;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: <Widget>[
-        Text('回放', style: text.titleMedium),
-        const SizedBox(height: 4),
-        SwitchListTile(
+    return ValueListenableBuilder<bool>(
+      valueListenable: widget.settings.scrubEasingListenable,
+      builder: (BuildContext context, bool value, Widget? _) {
+        return SwitchListTile(
           key: const Key('scrub-easing-toggle'),
           contentPadding: EdgeInsets.zero,
           title: const Text('搓碟缓动'),
-          value: widget.settings.scrubEasing,
-          onChanged: (bool value) => widget.settings.setScrubEasing(value),
-        ),
-      ],
+          value: value,
+          onChanged: (bool next) => widget.settings.setScrubEasing(next),
+        );
+      },
     );
   }
 

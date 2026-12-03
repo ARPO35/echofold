@@ -51,16 +51,21 @@ final class ScratchSegment {
     required this.path,
     required this.sessionStartMs,
     required this.sessionEndMs,
+    required this.startMs,
   });
 
   final String path;
   final int sessionStartMs;
   final int sessionEndMs;
 
+  /// 块内偏移：该片段在文件中的起始毫秒，必须随原生解码一起裁剪。
+  final int startMs;
+
   Map<String, Object?> toMap() => <String, Object?>{
     'path': path,
     'sessionStartMs': sessionStartMs,
     'sessionEndMs': sessionEndMs,
+    'startMs': startMs,
   };
 }
 
@@ -78,12 +83,16 @@ final class ScratchSession {
 }
 
 /// 搓碟音频端口；测试用假实现模拟采样边界。
+///
+/// [gestureId] 是每次手势唯一的身份；原生只在 token 仍为当前手势时执行速率、
+/// 位置与停止命令，杜绝旧 start/release 迟到污染下一次手势。
 abstract interface class ScratchAudioPort {
   /// 以 [positionMs]（绝对采音毫秒）打开有界 PCM 窗口。
   ///
   /// [segments] 必须按时间升序且首尾相接；原生跨越相邻块连续采样。
   /// [rate] 为带符号时间轴倍率；[smoothing] 关闭时直接跟随目标速率。
   Future<ScratchSession> start({
+    required int gestureId,
     required String sessionId,
     required List<ScratchSegment> segments,
     required int positionMs,
@@ -91,17 +100,27 @@ abstract interface class ScratchAudioPort {
     bool smoothing = true,
   });
 
-  Future<void> setRate(double rate, {bool smoothing = true});
+  Future<void> setRate(
+    double rate, {
+    required int gestureId,
+    bool smoothing = true,
+  });
 
   /// 松手执行 TapeStop；返回停止时的绝对采音毫秒。
   Future<int> release({
+    required int gestureId,
     required int tapeStopMs,
     required TapeStopEasing easing,
   });
 
-  Future<int> stop();
+  /// [gestureId] 为空表示强制停止（退出/销毁）；非空只停止该手势。
+  Future<int> stop({int? gestureId});
 
-  Future<int> positionMs();
+  /// 该手势已失效时原生返回 -1，控制器据此降级为静默定位。
+  Future<int> positionMs({required int gestureId});
+
+  /// 就绪后把挂起阶段的拖动估算位置交接给音轨采样游标。
+  Future<void> seek({required int gestureId, required int positionMs});
 
   Future<void> dispose();
 }
@@ -114,7 +133,9 @@ final class ScratchException implements Exception {
   final String message;
 
   bool get unavailable =>
-      code == 'SCRATCH_UNAVAILABLE' || code == 'MissingPluginException';
+      code == 'SCRATCH_UNAVAILABLE' ||
+      code == 'PLAYBACK_UNAVAILABLE' ||
+      code == 'MissingPluginException';
 
   @override
   String toString() => 'ScratchException($code): $message';
@@ -132,6 +153,7 @@ final class MethodChannelScratchAudio implements ScratchAudioPort {
 
   @override
   Future<ScratchSession> start({
+    required int gestureId,
     required String sessionId,
     required List<ScratchSegment> segments,
     required int positionMs,
@@ -141,6 +163,7 @@ final class MethodChannelScratchAudio implements ScratchAudioPort {
     final Map<String, Object?> result = await _call(
       'scratch.start',
       <String, Object?>{
+        'gestureId': gestureId,
         'sessionId': sessionId,
         'segments': segments
             .map((ScratchSegment segment) => segment.toMap())
@@ -158,19 +181,26 @@ final class MethodChannelScratchAudio implements ScratchAudioPort {
   }
 
   @override
-  Future<void> setRate(double rate, {bool smoothing = true}) => _call(
-    'scratch.rate',
-    <String, Object?>{'rate': rate, 'smoothing': smoothing},
-  );
+  Future<void> setRate(
+    double rate, {
+    required int gestureId,
+    bool smoothing = true,
+  }) => _call('scratch.rate', <String, Object?>{
+    'gestureId': gestureId,
+    'rate': rate,
+    'smoothing': smoothing,
+  });
 
   @override
   Future<int> release({
+    required int gestureId,
     required int tapeStopMs,
     required TapeStopEasing easing,
   }) async {
     final Map<String, Object?> result = await _call(
       'scratch.release',
       <String, Object?>{
+        'gestureId': gestureId,
         'tapeStopMs': tapeStopMs,
         'easing': switch (easing) {
           TapeStopEasing.linear => 'linear',
@@ -183,12 +213,25 @@ final class MethodChannelScratchAudio implements ScratchAudioPort {
   }
 
   @override
-  Future<int> stop() async =>
-      _int((await _call('scratch.stop', null))['positionMs']);
+  Future<int> stop({int? gestureId}) async => _int(
+    (await _call('scratch.stop', gestureId == null
+            ? null
+            : <String, Object?>{'gestureId': gestureId}))['positionMs'],
+  );
 
   @override
-  Future<int> positionMs() async =>
-      _int((await _call('scratch.position', null))['positionMs']);
+  Future<int> positionMs({required int gestureId}) async => _int(
+    (await _call('scratch.position', <String, Object?>{
+      'gestureId': gestureId,
+    }))['positionMs'],
+  );
+
+  @override
+  Future<void> seek({required int gestureId, required int positionMs}) =>
+      _call('scratch.seek', <String, Object?>{
+        'gestureId': gestureId,
+        'positionMs': positionMs,
+      });
 
   @override
   Future<void> dispose() async {

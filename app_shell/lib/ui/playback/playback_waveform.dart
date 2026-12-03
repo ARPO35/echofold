@@ -5,6 +5,7 @@
 /// 退化为静默 seek。进入播放时把锚点从左侧缓动对到中央；减少动态效果直接对齐。
 library;
 
+import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
@@ -22,15 +23,19 @@ class PlaybackWaveform extends StatefulWidget {
     required this.active,
     this.playing = false,
     this.height = 96,
-    this.windowMs = 12000,
+    this.windowMs = defaultWindowMs,
     this.scratchEnabled = true,
     this.onScrubStart,
     this.onScrubPreview,
     this.onScrubEnd,
     this.onScratchStart,
+    this.onScratchDeltaMs,
     this.onScratchRate,
     this.onScratchEnd,
   });
+
+  /// 播放波形默认可见时间窗；页面与空视口提示共用同一常量。
+  static const int defaultWindowMs = 12000;
 
   /// 真实 PCM 包络，按 `capturedEndMs` 升序；为空时只画中线。
   final List<AmplitudePoint> amplitudes;
@@ -45,6 +50,9 @@ class PlaybackWaveform extends StatefulWidget {
   final ValueChanged<int>? onScrubPreview;
   final ValueChanged<bool>? onScrubEnd;
   final VoidCallback? onScratchStart;
+
+  /// 本次事件真实位移（时间轴毫秒，向右/向前为正），与速率同源、只推进一次位置。
+  final ValueChanged<int>? onScratchDeltaMs;
   final ValueChanged<double>? onScratchRate;
   final VoidCallback? onScratchEnd;
 
@@ -63,10 +71,10 @@ class _PlaybackWaveformState extends State<PlaybackWaveform>
   int _dragStartMs = 0;
 
   bool _scratching = false;
-  final Stopwatch _scratchClock = Stopwatch();
   double _lastScratchDx = 0;
-  int _lastScratchTickMs = 0;
+  Duration? _lastScratchStamp;
   double _scratchRate = 0;
+  Timer? _scratchHoldTimer;
 
   @override
   void initState() {
@@ -110,6 +118,7 @@ class _PlaybackWaveformState extends State<PlaybackWaveform>
       _entry.value = 0;
       _previewMs = null;
       _dragging = false;
+      _scratchHoldTimer?.cancel();
       _scratching = false;
     }
     if (!_dragging &&
@@ -122,11 +131,18 @@ class _PlaybackWaveformState extends State<PlaybackWaveform>
 
   @override
   void dispose() {
+    _scratchHoldTimer?.cancel();
     _entry.dispose();
     super.dispose();
   }
 
   int get _positionMs => _previewMs ?? widget.positionMs;
+
+  bool get _useScratchCallbacks =>
+      widget.onScratchStart != null ||
+      widget.onScratchDeltaMs != null ||
+      widget.onScratchRate != null ||
+      widget.onScratchEnd != null;
 
   int _clamp(int value) => value.clamp(0, math.max(widget.durationMs, 0));
 
@@ -135,17 +151,17 @@ class _PlaybackWaveformState extends State<PlaybackWaveform>
   void _onDragStart(DragStartDetails details) {
     if (!widget.active || widget.durationMs <= 0) return;
     _dragStartX = details.localPosition.dx;
-    if (widget.scratchEnabled) {
+    // 只要页面接了搓碟回调就始终走同一条手势链；设备无有声能力时由控制器在
+    // 同一链路里静默定位，避免另一套 scrub 映射出现方向/暂停先后差异。
+    if (_useScratchCallbacks) {
+      _scratchHoldTimer?.cancel();
       setState(() {
         _scratching = true;
         _previewMs = null;
         _lastScratchDx = 0;
-        _lastScratchTickMs = 0;
+        _lastScratchStamp = null;
         _scratchRate = 0;
       });
-      _scratchClock
-        ..reset()
-        ..start();
       widget.onScratchStart?.call();
     } else {
       setState(() {
@@ -159,18 +175,26 @@ class _PlaybackWaveformState extends State<PlaybackWaveform>
 
   void _onDragUpdate(DragUpdateDetails details, double width) {
     if (_scratching) {
-      final int now = _scratchClock.elapsedMilliseconds;
-      final int deltaMs = _lastScratchTickMs == 0
-          ? 16
-          : math.max(1, now - _lastScratchTickMs);
-      _lastScratchTickMs = now;
       final double cumulative = details.localPosition.dx - _dragStartX;
       final double dx = cumulative - _lastScratchDx;
       _lastScratchDx = cumulative;
-      // 手指向右 = 向前播放；倍率 = 时间轴移动毫秒 / 实际耗时毫秒。
-      final double raw = (dx / _pxPerMs(width)) / deltaMs;
+      int deltaMs = 16;
+      final Duration? stamp = details.sourceTimeStamp;
+      if (stamp != null) {
+        final Duration? previous = _lastScratchStamp;
+        _lastScratchStamp = stamp;
+        if (previous != null) {
+          final int raw = (stamp - previous).inMilliseconds;
+          if (raw > 0 && raw <= 200) deltaMs = raw;
+        }
+      }
+      // 手指向右 = 向前播放；位移与倍率同源，但位置只由位移推进一次。
+      final double displacementMs = dx / _pxPerMs(width);
+      widget.onScratchDeltaMs?.call(displacementMs.round());
+      final double raw = displacementMs / deltaMs;
       _scratchRate = (_scratchRate * 0.55 + raw * 0.45).clamp(-4.0, 4.0);
       widget.onScratchRate?.call(_scratchRate);
+      _scheduleScratchHold();
       return;
     }
     if (!_dragging) return;
@@ -180,10 +204,20 @@ class _PlaybackWaveformState extends State<PlaybackWaveform>
     widget.onScrubPreview?.call(next);
   }
 
+  /// 手指停住不再产生拖动事件时，把速率归零，避免沿用上一帧速率持续滑行。
+  void _scheduleScratchHold() {
+    _scratchHoldTimer?.cancel();
+    _scratchHoldTimer = Timer(const Duration(milliseconds: 90), () {
+      if (!mounted || !_scratching) return;
+      _scratchRate = 0;
+      widget.onScratchRate?.call(0);
+    });
+  }
+
   void _onDragEnd(DragEndDetails details) {
+    _scratchHoldTimer?.cancel();
     if (_scratching) {
       _scratching = false;
-      _scratchClock.stop();
       widget.onScratchEnd?.call();
       return;
     }
@@ -198,9 +232,9 @@ class _PlaybackWaveformState extends State<PlaybackWaveform>
   }
 
   void _onDragCancel() {
+    _scratchHoldTimer?.cancel();
     if (_scratching) {
       _scratching = false;
-      _scratchClock.stop();
       widget.onScratchEnd?.call();
       return;
     }
@@ -304,10 +338,18 @@ class _PlaybackWavePainter extends CustomPainter {
     );
 
     if (points.isNotEmpty && pxPerMs > 0) {
-      final double halfWindowMs = (size.width / 2) / pxPerMs;
-      final int fromMs = (positionMs - halfWindowMs - 40).round();
-      final int toMs = (positionMs + halfWindowMs + 40).round();
-      final List<AmplitudePoint> visible = _visible(points, fromMs, toMs);
+      // 可见区必须以实际绘制坐标求：进入播放时 playheadX 仍从左侧缓动到中央，
+      // 若按“位置居中”估算会把真正落在屏幕内的样本裁掉，表现为回放波形空白。
+      const double marginMs = 40;
+      final int fromMs =
+          (positionMs - playheadX / pxPerMs - marginMs).floor();
+      final int toMs =
+          (positionMs + (size.width - playheadX) / pxPerMs + marginMs).ceil();
+      final (int startIndex, int endIndex) = _visibleRange(
+        points,
+        fromMs,
+        toMs,
+      );
 
       // 播放器专用视口：绝对坐标为 x = playheadX + (采样毫秒 - 位置毫秒) * px，
       // 与文本光标/播放位置共用同一会话毫秒轴，不再复用录音视口的路径变换。
@@ -351,7 +393,8 @@ class _PlaybackWavePainter extends CustomPainter {
         );
       }
 
-      for (final AmplitudePoint point in visible) {
+      for (int index = startIndex; index < endIndex; index++) {
+        final AmplitudePoint point = points[index];
         final double x =
             playheadX + (point.capturedEndMs - positionMs) * pxPerMs;
         if (x < 0 || x > size.width) continue;
@@ -396,13 +439,13 @@ class _PlaybackWavePainter extends CustomPainter {
     }
   }
 
-  List<AmplitudePoint> _visible(
+  (int, int) _visibleRange(
     List<AmplitudePoint> source,
     int fromMs,
     int toMs,
   ) {
-    if (source.isEmpty) return const <AmplitudePoint>[];
-    // 二分定位可见区间，避免长会话每帧扫描全部点。
+    if (source.isEmpty) return (0, 0);
+    // 二分定位可见区间，避免长会话每帧扫描全部点，也不复制切片。
     int low = 0;
     int high = source.length;
     while (low < high) {
@@ -419,7 +462,7 @@ class _PlaybackWavePainter extends CustomPainter {
       end++;
     }
     if (end < source.length) end++;
-    return source.sublist(start, end);
+    return (start, end);
   }
 
   @override

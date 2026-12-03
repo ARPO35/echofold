@@ -5,6 +5,8 @@
 library;
 
 import 'dart:async';
+import 'dart:collection';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 
@@ -91,6 +93,27 @@ final class PlaybackUi {
       phase != PlaybackPhase.loading &&
       phase != PlaybackPhase.failed &&
       durationMs > 0;
+
+  /// 当前视口半径内是否有真实包络点。
+  ///
+  /// 缓存窗口可能因相邻块成功而留有远处旧点；页面据此判断“空白”并及时提示，
+  /// 而不是只看整份 [amplitudes] 是否为空。
+  bool hasWaveformNear(int positionMs, int radiusMs) {
+    if (amplitudes.isEmpty) return false;
+    final int from = positionMs - radiusMs;
+    int low = 0;
+    int high = amplitudes.length;
+    while (low < high) {
+      final int mid = (low + high) >> 1;
+      if (amplitudes[mid].capturedEndMs < from) {
+        low = mid + 1;
+      } else {
+        high = mid;
+      }
+    }
+    if (low >= amplitudes.length) return false;
+    return amplitudes[low].capturedEndMs <= positionMs + radiusMs;
+  }
 }
 
 /// 播放控制器；本身就是 [ValueListenable]，供页面局部重建。
@@ -141,21 +164,40 @@ final class PlaybackController extends ValueNotifier<PlaybackUi> {
   int _generation = 0;
   bool _disposed = false;
 
-  final Stopwatch _scratchClock = Stopwatch();
-  int _lastScratchTickMs = 0;
-  Timer? _scratchPoll;
+  /// 有限窗口内的真实包络点，按 `capturedEndMs` 排序去重；长会话不整场累积。
+  final SplayTreeMap<int, AmplitudePoint> _waveformPoints =
+      SplayTreeMap<int, AmplitudePoint>();
+  /// 每次窗口请求的令牌；新请求让旧循环在下一块前退出，最多多等正在解码的一块。
+  int _waveformRequest = 0;
+  int? _waveformLoadedFromMs;
+  int? _waveformLoadedToMs;
+  int? _waveformInFlightTargetMs;
+
   bool _scratchFallback = false;
   bool _scratchAvailable = true;
+  Timer? _scratchPoll;
   int _scratchWindowStartMs = 0;
   int _scratchWindowEndMs = 0;
 
-  static const int _scratchBackMs = 6000;
-  static const int _scratchAheadMs = 15000;
+  /// 当前手势身份；0 表示无手势。迟到回调只能作用于相同 token。
+  static int _scratchTokenSeq = 0;
+  int _scratchToken = 0;
+
+  /// 本控制器最近一次 begin 的 token；用于判断迟到的 end/release 是否已被更新手势覆盖。
+  int _scratchLatestToken = 0;
+  bool _scratchReady = false;
+  double _scratchLastRate = 0;
+
+  static const int _scratchBackMs = 3000;
+  static const int _scratchAheadMs = 6000;
 
   @override
   void dispose() {
     _disposed = true;
     _generation++;
+    _waveformRequest++;
+    _scratchToken = 0;
+    _scratchReady = false;
     _scratchPoll?.cancel();
     _scratchEnabledSource?.removeListener(_onScratchEnabledChanged);
     _positionSubscription.cancel();
@@ -209,6 +251,8 @@ final class PlaybackController extends ValueNotifier<PlaybackUi> {
 
   Future<void> exit() async {
     _generation++;
+    _scratchToken = 0;
+    _scratchReady = false;
     _scratchPoll?.cancel();
     _scratchFallback = false;
     try {
@@ -228,9 +272,7 @@ final class PlaybackController extends ValueNotifier<PlaybackUi> {
     _phase = PlaybackPhase.idle;
     _positionMs = 0;
     _durationMs = 0;
-    _amplitudes = const <AmplitudePoint>[];
-    _waveformLoading = false;
-    _waveformMessage = null;
+    _resetWaveform();
     _failure = null;
     _emit();
   }
@@ -254,9 +296,7 @@ final class PlaybackController extends ValueNotifier<PlaybackUi> {
     _phase = PlaybackPhase.loading;
     _positionMs = initialMs ?? planStartMs ?? 0;
     _durationMs = 0;
-    _amplitudes = const <AmplitudePoint>[];
-    _waveformLoading = false;
-    _waveformMessage = null;
+    _resetWaveform();
     _failure = null;
     _emit();
     try {
@@ -296,6 +336,8 @@ final class PlaybackController extends ValueNotifier<PlaybackUi> {
   }
 
   Future<void> _teardownMedia() async {
+    _scratchToken = 0;
+    _scratchReady = false;
     _scratchPoll?.cancel();
     _scratchFallback = false;
     try {
@@ -361,6 +403,7 @@ final class PlaybackController extends ValueNotifier<PlaybackUi> {
     _positionMs = target;
     if (_phase == PlaybackPhase.ended) _phase = PlaybackPhase.paused;
     _emit();
+    unawaited(ensureWaveform());
     await _engine.seekToSessionMs(target);
   }
 
@@ -392,6 +435,7 @@ final class PlaybackController extends ValueNotifier<PlaybackUi> {
     if (timeline == null) return;
     _positionMs = timeline.clampSeekMs(positionMs);
     _emit();
+    unawaited(ensureWaveform());
   }
 
   Future<void> endScrub({bool resume = false}) async {
@@ -406,6 +450,7 @@ final class PlaybackController extends ValueNotifier<PlaybackUi> {
     _positionMs = target;
     _phase = PlaybackPhase.paused;
     _emit();
+    unawaited(ensureWaveform());
     await _engine.seekToSessionMs(target);
     if (resume) await play();
   }
@@ -415,78 +460,106 @@ final class PlaybackController extends ValueNotifier<PlaybackUi> {
   Future<void> beginScratch() async {
     final PlaybackTimeline? timeline = _timeline;
     if (timeline == null || timeline.isEmpty) return;
-    if (!_scratchAvailable) return;
-    if (_phase == PlaybackPhase.scratching || _phase == PlaybackPhase.loading) {
-      return;
-    }
+    // 上一次手势的 TapeStop 仍在原生等待时 token 已为 0，应允许新的拖动立即接管；
+    // 只有仍被某个手势占据时才拒绝。
+    if (_scratchToken != 0 || _phase == PlaybackPhase.loading) return;
     final PlaybackLocation location = timeline.locate(
       timeline.clampSeekMs(_positionMs),
     );
     final List<ScratchSegment> segments = _scratchSegmentsFor(location);
     if (segments.isEmpty) return;
-    await _engine.pause();
-    _scratchPoll?.cancel();
-    _scratchFallback = false;
-    _lastScratchTickMs = 0;
+    final int generation = _generation;
+
+    // 手势开始时同步认领身份：即使 pause/start 尚未返回，松手也能立即失效本次手势。
+    final int token = ++_scratchTokenSeq;
+    _scratchLatestToken = token;
+    _scratchToken = token;
+    _scratchReady = false;
+    // 设备无有声搓碟能力时直接进入同一手势的静默定位，方向和落点与有声路径一致。
+    _scratchFallback = !_scratchAvailable;
+    _scratchLastRate = 0;
     _scratchWindowStartMs = location.sessionMs;
     _scratchWindowEndMs = location.sessionMs;
-    _scratchClock
-      ..reset()
-      ..start();
     _phase = PlaybackPhase.scratching;
     _positionMs = location.sessionMs;
     _emit();
-    final int generation = _generation;
+
+    await _engine.pause();
+    if (_disposed ||
+        generation != _generation ||
+        token != _scratchToken ||
+        _phase != PlaybackPhase.scratching) {
+      return;
+    }
+    if (_scratchFallback) return;
+
     try {
       final ScratchSession session = await _scratch.start(
+        gestureId: token,
         sessionId: _sessionId ?? '',
         segments: segments,
         positionMs: location.sessionMs,
         rate: 0,
         smoothing: _config.enabled,
       );
-      // 退出/换会话后旧 start 迟到：忽略结果，绝不再写入新会话位置。
+      // 迟到的 start 只允许服务仍在进行且仍是当前手势的手势；否则立即停掉静音音轨。
       if (_disposed ||
-          generation != _generation ||
+          token != _scratchToken ||
           _phase != PlaybackPhase.scratching) {
+        if (!_disposed && _scratchToken == 0) {
+          unawaited(_stopScratchToken(token));
+        }
         return;
       }
+      _scratchReady = true;
       _scratchWindowStartMs = session.windowStartMs;
       _scratchWindowEndMs = session.windowEndMs;
-      _positionMs = session.positionMs.clamp(
+      _positionMs = _positionMs.clamp(
         session.windowStartMs,
         session.windowEndMs,
       );
-      _startScratchPoll(generation);
       _emit();
+      // 原生 start 以 0 速率打开（避免短拖延迟出声）；就绪后先把挂起阶段累计的
+      // 绝对位置交接给采样游标，再只补发本手势最新速率，避免首个 poll 回跳。
+      if (_positionMs != session.positionMs) {
+        await _scratch.seek(gestureId: token, positionMs: _positionMs);
+        if (_disposed || token != _scratchToken) return;
+      }
+      if (_scratchLastRate != 0) {
+        await _setScratchRate(token, _scratchLastRate);
+        if (_disposed || token != _scratchToken) return;
+      }
+      _startScratchPoll(token);
     } on ScratchException catch (error) {
-      if (_disposed || generation != _generation) return;
+      if (_disposed || token != _scratchToken) return;
       // 平台不可用/解码异常：保留手势为静默拖动，松手 seek 到拖动目标。
       if (error.unavailable) _scratchAvailable = false;
+      _scratchReady = false;
       _scratchFallback = true;
       _emit();
     } catch (_) {
-      if (_disposed || generation != _generation) return;
+      if (_disposed || token != _scratchToken) return;
+      _scratchReady = false;
       _scratchFallback = true;
       _emit();
     }
   }
 
   /// 当前窗口内首尾相接的真实相邻块；真实缺口处停止，不把分块当逻辑终点。
+  ///
+  /// 向左跨块用绝对下界而不是锚点块起点判断，否则从块头附近向左拖会因等于边界
+  /// 而永远进不了上一块。
   List<ScratchSegment> _scratchSegmentsFor(PlaybackLocation location) {
     final PlaybackPlan? plan = _plan;
     if (plan == null || plan.clips.isEmpty) return const <ScratchSegment>[];
     final List<PlaybackClip> clips = plan.clips;
     final int anchor = location.clipIndex.clamp(0, clips.length - 1);
-    final int windowStart = (location.sessionMs - _scratchBackMs).clamp(
-      clips[anchor].sessionStartMs,
-      location.sessionMs,
-    );
+    final int lowerBound = location.sessionMs - _scratchBackMs;
     final int windowEnd = location.sessionMs + _scratchAheadMs;
     int left = anchor;
     while (left > 0 &&
         clips[left - 1].sessionEndMs == clips[left].sessionStartMs &&
-        clips[left - 1].sessionEndMs > windowStart) {
+        clips[left - 1].sessionEndMs > lowerBound) {
       left--;
     }
     int right = anchor;
@@ -501,63 +574,92 @@ final class PlaybackController extends ValueNotifier<PlaybackUi> {
           path: clips[index].path,
           sessionStartMs: clips[index].sessionStartMs,
           sessionEndMs: clips[index].sessionEndMs,
+          startMs: clips[index].startMs,
         ),
     ];
   }
 
-  void _startScratchPoll(int generation) {
+  void _startScratchPoll(int token) {
     _scratchPoll?.cancel();
     _scratchPoll = Timer.periodic(const Duration(milliseconds: 60), (
       Timer _,
     ) async {
       if (_disposed ||
-          generation != _generation ||
+          token != _scratchToken ||
           _phase != PlaybackPhase.scratching ||
+          !_scratchReady ||
           _scratchFallback) {
         return;
       }
       try {
-        final int actual = await _scratch.positionMs();
+        final int actual = await _scratch.positionMs(gestureId: token);
         if (_disposed ||
-            generation != _generation ||
+            token != _scratchToken ||
             _phase != PlaybackPhase.scratching ||
+            !_scratchReady ||
             _scratchFallback) {
+          return;
+        }
+        if (actual < 0) {
+          // 音轨已失效：立即降级静默定位，避免游标被坏音轨锁在最后位置。
+          _scratchFallback = true;
+          _scratchReady = false;
+          _scratchAvailable = false;
+          _scratchPoll?.cancel();
+          _emit();
           return;
         }
         _positionMs = actual.clamp(_scratchWindowStartMs, _scratchWindowEndMs);
         _emit();
+        unawaited(ensureWaveform());
       } catch (_) {
         // 单次轮询失败保留目标映射；下一次继续校正。
       }
     });
   }
 
-  void updateScratchRate(double rate) {
+  /// 手势位移（时间轴毫秒，向右/向前为正）；一次事件只推进一次绝对位置。
+  ///
+  /// 与 [updateScratchRate] 分离：速率只驱动原生音高，位置不再按速率二次积分，
+  /// 因此单事件短拖也能立即落在真实拖动目标，而不是因首个时间差为 0 留在起手处。
+  void updateScratchDisplacement(int deltaMs) {
     if (_phase != PlaybackPhase.scratching) return;
-    final double clamped = rate.isFinite ? rate.clamp(-4.0, 4.0) : 0;
-    final int now = _scratchClock.elapsedMilliseconds;
-    final int delta = _lastScratchTickMs == 0 ? 0 : now - _lastScratchTickMs;
-    _lastScratchTickMs = now;
-    if (delta > 0 && delta < 200) {
-      final PlaybackTimeline? timeline = _timeline;
-      final int lower = _scratchFallback
-          ? (timeline?.startMs ?? _positionMs)
-          : _scratchWindowStartMs;
-      final int upper = _scratchFallback
-          ? (timeline?.endMs ?? _positionMs)
-          : _scratchWindowEndMs;
-      _positionMs = (_positionMs + (clamped * delta).round()).clamp(
-        lower,
-        upper,
-      );
-    }
+    if (_scratchToken == 0 || deltaMs == 0) return;
+    final PlaybackTimeline? timeline = _timeline;
+    final bool nativeWindow = _scratchReady && !_scratchFallback;
+    final int lower = nativeWindow
+        ? _scratchWindowStartMs
+        : (timeline?.startMs ?? _positionMs);
+    final int upper = nativeWindow
+        ? _scratchWindowEndMs
+        : (timeline?.endMs ?? _positionMs);
+    final int next = (_positionMs + deltaMs).clamp(lower, upper);
+    if (next == _positionMs) return;
+    _positionMs = next;
     _emit();
-    if (!_scratchFallback) unawaited(_setScratchRate(clamped));
+    unawaited(ensureWaveform());
   }
 
-  Future<void> _setScratchRate(double rate) async {
+  void updateScratchRate(double rate) {
+    if (_phase != PlaybackPhase.scratching) return;
+    final int token = _scratchToken;
+    if (token == 0) return;
+    final double clamped = rate.isFinite ? rate.clamp(-4.0, 4.0) : 0;
+    _scratchLastRate = clamped;
+    _emit();
+    // 启动未就绪前只记录最新速率，绝不提前出声；就绪后由 beginScratch 交接。
+    if (_scratchReady && !_scratchFallback) {
+      unawaited(_setScratchRate(token, clamped));
+    }
+  }
+
+  Future<void> _setScratchRate(int token, double rate) async {
     try {
-      await _scratch.setRate(rate, smoothing: _config.enabled);
+      await _scratch.setRate(
+        rate,
+        gestureId: token,
+        smoothing: _config.enabled,
+      );
     } catch (_) {
       // 单次速率更新失败不改变 UI；下一次拖动事件会重试。
     }
@@ -566,14 +668,19 @@ final class PlaybackController extends ValueNotifier<PlaybackUi> {
   Future<void> endScratch() async {
     if (_phase != PlaybackPhase.scratching) return;
     final int generation = _generation;
-    _scratchPoll?.cancel();
-    _scratchClock.stop();
+    final int token = _scratchToken;
+    final bool ready = _scratchReady;
     final bool fallback = _scratchFallback;
+    // 立即失效当前手势，任何迟到的 start/release 都不得写入之后的手势。
+    _scratchToken = 0;
+    _scratchReady = false;
     _scratchFallback = false;
+    _scratchPoll?.cancel();
     int finalPosition = _positionMs;
-    if (!fallback) {
+    if (ready && !fallback) {
       try {
         finalPosition = await _scratch.release(
+          gestureId: token,
           tapeStopMs: _config.enabled ? _config.tapeStopMs : 0,
           easing: _config.easing,
         );
@@ -581,42 +688,59 @@ final class PlaybackController extends ValueNotifier<PlaybackUi> {
         // 原生停止失败时保留拖动估算位置，不静默跳到别处。
       }
       if (_disposed || generation != _generation) return;
-    }
-    final PlaybackTimeline? timeline = _timeline;
-    final int lower = fallback
-        ? (timeline?.startMs ?? finalPosition)
-        : _scratchWindowStartMs;
-    final int upper = fallback
-        ? (timeline?.endMs ?? finalPosition)
-        : _scratchWindowEndMs;
-    finalPosition = finalPosition.clamp(lower, upper);
-    if (fallback && timeline != null) {
-      finalPosition = timeline.clampSeekMs(finalPosition);
+      if (token != _scratchLatestToken) return; // 已有更新手势，旧结果不得污染。
+      finalPosition = finalPosition.clamp(
+        _scratchWindowStartMs,
+        _scratchWindowEndMs,
+      );
+    } else {
+      // 短拖未就绪或后端不可用：静默落到手势目标，不等待、不出声。
+      final PlaybackTimeline? timeline = _timeline;
+      if (timeline != null) {
+        finalPosition = timeline.clampSeekMs(finalPosition);
+      }
+      unawaited(_stopScratchToken(token));
     }
     _positionMs = finalPosition;
     _phase = PlaybackPhase.paused;
     _emit();
+    unawaited(ensureWaveform());
     if (_disposed || generation != _generation) return;
+    if (token != _scratchLatestToken) return;
     // TapeStop/静默回退结束后只同步普通播放器的暂停位置，绝不自动恢复播放。
     await _engine.seekToSessionMs(_positionMs);
   }
 
   Future<void> cancelScratch() async {
     if (_phase != PlaybackPhase.scratching) return;
-    _scratchPoll?.cancel();
-    _scratchClock.stop();
+    final int generation = _generation;
+    final int token = _scratchToken;
+    final bool ready = _scratchReady;
     final bool fallback = _scratchFallback;
+    _scratchToken = 0;
+    _scratchReady = false;
     _scratchFallback = false;
-    if (!fallback) {
-      try {
-        final int actual = await _scratch.stop();
-        _positionMs = actual.clamp(_scratchWindowStartMs, _scratchWindowEndMs);
-      } catch (_) {
-        // 忽略停止错误；位置保持最后估算。
-      }
+    _scratchPoll?.cancel();
+    await _stopScratchToken(token);
+    if (_disposed || generation != _generation) return;
+    if (token != _scratchLatestToken) return;
+    if (ready && !fallback) {
+      _positionMs = _positionMs.clamp(
+        _scratchWindowStartMs,
+        _scratchWindowEndMs,
+      );
     }
     _phase = PlaybackPhase.paused;
     _emit();
+  }
+
+  /// 只停止指定手势；原生按 token 忽略已被新手势覆盖的迟到停止。
+  Future<void> _stopScratchToken(int token) async {
+    try {
+      await _scratch.stop(gestureId: token);
+    } catch (_) {
+      // 通道不可用或手势已结束。
+    }
   }
 
   // ---- 配置与波形 ----
@@ -634,39 +758,136 @@ final class PlaybackController extends ValueNotifier<PlaybackUi> {
     if (source != null) applyScratchEnabled(source.value);
   }
 
-  /// 懒加载真实波形；失败不阻塞播放，仅暴露可见消息。
-  Future<void> ensureWaveform() async {
-    if (_waveformLoading || _amplitudes.isNotEmpty) return;
+  /// 懒加载当前位置附近的真实波形窗口。
+  ///
+  /// 只解码当前位置所在块及其相邻块（合计约 4 分钟），每块解出即增量交付；离开已
+  /// 覆盖范围或跳到别处时用新令牌重发，旧请求最多再等正在解码的一块就停止派发。
+  /// 失败不阻塞播放；页面只在当前视口没有真实包络时提示原因。
+  Future<void> ensureWaveform({bool force = false}) async {
     final PlaybackPlan? plan = _plan;
-    if (plan == null) return;
+    if (plan == null || plan.clips.isEmpty) return;
+    final int target = _positionMs.clamp(plan.startMs, plan.endMs);
+    final int? inFlight = _waveformInFlightTargetMs;
+    if (!force &&
+        inFlight != null &&
+        (target - inFlight).abs() <= PlaybackWaveformSource.loadWindowMs ~/ 3) {
+      return;
+    }
+    if (!force && _waveformCovers(target, plan)) return;
+    await _loadWaveformWindow(plan, target);
+  }
+
+  Future<void> _loadWaveformWindow(PlaybackPlan plan, int target) async {
+    final int request = ++_waveformRequest;
     final int generation = _generation;
-    _waveformLoading = true;
-    _waveformMessage = null;
-    _emit();
+    _waveformInFlightTargetMs = target;
+    final int from = math.max(
+      plan.startMs,
+      target - PlaybackWaveformSource.loadWindowMs,
+    );
+    final int to = math.min(
+      plan.endMs,
+      target + PlaybackWaveformSource.loadWindowMs,
+    );
+    bool changed = false;
+    if (!_waveformLoading) {
+      _waveformLoading = true;
+      changed = true;
+    }
+    if (_waveformMessage != null) {
+      _waveformMessage = null;
+      changed = true;
+    }
+    if (changed) _emit();
     try {
       final List<AmplitudePoint> points = await _waveformSource.load(
         plan,
         sessionId: _sessionId,
-        priorityMs: _positionMs,
+        priorityMs: target,
         onProgress: (List<AmplitudePoint> partial) {
-          if (_disposed || generation != _generation) return;
-          _amplitudes = partial;
+          if (_disposed ||
+              generation != _generation ||
+              request != _waveformRequest) {
+            return;
+          }
+          _mergeWaveform(partial, target);
           _emit();
         },
-        shouldCancel: () => _disposed || generation != _generation,
+        shouldCancel: () =>
+            _disposed ||
+            generation != _generation ||
+            request != _waveformRequest,
       );
-      if (_disposed || generation != _generation) return;
-      _amplitudes = points;
+      if (_disposed ||
+          generation != _generation ||
+          request != _waveformRequest) {
+        return;
+      }
+      _mergeWaveform(points, target);
+      _waveformLoadedFromMs = from;
+      _waveformLoadedToMs = to;
+      _waveformInFlightTargetMs = null;
       _waveformLoading = false;
       _emit();
     } catch (error) {
-      if (_disposed || generation != _generation) return;
+      if (_disposed ||
+          generation != _generation ||
+          request != _waveformRequest) {
+        return;
+      }
+      // 失败也记录覆盖范围：避免播放位置每帧重试同一段坏块。
+      _waveformLoadedFromMs = from;
+      _waveformLoadedToMs = to;
+      _waveformInFlightTargetMs = null;
       _waveformLoading = false;
+      // 记录失败原因；页面只在当前视口仍无数据时展示，视口外的旧波形不误报。
       _waveformMessage = error is PlaybackWaveformException
           ? error.message
           : '波形加载失败：$error';
       _emit();
     }
+  }
+
+  /// 当前位置是否仍在已加载窗口内，且离边缘还有预取距离。
+  bool _waveformCovers(int target, PlaybackPlan plan) {
+    final int? from = _waveformLoadedFromMs;
+    final int? to = _waveformLoadedToMs;
+    if (from == null || to == null) return false;
+    final int prefetch = math.min(
+      PlaybackWaveformSource.loadWindowMs ~/ 2,
+      math.max(1, (to - from) ~/ 4),
+    );
+    final bool needLeft = target - prefetch < from && from > plan.startMs;
+    final bool needRight = target + prefetch > to && to < plan.endMs;
+    return !needLeft && !needRight;
+  }
+
+  /// 合入一块真实包络并丢弃离当前播放点过远的旧点，保持窗口有界。
+  void _mergeWaveform(List<AmplitudePoint> points, int target) {
+    if (points.isEmpty) return;
+    final int retain = PlaybackWaveformSource.loadWindowMs + 30000;
+    final int lower = target - retain;
+    final int upper = target + retain;
+    _waveformPoints.removeWhere(
+      (int ms, AmplitudePoint _) => ms < lower || ms > upper,
+    );
+    for (final AmplitudePoint point in points) {
+      _waveformPoints[point.capturedEndMs] = point;
+    }
+    _amplitudes = _waveformPoints.isEmpty
+        ? const <AmplitudePoint>[]
+        : List<AmplitudePoint>.unmodifiable(_waveformPoints.values);
+  }
+
+  void _resetWaveform() {
+    _waveformRequest++;
+    _waveformPoints.clear();
+    _waveformLoadedFromMs = null;
+    _waveformLoadedToMs = null;
+    _waveformInFlightTargetMs = null;
+    _amplitudes = const <AmplitudePoint>[];
+    _waveformLoading = false;
+    _waveformMessage = null;
   }
 
   // ---- 内部 ----
@@ -685,6 +906,7 @@ final class PlaybackController extends ValueNotifier<PlaybackUi> {
     }
     _positionMs = positionMs;
     _emit();
+    unawaited(ensureWaveform());
   }
 
   void _onEnginePlaying(bool playing) {

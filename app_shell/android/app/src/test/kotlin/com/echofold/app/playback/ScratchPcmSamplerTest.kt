@@ -121,16 +121,17 @@ class ScratchPcmSamplerTest {
     }
 
     @Test
-    fun `seek 到边界重置阻挡 边界帧仍只输出一次`() {
-        val sampler = ScratchPcmSampler(samples(0, 1000, 2000, 3000), channels = 1, sampleRate = 1000, startFrame = 3.0)
-        val out = ShortArray(2)
-        sampler.read(out, 0, 2, step = 1.0)
-        assertEquals(listOf(3000, 0), out.map { it.toInt() })
-
-        sampler.seekToFrame(3.0)
+    fun `步长为零输出静音且游标不移动`() {
+        val sampler = ScratchPcmSampler(samples(100, 200, 300), channels = 1, sampleRate = 1000, startFrame = 1.0)
+        val out = ShortArray(3)
+        sampler.read(out, 0, 3, step = 0.0)
+        assertEquals(listOf(0, 0, 0), out.map { it.toInt() })
+        assertEquals(1.0, sampler.positionFrames(), 1e-9)
         assertFalse(sampler.atBoundary)
-        sampler.read(out, 0, 2, step = 1.0)
-        assertEquals(listOf(3000, 0), out.map { it.toInt() }, "seek 后边界帧可再次输出一次")
-        assertEquals(3.0, sampler.positionFrames(), 1e-9)
+
+        // 停住后反向仍应从当前游标立即恢复，而不是卡死或播直流。
+        sampler.read(out, 0, 2, step = -1.0)
+        assertEquals(listOf(200, 100), out.take(2).map { it.toInt() })
+        assertEquals(0.0, sampler.positionFrames(), 1e-9)
     }
 }

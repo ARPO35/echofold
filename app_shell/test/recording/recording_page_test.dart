@@ -1,10 +1,16 @@
 import 'dart:async';
 import 'dart:ui' as ui;
 
+import 'package:echofold_app/app/app_contract.dart';
 import 'package:echofold_app/domain/models.dart';
 import 'package:echofold_app/data/echo_database.dart';
 import 'package:echofold_app/native/platform_contracts.dart';
 import 'package:echofold_app/native/asr_event_bridge.dart';
+import 'package:echofold_app/playback/playback_controller.dart';
+import 'package:echofold_app/playback/playback_engine.dart';
+import 'package:echofold_app/playback/playback_media_source.dart';
+import 'package:echofold_app/playback/playback_planner.dart';
+import 'package:echofold_app/playback/scratch_audio.dart' show ScratchConfig;
 import 'package:echofold_app/ui/recording/recording_platform.dart';
 import 'package:echofold_app/ui/recording/amplitude_strip.dart';
 import 'package:echofold_app/ui/recording/recording_app_controller.dart';
@@ -27,7 +33,8 @@ Future<RecordingAppController> _mount(WidgetTester tester, RecordingController c
     {bool reduceMotion = false,
     double textScale = 1,
     AsrEventBridge? asrBridge,
-    FakeCatalogPort? catalog}) async {
+    FakeCatalogPort? catalog,
+    PlaybackController? playback}) async {
   final database = EchoDatabase.inMemory();
   final app = buildTestAppController(
     database: database,
@@ -35,6 +42,7 @@ Future<RecordingAppController> _mount(WidgetTester tester, RecordingController c
     bridge: asrBridge ??
         AsrEventBridge(eventStream: const Stream<Object?>.empty()),
     catalog: catalog,
+    playback: playback,
   );
   addTearDown(() async {
     await app.disposeController();
@@ -102,6 +110,91 @@ final class _CountingPlatform implements RecordingPlatform {
     if (method == PlatformMethods.recordingSnapshot) snapshots++;
     return delegate.invoke(method, arguments);
   }
+}
+
+final class _PlaybackStubEngine implements PlaybackAudioEngine {
+  final StreamController<int> _positions = StreamController<int>.broadcast();
+  final StreamController<bool> _playing = StreamController<bool>.broadcast();
+
+  @override
+  Stream<int> get positionSessionMs => _positions.stream;
+
+  @override
+  Stream<bool> get playing => _playing.stream;
+
+  @override
+  int get positionMs => 0;
+
+  @override
+  bool get isPlaying => false;
+
+  @override
+  Future<LoadedPlayback> load(
+    PlaybackPlan plan, {
+    required int initialSessionMs,
+  }) =>
+      throw UnimplementedError('页面渲染测试不加载真实媒体');
+
+  @override
+  Future<void> play() async {}
+
+  @override
+  Future<void> pause() async {}
+
+  @override
+  Future<void> seekToSessionMs(int sessionMs) async {}
+
+  @override
+  Future<void> setSpeed(double speed) async {}
+
+  @override
+  Future<void> unload() async {}
+
+  @override
+  Future<void> dispose() async {
+    await _positions.close();
+    await _playing.close();
+  }
+}
+
+final class _PlaybackStubSource implements PlaybackMediaSource {
+  @override
+  Future<PlaybackPlan> loadPlan(
+    String sessionId, {
+    int? startMs,
+    int? endMs,
+    List<String>? chunkIds,
+  }) =>
+      throw UnimplementedError('页面渲染测试不读取真实播放计划');
+}
+
+/// 直接构造一个已激活的播放视图，只验证页面如何呈现波形与空视口提示。
+PlaybackController _playbackView({
+  required int positionMs,
+  int durationMs = 120000,
+  List<AmplitudePoint> amplitudes = const <AmplitudePoint>[],
+  bool waveformLoading = false,
+  String? waveformMessage,
+}) {
+  final PlaybackController playback = PlaybackController(
+    engine: _PlaybackStubEngine(),
+    source: _PlaybackStubSource(),
+  );
+  playback.value = PlaybackUi(
+    sessionId: 's1',
+    segmentId: null,
+    phase: PlaybackPhase.ready,
+    playing: false,
+    positionMs: positionMs,
+    durationMs: durationMs,
+    speed: 1,
+    amplitudes: amplitudes,
+    waveformLoading: waveformLoading,
+    scratch: const ScratchConfig(),
+    scratchAvailable: false,
+    waveformMessage: waveformMessage,
+  );
+  return playback;
 }
 
 void main() {
@@ -923,6 +1016,53 @@ void main() {
       final Rect rect = tester.getRect(find.byType(PlaybackSpeedCapsule));
       expect(rect.left, greaterThanOrEqualTo(0));
       expect(rect.right, lessThanOrEqualTo(320));
+    });
+  });
+
+  group('回放波形空视口提示', () {
+    testWidgets('加载中且视口无样本时显示加载提示', (WidgetTester tester) async {
+      final PlaybackController playback = _playbackView(
+        positionMs: 0,
+        waveformLoading: true,
+      );
+      await _mount(tester, controller, playback: playback);
+      expect(find.byKey(const Key('playback-waveform-status')), findsOneWidget);
+      expect(find.text('正在加载波形…'), findsOneWidget);
+    });
+
+    testWidgets('缓存只有远处旧点时仍提示当前视口暂无波形', (WidgetTester tester) async {
+      final PlaybackController playback = _playbackView(
+        positionMs: 60000,
+        amplitudes: const <AmplitudePoint>[
+          AmplitudePoint(monoNs: 0, capturedEndMs: 0, rms: 0.5, peak: 0.5),
+        ],
+      );
+      await _mount(tester, controller, playback: playback);
+      expect(find.byKey(const Key('playback-waveform-status')), findsOneWidget);
+      expect(find.text('此处暂无波形'), findsOneWidget);
+    });
+
+    testWidgets('视口内有真实包络时不显示空提示', (WidgetTester tester) async {
+      final PlaybackController playback = _playbackView(
+        positionMs: 60000,
+        amplitudes: const <AmplitudePoint>[
+          AmplitudePoint(monoNs: 0, capturedEndMs: 60000, rms: 0.5, peak: 0.5),
+        ],
+      );
+      await _mount(tester, controller, playback: playback);
+      expect(find.byKey(const Key('playback-waveform-status')), findsNothing);
+    });
+
+    testWidgets('解码失败显示失败文案且主控制仍可播放', (WidgetTester tester) async {
+      final PlaybackController playback = _playbackView(
+        positionMs: 0,
+        waveformMessage: '无法解码历史波形',
+      );
+      await _mount(tester, controller, playback: playback);
+      expect(find.text('无法解码历史波形'), findsOneWidget);
+      final FilledButton button =
+          tester.widget<FilledButton>(find.byKey(_main));
+      expect(button.onPressed, isNotNull, reason: '波形缺失不能阻塞播放');
     });
   });
 }

@@ -188,17 +188,22 @@ final class _FakeWaveform implements PlaybackWaveformSource {
 final class _FakeScratch implements ScratchAudioPort {
   _FakeScratch({this.gate});
 
+  /// 只作用于下一次 start；测试可在第二次拖动前替换。
   Completer<ScratchSession>? gate;
   ScratchException? startError;
+  bool positionUnavailable = false;
   final List<List<ScratchSegment>> startedSegments = <List<ScratchSegment>>[];
   final List<int> startedPositions = <int>[];
+  final List<int> startedGestures = <int>[];
   final List<double> rates = <double>[];
   final List<bool> smoothing = <bool>[];
+  final List<int> seekPositions = <int>[];
   int releaseCalls = 0;
   int stopCalls = 0;
   int releaseResult = 0;
   int currentPosition = 0;
   int releaseTapeStopMs = -1;
+  int? _activeGesture;
 
   List<String> get startedPaths => startedSegments
       .expand((List<ScratchSegment> segments) => segments)
@@ -207,21 +212,27 @@ final class _FakeScratch implements ScratchAudioPort {
 
   @override
   Future<ScratchSession> start({
+    required int gestureId,
     required String sessionId,
     required List<ScratchSegment> segments,
     required int positionMs,
     required double rate,
     bool smoothing = true,
   }) async {
+    startedGestures.add(gestureId);
     startedSegments.add(segments);
     startedPositions.add(positionMs);
     this.smoothing.add(smoothing);
     if (startError != null) throw startError!;
-    currentPosition = positionMs;
     final Completer<ScratchSession>? pending = gate;
     if (pending != null) {
-      return pending.future;
+      final ScratchSession session = await pending.future;
+      _activeGesture = gestureId;
+      currentPosition = session.positionMs;
+      return session;
     }
+    _activeGesture = gestureId;
+    currentPosition = positionMs;
     final int windowStart = math.max(
       segments.first.sessionStartMs,
       positionMs - 6000,
@@ -238,30 +249,57 @@ final class _FakeScratch implements ScratchAudioPort {
   }
 
   @override
-  Future<void> setRate(double rate, {bool smoothing = true}) async {
+  Future<void> setRate(
+    double rate, {
+    required int gestureId,
+    bool smoothing = true,
+  }) async {
+    if (_activeGesture != gestureId) return;
     rates.add(rate);
     this.smoothing.add(smoothing);
   }
 
   @override
+  Future<void> seek({
+    required int gestureId,
+    required int positionMs,
+  }) async {
+    if (_activeGesture != gestureId) return;
+    currentPosition = positionMs;
+    seekPositions.add(positionMs);
+  }
+
+  @override
   Future<int> release({
+    required int gestureId,
     required int tapeStopMs,
     required TapeStopEasing easing,
   }) async {
+    if (_activeGesture != gestureId) return currentPosition;
     releaseCalls += 1;
     releaseTapeStopMs = tapeStopMs;
     currentPosition = releaseResult;
+    _activeGesture = null;
     return releaseResult;
   }
 
   @override
-  Future<int> stop() async {
+  Future<int> stop({int? gestureId}) async {
+    if (gestureId != null &&
+        _activeGesture != null &&
+        _activeGesture != gestureId) {
+      return currentPosition;
+    }
     stopCalls += 1;
+    _activeGesture = null;
     return currentPosition;
   }
 
   @override
-  Future<int> positionMs() async => currentPosition;
+  Future<int> positionMs({required int gestureId}) async {
+    if (positionUnavailable || _activeGesture != gestureId) return -1;
+    return currentPosition;
+  }
 
   @override
   Future<void> dispose() async {}
@@ -545,6 +583,199 @@ void main() {
       expect(scratch.rates.last, -1.5);
       await controller.endScratch();
       expect(scratch.releaseTapeStopMs, 0, reason: '缓动关闭时立即停止');
+    });
+
+    test('挂起阶段按位移推进绝对位置，就绪后先 seek 再补发最新速率', () async {
+      final _FakeEngine engine = _FakeEngine();
+      final _FakeSource source = _FakeSource(<String, PlaybackPlan>{
+        's1': _contiguousPlan('s1'),
+      });
+      final Completer<ScratchSession> gate = Completer<ScratchSession>();
+      final _FakeScratch scratch = _FakeScratch(gate: gate);
+      final PlaybackController controller = _controller(
+        engine: engine,
+        source: source,
+        scratch: scratch,
+      );
+      addTearDown(controller.dispose);
+
+      await controller.startAt('s1', 1000);
+      final Future<void> pending = controller.beginScratch();
+      await Future<void>.delayed(Duration.zero);
+      controller.updateScratchDisplacement(400);
+      controller.updateScratchRate(-1.5);
+      expect(scratch.rates, isEmpty, reason: '未就绪不得提前出声');
+      expect(controller.value.positionMs, 1400);
+
+      gate.complete(
+        const ScratchSession(
+          positionMs: 1000,
+          windowStartMs: 0,
+          windowEndMs: 2000,
+        ),
+      );
+      await pending;
+
+      expect(controller.value.phase, PlaybackPhase.scratching);
+      expect(scratch.seekPositions.last, 1400, reason: '挂起位移要交接给采样游标');
+      expect(scratch.rates.last, -1.5, reason: '就绪后补发本手势最新速率');
+      expect(controller.value.positionMs, 1400, reason: '首个 poll 不得回跳');
+    });
+
+    test('短拖未就绪松手立即静默 seek 到目标且不调用 release', () async {
+      final _FakeEngine engine = _FakeEngine();
+      final _FakeSource source = _FakeSource(<String, PlaybackPlan>{
+        's1': _contiguousPlan('s1'),
+      });
+      final Completer<ScratchSession> gate = Completer<ScratchSession>();
+      final _FakeScratch scratch = _FakeScratch(gate: gate);
+      final PlaybackController controller = _controller(
+        engine: engine,
+        source: source,
+        scratch: scratch,
+      );
+      addTearDown(controller.dispose);
+
+      await controller.startAt('s1', 1000);
+      final Future<void> pending = controller.beginScratch();
+      await Future<void>.delayed(Duration.zero);
+      controller.updateScratchDisplacement(320);
+      await controller.endScratch();
+
+      expect(controller.value.phase, PlaybackPhase.paused);
+      expect(controller.value.positionMs, 1320);
+      expect(engine.seeks.last, 1320);
+      expect(scratch.releaseCalls, 0, reason: '未就绪的短拖不等待 TapeStop');
+      expect(scratch.rates, isEmpty);
+
+      gate.complete(
+        const ScratchSession(
+          positionMs: 1000,
+          windowStartMs: 0,
+          windowEndMs: 2000,
+        ),
+      );
+      await pending;
+      expect(controller.value.phase, PlaybackPhase.paused);
+      expect(controller.value.positionMs, 1320, reason: '迟到的 start 不得覆盖松手目标');
+    });
+
+    test('旧手势 start 迟到只停止自己，不污染已开始的新手势', () async {
+      final _FakeEngine engine = _FakeEngine();
+      final _FakeSource source = _FakeSource(<String, PlaybackPlan>{
+        's1': _contiguousPlan('s1'),
+      });
+      final Completer<ScratchSession> first = Completer<ScratchSession>();
+      final Completer<ScratchSession> second = Completer<ScratchSession>();
+      final _FakeScratch scratch = _FakeScratch(gate: first);
+      final PlaybackController controller = _controller(
+        engine: engine,
+        source: source,
+        scratch: scratch,
+      );
+      addTearDown(controller.dispose);
+
+      await controller.startAt('s1', 1000);
+      final Future<void> firstStart = controller.beginScratch();
+      await Future<void>.delayed(Duration.zero);
+      await controller.endScratch();
+
+      scratch.gate = second;
+      final Future<void> secondStart = controller.beginScratch();
+      await Future<void>.delayed(Duration.zero);
+      expect(controller.value.phase, PlaybackPhase.scratching);
+
+      first.complete(
+        const ScratchSession(
+          positionMs: 500,
+          windowStartMs: 0,
+          windowEndMs: 2000,
+        ),
+      );
+      await firstStart;
+      expect(controller.value.phase, PlaybackPhase.scratching);
+      expect(controller.value.positionMs, 1000, reason: '旧 start 的落点不得写入新手势');
+
+      second.complete(
+        const ScratchSession(
+          positionMs: 1000,
+          windowStartMs: 0,
+          windowEndMs: 2000,
+        ),
+      );
+      await secondStart;
+      expect(controller.value.positionMs, 1000);
+      expect(scratch.startedGestures.toSet(), hasLength(2));
+    });
+
+    test('从块头向左拖仍包含上一真实相邻块', () async {
+      final _FakeEngine engine = _FakeEngine();
+      final _FakeSource source = _FakeSource(<String, PlaybackPlan>{
+        's1': _contiguousPlan('s1'),
+      });
+      final _FakeScratch scratch = _FakeScratch();
+      final PlaybackController controller = _controller(
+        engine: engine,
+        source: source,
+        scratch: scratch,
+      );
+      addTearDown(controller.dispose);
+
+      await controller.startAt('s1', 1050);
+      await controller.beginScratch();
+      expect(scratch.startedSegments.single, hasLength(2));
+      expect(scratch.startedSegments.single.first.sessionEndMs, 1000);
+      await controller.endScratch();
+    });
+
+    test('部分片段把块内 startMs 一起交给原生解码', () async {
+      final _FakeEngine engine = _FakeEngine();
+      final _FakeSource source = _FakeSource(<String, PlaybackPlan>{
+        's1': _plan('s1'),
+      });
+      final _FakeScratch scratch = _FakeScratch();
+      final PlaybackController controller = _controller(
+        engine: engine,
+        source: source,
+        scratch: scratch,
+      );
+      addTearDown(controller.dispose);
+
+      await controller.startSegment('s1', 'seg-1', startMs: 2500, endMs: 3000);
+      await controller.beginScratch();
+      final ScratchSegment segment = scratch.startedSegments.single.single;
+      expect(segment.startMs, 500, reason: '2500ms 在 2000ms 起的块内偏移 500ms');
+      expect(segment.sessionStartMs, 2500);
+      await controller.endScratch();
+    });
+
+    test('已知无有声能力时仍用同一拖动方向静默定位', () async {
+      final _FakeEngine engine = _FakeEngine();
+      final _FakeSource source = _FakeSource(<String, PlaybackPlan>{
+        's1': _contiguousPlan('s1'),
+      });
+      final _FakeScratch scratch = _FakeScratch()
+        ..startError = const ScratchException('SCRATCH_UNAVAILABLE', '未注册');
+      final PlaybackController controller = _controller(
+        engine: engine,
+        source: source,
+        scratch: scratch,
+      );
+      addTearDown(controller.dispose);
+
+      await controller.startAt('s1', 1000);
+      // 第一次失败后能力标记为 false；第二次拖动不再尝试原生。
+      await controller.beginScratch();
+      await controller.endScratch();
+      final int startsBefore = scratch.startedSegments.length;
+
+      await controller.beginScratch();
+      controller.updateScratchDisplacement(-300);
+      controller.updateScratchRate(-2);
+      expect(controller.value.positionMs, 700);
+      await controller.endScratch();
+      expect(scratch.startedSegments.length, startsBefore);
+      expect(engine.seeks.last, 700);
     });
 
     test('倍速只接受正向值并下发给普通播放器', () async {

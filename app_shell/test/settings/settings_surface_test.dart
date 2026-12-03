@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:echofold_app/data/echo_database.dart';
 import 'package:echofold_app/native/asr_event_bridge.dart';
 import 'package:echofold_app/ui/diagnostics/frame_timing_monitor.dart';
@@ -29,7 +31,7 @@ final class _FakeSource implements FrameTimingsSource {
 }
 
 void main() {
-  testWidgets('设置顶层四分类可进入，旧控件保留且性能指标独立开关', (WidgetTester tester) async {
+  testWidgets('设置顶层五分类可进入，回放独立搓碟缓动，调试仅性能/诊断/导出', (WidgetTester tester) async {
     tester.view.physicalSize = const Size(1200, 2600);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
@@ -66,6 +68,7 @@ void main() {
     expect(find.byKey(const Key('settings-category-model')), findsOneWidget);
     expect(find.byKey(const Key('settings-category-llm')), findsOneWidget);
     expect(find.byKey(const Key('settings-category-correction')), findsOneWidget);
+    expect(find.byKey(const Key('settings-category-playback')), findsOneWidget);
     expect(find.byKey(const Key('settings-category-debug')), findsOneWidget);
 
     await tester.tap(find.byKey(const Key('settings-category-model')));
@@ -87,15 +90,29 @@ void main() {
     expect(find.byKey(const Key('llm-threshold-l1-chars')), findsOneWidget);
     expect(find.byKey(const Key('llm-base-url')), findsNothing);
 
+    // 搓碟缓动归入独立「回放」页，默认开启，点击即持久化关闭。
+    await tester.tap(find.byKey(const Key('settings-back')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('settings-category-playback')));
+    await tester.pumpAndSettle();
+    final Finder scrub = find.byKey(const Key('scrub-easing-toggle'));
+    expect(scrub, findsOneWidget);
+    expect(tester.widget<SwitchListTile>(scrub).value, isTrue);
+    await tester.tap(scrub);
+    await tester.pumpAndSettle();
+    expect(settings.scrubEasing, isFalse);
+    expect(tester.widget<SwitchListTile>(scrub).value, isFalse);
+
+    // 调试配置只保留性能、诊断与导出，不再含搓碟缓动。
     await tester.tap(find.byKey(const Key('settings-back')));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('settings-category-debug')));
     await tester.pumpAndSettle();
-
+    expect(find.byKey(const Key('scrub-easing-toggle')), findsNothing);
     expect(find.text('性能折线图'), findsOneWidget);
     expect(find.byKey(const Key('export-audio')), findsOneWidget);
     expect(find.byKey(const Key('refresh-diagnostics')), findsOneWidget);
-    expect(find.byKey(const Key('scrub-easing-toggle')), findsOneWidget);
+
     final Finder master = find.byKey(const Key('performance-monitoring-toggle'));
     await tester.ensureVisible(master);
     expect(tester.widget<SwitchListTile>(master).value, isFalse);
@@ -110,18 +127,65 @@ void main() {
     await tester.pump();
     expect(settings.performanceMetrics, contains(PerformanceMetric.gpu));
 
-    final Finder scrub = find.byKey(const Key('scrub-easing-toggle'));
-    await tester.ensureVisible(scrub);
-    expect(tester.widget<SwitchListTile>(scrub).value, isTrue);
-    await tester.tap(scrub);
-    await tester.pump();
-    expect(settings.scrubEasing, isFalse);
-
     await tester.ensureVisible(master);
     await tester.tap(master);
     await tester.pumpAndSettle();
     expect(settings.performance.enabled, isFalse);
     expect(source.callbacks, isEmpty);
+  });
+
+  testWidgets('搓碟缓动启动加载即取存储值，外部切换经 ValueListenable 即时刷新', (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(1200, 2600);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+
+    final EchoDatabase database = EchoDatabase.inMemory();
+    await database.into(database.settings).insertOnConflictUpdate(
+          SettingRow(
+            settingKey: AppSettings.storageKey,
+            settingValue: jsonEncode(<String, Object?>{'scrubEasing': false}),
+          ),
+        );
+    final FakeRecordingPlatform platform = FakeRecordingPlatform();
+    final RecordingController recording = RecordingController(platform: platform);
+    final RecordingAppController app = buildTestAppController(
+      database: database,
+      recording: recording,
+      bridge: AsrEventBridge(eventStream: const Stream<Object?>.empty()),
+    );
+    // 不显式 await load：挂载后由启动加载把存储的 false 灌入界面。
+    final AppSettings settings = AppSettings(
+      database,
+      performance: FrameTimingMonitor(source: _FakeSource()),
+    );
+    addTearDown(() async {
+      settings.dispose();
+      await app.disposeController();
+      await database.close();
+      recording.dispose();
+      await platform.dispose();
+    });
+
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: SettingsSurface(app: app, admin: app, settings: settings),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('settings-category-playback')));
+    await tester.pumpAndSettle();
+
+    final Finder scrub = find.byKey(const Key('scrub-easing-toggle'));
+    await tester.ensureVisible(scrub);
+    expect(tester.widget<SwitchListTile>(scrub).value, isFalse,
+        reason: '启动加载应即时反映持久化的 false');
+    expect(settings.scrubEasing, isFalse);
+
+    // 外部（例如播放集成）切换运行时值也应立即反映到开关。
+    await settings.setScrubEasing(true);
+    await tester.pumpAndSettle();
+    expect(tester.widget<SwitchListTile>(scrub).value, isTrue,
+        reason: 'ValueListenable 让外部切换即时刷新');
   });
 
   testWidgets('叠图显示当前值与单位，GPU 无数据为破折号且关闭后不占位', (WidgetTester tester) async {
@@ -160,6 +224,65 @@ void main() {
     await settings.setPerformanceEnabled(false);
     await tester.pump();
     expect(find.byKey(const Key('frame-timing-chart')), findsNothing);
+  });
+
+  testWidgets('性能卡片区域穿透：开启与关闭时下方重叠按钮都可点击', (WidgetTester tester) async {
+    final AppSettings settings = AppSettings(
+      null,
+      performance: FrameTimingMonitor(source: _FakeSource()),
+    );
+    addTearDown(settings.dispose);
+    await settings.load();
+
+    int taps = 0;
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: SizedBox.expand(
+          child: Stack(
+            children: <Widget>[
+              // 真实可点击按钮，铺在卡片将覆盖的右上角区域下方。
+              Positioned.fill(
+                child: Align(
+                  alignment: Alignment.topRight,
+                  child: SizedBox(
+                    width: 320,
+                    height: 220,
+                    child: ElevatedButton(
+                      key: const Key('under-chart-button'),
+                      onPressed: () => taps++,
+                      child: const Text('卡片下方按钮'),
+                    ),
+                  ),
+                ),
+              ),
+              PerformanceChartOverlay(settings: settings),
+            ],
+          ),
+        ),
+      ),
+    ));
+    await tester.pump();
+
+    // 开启：卡片存在并与按钮重叠，点击重叠处应命中按钮而非卡片。
+    await settings.setPerformanceEnabled(true);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('frame-timing-chart')), findsOneWidget);
+    final Rect chartRect = tester.getRect(find.byKey(const Key('frame-timing-chart')));
+    final Rect buttonRect = tester.getRect(find.byKey(const Key('under-chart-button')));
+    expect(buttonRect.contains(chartRect.center), isTrue,
+        reason: '测试需保证卡片与按钮真实重叠才有意义');
+    await tester.tapAt(chartRect.center);
+    await tester.pump();
+    expect(taps, 1, reason: '卡片已有 IgnorePointer，点击应穿透到下方按钮');
+
+    // 关闭：卡片不占位，同样位置仍可点击。
+    await settings.setPerformanceEnabled(false);
+    await tester.pump();
+    expect(find.byKey(const Key('frame-timing-chart')), findsNothing);
+    await tester.tapAt(chartRect.center);
+    await tester.pump();
+    expect(taps, 2);
+    await tester.pumpAndSettle();
   });
 }
 

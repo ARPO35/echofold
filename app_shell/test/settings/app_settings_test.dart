@@ -110,4 +110,30 @@ void main() {
       PerformanceMetric.raster,
     });
   });
+
+  test('搓碟缓动经 listenable 发布启动值与切换，持久化 false 可恢复', () async {
+    await db.into(db.settings).insertOnConflictUpdate(
+          SettingRow(
+            settingKey: AppSettings.storageKey,
+            settingValue: jsonEncode(<String, Object?>{'scrubEasing': false}),
+          ),
+        );
+    final AppSettings settings =
+        AppSettings(db, performance: FrameTimingMonitor(source: _FakeSource()));
+    addTearDown(settings.dispose);
+    await settings.load();
+
+    // 启动加载把存储的 false 灌入运行时 listenable，界面据此即时更新。
+    expect(settings.scrubEasingListenable.value, isFalse);
+    expect(settings.scrubEasing, isFalse);
+
+    bool fired = false;
+    void listener() => fired = true;
+    settings.scrubEasingListenable.addListener(listener);
+    addTearDown(() => settings.scrubEasingListenable.removeListener(listener));
+
+    await settings.setScrubEasing(true);
+    expect(settings.scrubEasingListenable.value, isTrue);
+    expect(fired, isTrue, reason: '切换应经 ValueListenable 通知订阅者');
+  });
 }
