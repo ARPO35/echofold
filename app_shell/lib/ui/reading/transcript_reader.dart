@@ -65,13 +65,21 @@ class _TranscriptReaderState extends State<TranscriptReader> {
   final ScrollController _scroll = ScrollController();
   final GlobalKey _viewportKey = GlobalKey();
   final Map<String, GlobalKey> _flowKeys = <String, GlobalKey>{};
+  final Map<String, GlobalKey> _flowBodyKeys = <String, GlobalKey>{};
   final Map<String, GlobalKey> _gapKeys = <String, GlobalKey>{};
+
+  /// 每个正文流顶部的固定间距；拆分/合并高度预算必须与它一致。
+  static const double _flowTopSpacing = 6;
 
   List<TranscriptFlow> _flows = const <TranscriptFlow>[];
   Map<String, TranscriptFlow> _flowOfSegment = const <String, TranscriptFlow>{};
 
   /// 流 ID → 本次更新前仍留在该流中的旧文字前缀，用于内容变化时交叉过渡。
   Map<String, String> _outgoingText = const <String, String>{};
+
+  /// 流 ID → 本次分组变化首帧的旧布局高度预算（见
+  /// [ReadingFlowMotion.previousHeight]）；纯矫正时为空。
+  Map<String, double> _previousHeights = const <String, double>{};
   contract.TranscriptUiState _last = const contract.TranscriptUiState.empty();
   EchoMotion _motion = EchoMotion.standard;
   bool _userScrolling = false;
@@ -169,10 +177,12 @@ class _TranscriptReaderState extends State<TranscriptReader> {
 
   void _resetSession() {
     _flowKeys.clear();
+    _flowBodyKeys.clear();
     _gapKeys.clear();
     _flows = const <TranscriptFlow>[];
     _flowOfSegment = const <String, TranscriptFlow>{};
     _outgoingText = const <String, String>{};
+    _previousHeights = const <String, double>{};
   }
 
   void _handleControllerChanged() {
@@ -228,6 +238,14 @@ class _TranscriptReaderState extends State<TranscriptReader> {
       return;
     }
     setState(() {});
+    if (_previousHeights.isNotEmpty) {
+      // 预算只服务分组变化后的首帧；离屏未挂载的流滚入时不应补播旧预算。
+      WidgetsBinding.instance.addPostFrameCallback((Duration _) {
+        if (mounted) {
+          _previousHeights = const <String, double>{};
+        }
+      });
+    }
     if (!contentChanged) {
       return;
     }
@@ -339,10 +357,12 @@ class _TranscriptReaderState extends State<TranscriptReader> {
     _flows = flows;
     _flowOfSegment = bySegment;
     _outgoingText = _computeOutgoingText(flows, previousFlows);
+    _previousHeights = _computePreviousHeights(flows, previousFlows);
     final Set<String> alive = <String>{
       for (final TranscriptFlow flow in flows) flow.id,
     };
     _flowKeys.removeWhere((String key, _) => !alive.contains(key));
+    _flowBodyKeys.removeWhere((String key, _) => !alive.contains(key));
     _gapKeys.removeWhere((String key, _) => !alive.contains(key));
   }
 
@@ -376,6 +396,115 @@ class _TranscriptReaderState extends State<TranscriptReader> {
     return outgoing;
   }
 
+  /// 分组集合变化（拆分/合并）后，旧布局给每个受影响新流留下的高度预算。
+  ///
+  /// 用旧流实际已布局的高度与旧段在旧流中的 offsets/旧文字长度分配，不读取
+  /// 矫正后的新字符数；同时补偿固定流间距：拆分多出的间距从正文预算中扣除，
+  /// 合并省下的间距补回保留流，使过渡首帧总高≈旧总高，邻段不瞬移。
+  Map<String, double> _computePreviousHeights(
+    List<TranscriptFlow> flows,
+    List<TranscriptFlow>? previousFlows,
+  ) {
+    if (previousFlows == null || previousFlows.isEmpty) {
+      return const <String, double>{};
+    }
+    final Map<String, TranscriptFlow> previousById = <String, TranscriptFlow>{
+      for (final TranscriptFlow flow in previousFlows) flow.id: flow,
+    };
+    final Map<String, TranscriptFlow> newFlowOfSegment =
+        <String, TranscriptFlow>{
+          for (final TranscriptFlow flow in flows)
+            for (final contract.SegmentView segment in flow.segments)
+              segment.segment.id: flow,
+        };
+    final Map<String, double> partial = <String, double>{};
+    final Map<String, int> contributors = <String, int>{};
+    const double spacing = _flowTopSpacing;
+    for (final TranscriptFlow oldFlow in previousFlows) {
+      if (oldFlow.isGapMarker) {
+        continue;
+      }
+      // 旧段 → 新流：按旧 offsets/旧长度取该新流在旧流中占用的字符跨度。
+      final Map<String, List<int>> spans = <String, List<int>>{};
+      for (final contract.SegmentView segment in oldFlow.segments) {
+        final String id = segment.segment.id;
+        final TranscriptFlow? next = newFlowOfSegment[id];
+        if (next == null || next.isGapMarker) {
+          continue;
+        }
+        final int start = oldFlow.starts[id] ?? 0;
+        final int end = start + segment.visibleText.length;
+        final List<int>? span = spans[next.id];
+        if (span == null) {
+          spans[next.id] = <int>[start, end];
+        } else {
+          if (start < span[0]) {
+            span[0] = start;
+          }
+          if (end > span[1]) {
+            span[1] = end;
+          }
+        }
+      }
+      if (spans.isEmpty) {
+        continue;
+      }
+      int covered = 0;
+      for (final List<int> span in spans.values) {
+        covered += span[1] - span[0];
+      }
+      if (covered <= 0) {
+        continue;
+      }
+      final double textHeight = _flowBodyHeight(oldFlow.id) ?? 0;
+      // 拆分多出 (n-1) 个流间距，从这段正文可分配高度中扣除；合并时补回。
+      final double available = math.max(
+        0.0,
+        textHeight - spacing * (spans.length - 1),
+      );
+      for (final MapEntry<String, List<int>> entry in spans.entries) {
+        final int length = entry.value[1] - entry.value[0];
+        partial[entry.key] =
+            (partial[entry.key] ?? 0) + available * length / covered;
+        contributors[entry.key] = (contributors[entry.key] ?? 0) + 1;
+      }
+    }
+    final Map<String, double> budgets = <String, double>{};
+    for (final TranscriptFlow flow in flows) {
+      final double? base = partial[flow.id];
+      if (base == null || flow.isGapMarker) {
+        continue;
+      }
+      // 段落集合没变的流（纯矫正）沿用连续弹簧，不接管高度。
+      if (!_flowGroupingChanged(flow, previousById[flow.id])) {
+        continue;
+      }
+      // 合并时接收流继承被吸收旧流的间距（少掉的每个流补回一份）。
+      budgets[flow.id] = math.max(
+        0.0,
+        base + spacing * ((contributors[flow.id] ?? 1) - 1),
+      );
+    }
+    return budgets;
+  }
+
+  /// 该流的段集合相对旧流是否因拆分/合并而变化。
+  bool _flowGroupingChanged(TranscriptFlow flow, TranscriptFlow? previous) {
+    if (previous == null || previous.isGapMarker != flow.isGapMarker) {
+      return true;
+    }
+    if (previous.segments.length != flow.segments.length) {
+      return true;
+    }
+    for (int index = 0; index < flow.segments.length; index++) {
+      if (previous.segments[index].segment.id !=
+          flow.segments[index].segment.id) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   RenderBox? _viewportBox() {
     final RenderObject? object = _viewportKey.currentContext
         ?.findRenderObject();
@@ -390,6 +519,22 @@ class _TranscriptReaderState extends State<TranscriptReader> {
 
   GlobalKey _flowKey(String id) =>
       _flowKeys.putIfAbsent(id, () => GlobalKey(debugLabel: 'flow-$id'));
+
+  GlobalKey _flowBodyKey(String id) => _flowBodyKeys.putIfAbsent(
+    id,
+    () => GlobalKey(debugLabel: 'flow-body-$id'),
+  );
+
+  /// 旧流当前已布局的正文高度（不含顶部固定间距）。
+  double? _flowBodyHeight(String flowId) {
+    final RenderObject? object = _flowBodyKeys[flowId]
+        ?.currentContext
+        ?.findRenderObject();
+    if (object is RenderBox && object.attached && object.hasSize) {
+      return object.size.height;
+    }
+    return null;
+  }
 
   GlobalKey _gapKey(String id) =>
       _gapKeys.putIfAbsent(id, () => GlobalKey(debugLabel: 'gap-$id'));
@@ -1116,7 +1261,7 @@ class _TranscriptReaderState extends State<TranscriptReader> {
     final bool selected = _selectedIds.contains(flow.first.segment.id);
     return Padding(
       key: ValueKey<String>('reading-flow-${flow.id}'),
-      padding: const EdgeInsets.only(top: 6),
+      padding: const EdgeInsets.only(top: _flowTopSpacing),
       child: Focus(
         onKeyEvent: (FocusNode _, KeyEvent event) =>
             _handleFlowKey(flow, event),
@@ -1127,19 +1272,23 @@ class _TranscriptReaderState extends State<TranscriptReader> {
           onTap: () => _selectSegment(flow.first.segment.id),
           onLongPress: () => _beginMultiSelect(flow.first.segment.id),
           child: ExcludeSemantics(
-            child: ReadingFlowMotion(
-              key: ValueKey<String>('reading-flow-motion-${flow.id}'),
-              motion: _motion,
-              flowId: flow.id,
-              text: flow.text,
-              style: theme.textTheme.bodyLarge?.copyWith(height: 1.5),
-              animate:
-                  widget.active &&
-                  TickerMode.valuesOf(context).enabled &&
-                  !_motion.reduceMotion,
-              previousText: _outgoingText[flow.id],
-              onHeightChanged: _handleFlowHeightChanged,
-              child: painted,
+            child: KeyedSubtree(
+              key: _flowBodyKey(flow.id),
+              child: ReadingFlowMotion(
+                key: ValueKey<String>('reading-flow-motion-${flow.id}'),
+                motion: _motion,
+                flowId: flow.id,
+                text: flow.text,
+                style: theme.textTheme.bodyLarge?.copyWith(height: 1.5),
+                animate:
+                    widget.active &&
+                    TickerMode.valuesOf(context).enabled &&
+                    !_motion.reduceMotion,
+                previousText: _outgoingText[flow.id],
+                previousHeight: _previousHeights[flow.id],
+                onHeightChanged: _handleFlowHeightChanged,
+                child: painted,
+              ),
             ),
           ),
         ),
