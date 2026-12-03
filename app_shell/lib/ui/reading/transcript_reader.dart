@@ -1657,18 +1657,21 @@ final class _CapsuleSwitcherTransition extends StatelessWidget {
       child: child,
       builder: (BuildContext context, Widget? child) {
         final AnimationStatus status = animation.status;
-        final bool outgoing =
-            status == AnimationStatus.reverse ||
-            status == AnimationStatus.dismissed;
+        final bool outgoing = !reduceMotion &&
+            (status == AnimationStatus.reverse ||
+                status == AnimationStatus.dismissed);
         final double t = animation.value.clamp(0.0, 1.0);
         final Widget content = reduceMotion
             ? child!
             : Opacity(
                 opacity: t,
-                child: Transform.scale(
-                  scale: 0.97 + 0.03 * t,
-                  alignment: alignment,
-                  child: child,
+                child: Transform.translate(
+                  offset: Offset(0, 6 * (1 - t)),
+                  child: Transform.scale(
+                    scale: 0.97 + 0.03 * t,
+                    alignment: alignment,
+                    child: child,
+                  ),
                 ),
               );
         return IgnorePointer(
@@ -1826,9 +1829,9 @@ final class SegmentBackgroundPainter extends CustomPainter {
       final int last = lines.length - 1;
       lines[0] = Rect.fromLTRB(
         lines[0].left,
-        lines[0].top,
+        lines[0].top + 1.5,
         contentRight,
-        lines[0].bottom,
+        lines[0].bottom - 1.5,
       );
       lines[last] = Rect.fromLTRB(
         contentLeft,

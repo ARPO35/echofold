@@ -139,6 +139,8 @@ Future<SegmentMenuAction?> showSegmentMenu(
 }
 
 /// 段菜单顶部的一行小字：等级 / 状态 / 字数 / 时间。
+class SegmentMenuHeader extends StatelessWidget {
+  const SegmentMenuHeader({super.key, required this.label});
 
   final String label;
 
