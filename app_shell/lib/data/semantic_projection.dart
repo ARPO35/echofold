@@ -70,6 +70,7 @@ final class SemanticChain {
     this.l0Text,
     this.l0Source,
     this.l0ReadyAtUtcMs,
+    this.l0EvidenceText,
     this.l1Text,
     this.l1Source,
     this.l1ReadyAtUtcMs,
@@ -84,6 +85,10 @@ final class SemanticChain {
 
   /// 有效 L0 文字；GAP 在被成功重识别出文字前为 `null`。
   final String? l0Text;
+
+  /// 不可变原始证据文字：FINAL 为来源 final_sources 原文按顺序拼接，GAP 为字面缺口。
+  /// 重识别只产生新的 L0 版本，不回写这里。
+  final String? l0EvidenceText;
 
   /// 有效 L0 来源版本引用；GAP 无重识别版本时为 `null`。
   final SourceVersionRef? l0Source;
@@ -257,7 +262,7 @@ final class SemanticProjection {
     final List<QueryRow> versionRows = await database.customSelect(
       'SELECT v.id, v.segment_id, v.kind, v.layer, v.text, v.parent_version_id, '
       'v.created_at_utc FROM versions v JOIN segments s ON s.id = v.segment_id '
-      'WHERE s.session_id = ? ORDER BY v.created_at_utc, v.id',
+      'WHERE s.session_id = ? ORDER BY v.rowid',
       variables: <Variable<Object>>[Variable<String>(sessionId)],
     ).get();
 
@@ -419,26 +424,40 @@ final class SemanticProjection {
     required Map<String, String> speakerVersions,
     Map<String, Map<int, List<SemanticArtifactRecord>>>? artifactsIndex,
   }) {
-    _VersionRecord? l0;
+    _VersionRecord? firstL0;
+    _VersionRecord? latestL0;
+    // 有效 L0 永远取最后写入的 layer-0 版本，不依赖 default_version_id：
+    // 默认指针只用来标记人工 L1 是否接管，删除人工 L1 后仍能回到最新重识别。
     for (final _VersionRecord version in versions) {
-      if (version.layer == 0) l0 = version;
+      if (version.layer != 0) continue;
+      firstL0 ??= version;
+      latestL0 = version;
     }
     final bool isGap = segment.isGap;
-    final String? l0VersionText =
-        l0 != null && l0.text != TranscriptSegment.gapDisplayText ? l0.text : null;
+    // 版本按写入顺序排列：同一毫秒或墙钟倒拨时仍以最后一次提交为重识别结果。
+    final bool latestL0Usable = latestL0 != null &&
+        latestL0.text.trim().isNotEmpty &&
+        !(isGap && latestL0.text == TranscriptSegment.gapDisplayText);
+    final String? latestL0Text = latestL0Usable ? latestL0.text : null;
     final String? joinedFinalText = segment.sourceFinalIds.isEmpty
         ? null
         : segment.sourceFinalIds
             .map((String id) => finalTexts[id] ?? '')
             .join();
-    final String? l0Text = isGap
-        ? l0VersionText
-        : (l0VersionText ?? (joinedFinalText == null || joinedFinalText.isEmpty ? null : joinedFinalText));
+    // 原始证据：FINAL 用 final_sources 原文（缺失时退回首个 ASR 版本），GAP 用字面缺口。
+    final String? originalText = isGap
+        ? null
+        : (joinedFinalText != null && joinedFinalText.isNotEmpty
+            ? joinedFinalText
+            : (firstL0 != null && firstL0.text != TranscriptSegment.gapDisplayText
+                ? firstL0.text
+                : null));
+    final String? l0Text = isGap ? latestL0Text : (latestL0Text ?? originalText);
 
-    final SourceVersionRef? l0Source = (l0 != null && l0Text != null)
+    final SourceVersionRef? l0Source = (latestL0 != null && l0Text != null)
         ? SourceVersionRef(
             sourceId: segment.id,
-            versionId: l0.id,
+            versionId: latestL0.id,
             sourceKind: isGap ? SourceKind.gap : SourceKind.finalSource,
           )
         : null;
@@ -520,7 +539,10 @@ final class SemanticProjection {
       segment: segment,
       l0Text: l0Text,
       l0Source: l0Source,
-      l0ReadyAtUtcMs: l0?.createdAtUtcMs,
+      l0ReadyAtUtcMs: latestL0?.createdAtUtcMs,
+      l0EvidenceText: isGap
+          ? TranscriptSegment.gapDisplayText
+          : (originalText ?? latestL0Text),
       l1Text: l1Text,
       l1Source: l1Source,
       l1ReadyAtUtcMs: l1ReadyAt,
@@ -560,16 +582,17 @@ final class SemanticProjection {
     Map<String, List<SemanticJobRecord>>? jobsIndex,
   }) {
     final TranscriptSegment segment = chain.segment;
-    final String l0Text =
-        segment.isGap ? TranscriptSegment.gapDisplayText : (chain.l0Text ?? '');
+    final String rawL0Text = chain.l0EvidenceText ??
+        (segment.isGap ? TranscriptSegment.gapDisplayText : '');
+    final String effectiveL0Text = segment.isGap
+        ? (chain.l0Text ?? TranscriptSegment.gapDisplayText)
+        : (chain.l0Text ?? rawL0Text);
     final SemanticLayer layer = chain.visibleLayer;
     final String visibleText = switch (layer) {
       SemanticLayer.l3 => chain.l3Text!,
       SemanticLayer.l2 => chain.l2Text!,
       SemanticLayer.l1 => chain.l1Text!,
-      SemanticLayer.l0 => segment.isGap
-          ? (chain.l0Text ?? TranscriptSegment.gapDisplayText)
-          : l0Text,
+      SemanticLayer.l0 => effectiveL0Text,
     };
     final ProcessingStage? next = chain.l3Text != null
         ? null
@@ -594,10 +617,11 @@ final class SemanticProjection {
     }
     return SegmentView(
       segment: segment,
-      l0Text: l0Text,
+      l0Text: rawL0Text,
       l1Text: chain.l1Text,
       l2Text: chain.l2Text,
       l3Text: chain.l3Text,
+      effectiveL0Text: effectiveL0Text,
       visibleText: visibleText,
       visibleLayer: layer,
       isFolded: chain.isFolded,

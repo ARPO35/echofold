@@ -58,6 +58,12 @@ final class _FakeEngine implements PlaybackAudioEngine {
   bool _isPlaying = false;
   int position = 0;
 
+  /// 只作用于下一次 seek；阻塞期间位置与完成顺序都可与后续操作交错。
+  Completer<void>? seekGate;
+
+  /// 只作用于下一次 pause；用于交错旧暂停回执与随后开始的新操作。
+  Completer<void>? pauseGate;
+
   @override
   Stream<int> get positionSessionMs => _positions.stream;
 
@@ -92,6 +98,9 @@ final class _FakeEngine implements PlaybackAudioEngine {
 
   @override
   Future<void> pause() async {
+    final Completer<void>? gate = pauseGate;
+    pauseGate = null;
+    if (gate != null) await gate.future;
     _isPlaying = false;
     _playing.add(false);
   }
@@ -99,6 +108,9 @@ final class _FakeEngine implements PlaybackAudioEngine {
   @override
   Future<void> seekToSessionMs(int sessionMs) async {
     seeks.add(sessionMs);
+    final Completer<void>? gate = seekGate;
+    seekGate = null;
+    if (gate != null) await gate.future;
     position = sessionMs;
   }
 
@@ -913,6 +925,62 @@ void main() {
         reason: '旧手势的迟到结果不得把新手势位置拉回',
       );
       expect(controller.value.phase, PlaybackPhase.scratching);
+    });
+  });
+
+  group('交错回执', () {
+    test('阻塞中的旧 seek 回执不得覆盖随后暂停与新定位的公开状态', () async {
+      final _FakeEngine engine = _FakeEngine();
+      final _FakeSource source = _FakeSource(<String, PlaybackPlan>{
+        's1': _plan('s1'),
+      });
+      // 已知无有声能力：位置与播放态只走普通引擎，便于确定性阻塞。
+      final _FakeScratch scratch = _FakeScratch()
+        ..startError = const ScratchException('SCRATCH_UNAVAILABLE', '未注册');
+      final PlaybackController controller = _controller(
+        engine: engine,
+        source: source,
+        scratch: scratch,
+      );
+      addTearDown(controller.dispose);
+
+      await controller.startAt('s1', 500);
+      await controller.play();
+      expect(controller.value.phase, PlaybackPhase.playing);
+      expect(engine.playCalls, 1);
+
+      // 旧 seek 在引擎里阻塞；公开位置已先呈现其目标。
+      final Completer<void> seekGate = Completer<void>();
+      engine.seekGate = seekGate;
+      final Future<void> oldSeek = controller.seek(1000);
+      await Future<void>.delayed(Duration.zero);
+      expect(controller.value.positionMs, 1000);
+
+      // 新命令：暂停，随后再定位到更远处。
+      final Completer<void> pauseGate = Completer<void>();
+      engine.pauseGate = pauseGate;
+      final Future<void> pausing = controller.pause();
+      await Future<void>.delayed(Duration.zero);
+      expect(controller.value.phase, PlaybackPhase.paused);
+      expect(controller.value.playing, isFalse);
+
+      final Future<void> newSeek = controller.seek(2000);
+      await newSeek;
+      expect(controller.value.positionMs, 2000);
+      expect(controller.value.phase, PlaybackPhase.paused);
+
+      // 放行旧 seek 与暂停回执：它们只能结束自己，不能改写新一轮结果。
+      seekGate.complete();
+      pauseGate.complete();
+      await oldSeek;
+      await pausing;
+
+      expect(controller.value.positionMs, 2000);
+      expect(controller.value.phase, PlaybackPhase.paused);
+      expect(controller.value.playing, isFalse);
+      expect(engine.isPlaying, isFalse, reason: '旧回执不得恢复播放');
+      expect(engine.seeks.last, 2000);
+      expect(engine.playCalls, 1, reason: '旧 seek 不得补发新的播放命令');
     });
   });
 }

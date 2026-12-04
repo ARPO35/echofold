@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import 'package:drift/drift.dart' show QueryRow;
+import 'package:drift/drift.dart' show QueryRow, Variable;
 import 'package:echofold_app/app/app_contract.dart';
 import 'package:echofold_app/data/echo_database.dart';
 import 'package:echofold_app/data/semantic_projection.dart';
@@ -101,8 +101,128 @@ void main() {
     );
     views = await transcript.watchSemanticSegments('s').first;
     expect(views.single.l0Text, '...', reason: '原 GAP 证据不变');
+    expect(views.single.effectiveL0Text, '缺口识别文字');
     expect(views.single.visibleText, '缺口识别文字');
+    expect(views.single.visibleLayer, SemanticLayer.l0);
+    expect(views.single.l1Text, isNull);
     expect(views.single.pendingProcessing, isFalse);
+  });
+
+  test('重识别保留原始 FINAL 证据并切换可见 L0', () async {
+    await transcript.append(finalEvent(seq: 1, finalId: 'f1', text: '原始识别。'));
+
+    await transcript.saveRecognition(
+      segmentId: 'f1',
+      text: '重新识别。',
+      modelId: 'm',
+      modelVersion: '1',
+      start: 0,
+      end: 1000,
+      createdAt: 500,
+    );
+
+    final List<SegmentView> views = await transcript.watchSemanticSegments('s').first;
+    expect(views.single.l0Text, '原始识别。', reason: 'l0Text 是不可变原始证据');
+    expect(views.single.effectiveL0Text, '重新识别。');
+    expect(views.single.visibleText, '重新识别。');
+    expect(views.single.visibleLayer, SemanticLayer.l0);
+    expect(views.single.l1Text, isNull);
+
+    final List<QueryRow> versions = await database.customSelect(
+      'SELECT id, text FROM versions WHERE segment_id = ? ORDER BY rowid',
+      variables: [Variable<String>('f1')],
+    ).get();
+    expect(versions.map((QueryRow row) => row.read<String>('id')), <String>['f1:l0', 'f1:r1']);
+    expect(versions.map((QueryRow row) => row.read<String>('text')), <String>['原始识别。', '重新识别。']);
+  });
+
+  test('人工 L1 在重识别提交新 L0 后保持默认并优先展示', () async {
+    await transcript.append(finalEvent(seq: 1, finalId: 'f1', text: '原始识别。'));
+    expect(await commitL1('f1', '人工智能校订。'), isTrue);
+    await store.editUserText('f1', '人工校订。');
+
+    await transcript.saveRecognition(
+      segmentId: 'f1',
+      text: '重新识别。',
+      modelId: 'm',
+      modelVersion: '1',
+      start: 0,
+      end: 1000,
+      createdAt: 9000,
+    );
+
+    final List<SegmentView> views = await transcript.watchSemanticSegments('s').first;
+    expect(views.single.l0Text, '原始识别。');
+    expect(views.single.visibleLayer, SemanticLayer.l1);
+    expect(views.single.visibleText, '人工校订。');
+    expect(views.single.l1Text, '人工校订。');
+    expect(views.single.l1Text, isNot('重新识别。'));
+
+    final QueryRow segment = await database.customSelect(
+      'SELECT default_version_id FROM segments WHERE id = ?',
+      variables: [Variable<String>('f1')],
+    ).getSingle();
+    expect(segment.read<String>('default_version_id'), 'f1:u1',
+        reason: '新 L0 不得覆盖人工默认指针');
+    expect(await store.pending('s', ProcessingStage.l1), isEmpty);
+  });
+
+  test('删除人工 L1 后回退到最新重识别 L0', () async {
+    await transcript.append(finalEvent(seq: 1, finalId: 'f1', text: '原始识别。'));
+    await store.editUserText('f1', '人工校订。');
+    // 墙钟倒拨：重识别时间戳早于原证据，仍按写入顺序成为最新 L0。
+    await transcript.saveRecognition(
+      segmentId: 'f1',
+      text: '重新识别。',
+      modelId: 'm',
+      modelVersion: '1',
+      start: 0,
+      end: 1000,
+      createdAt: 500,
+    );
+
+    final QueryRow before = await database.customSelect(
+      'SELECT default_version_id FROM segments WHERE id = ?',
+      variables: [Variable<String>('f1')],
+    ).getSingle();
+    expect(before.read<String>('default_version_id'), 'f1:u1',
+        reason: '新 L0 不覆盖人工默认指针');
+
+    await store.deleteUserText('f1');
+
+    final List<SegmentView> views = await transcript.watchSemanticSegments('s').first;
+    expect(views.single.l0Text, '原始识别。');
+    expect(views.single.l1Text, isNull);
+    expect(views.single.visibleLayer, SemanticLayer.l0);
+    expect(views.single.visibleText, '重新识别。',
+        reason: '删除人工 L1 后应优先读最新有效 L0，而不是回退到旧默认版本');
+  });
+
+  test('重识别版本顺序不依赖墙钟，而是写入顺序', () async {
+    await transcript.append(finalEvent(seq: 1, finalId: 'f1', text: '原始识别。'));
+    await transcript.saveRecognition(
+      segmentId: 'f1',
+      text: '第一次重识别。',
+      modelId: 'm',
+      modelVersion: '1',
+      start: 0,
+      end: 1000,
+      createdAt: 1000,
+    );
+    // 墙钟倒拨：后写入的版本时间戳更早，仍应是当前有效 L0。
+    await transcript.saveRecognition(
+      segmentId: 'f1',
+      text: '第二次重识别。',
+      modelId: 'm',
+      modelVersion: '1',
+      start: 0,
+      end: 1000,
+      createdAt: 1,
+    );
+
+    final List<SegmentView> views = await transcript.watchSemanticSegments('s').first;
+    expect(views.single.visibleText, '第二次重识别。');
+    expect(views.single.l0Text, '原始识别。');
   });
 
   test('排队任务显示处理中，失败显示失败且不假装有结果', () async {

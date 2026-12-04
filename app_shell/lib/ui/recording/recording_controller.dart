@@ -24,6 +24,18 @@ enum RecordingEmitKind {
   state,
 }
 
+/// 一次原生 ASR 排空回执；false 表示超时/失败，绝不代表已确认。
+final class AsrDrainResult {
+  const AsrDrainResult({required this.drained, this.error});
+
+  final bool drained;
+
+  /// 通道异常或无效回执；超时为 null。
+  final Object? error;
+
+  bool get timedOut => !drained && error == null;
+}
+
 final class RecordingController extends ChangeNotifier {
   RecordingController({RecordingPlatform? platform})
       : _platform = platform ?? const ChannelRecordingPlatform();
@@ -278,13 +290,27 @@ final class RecordingController extends ChangeNotifier {
     return opened && _failure == null;
   }
 
-  /// 保存前等待该会话最后一批 ASR 事件已交付 Flutter；超时也不伪造成功。
-  Future<void> flushAsr(String sessionId) async {
-    if (_disposed || sessionId.isEmpty) return;
+  /// 保存前等待该会话最后一批 ASR 事件已交付 Flutter；超时或失败绝不伪造成功。
+  ///
+  /// `drained` 只以原生回执为准：原生在确认共享缓冲与该会话后备 FINAL 都清空后
+  /// 才返回 true，超时返回 false；通道异常则保留 [AsrDrainResult.error]。
+  Future<AsrDrainResult> flushAsr(String sessionId) async {
+    if (_disposed || sessionId.isEmpty) {
+      return const AsrDrainResult(drained: false);
+    }
     try {
-      await _platform.invoke(PlatformMethods.flushAsr, <String, Object?>{'sessionId': sessionId});
-    } catch (_) {
-      // 交付确认失败不回滚已保存的音频；调用方仍会等待本地写入 settled。
+      final Map<Object?, Object?> result = await _platform.invoke(
+          PlatformMethods.flushAsr, <String, Object?>{'sessionId': sessionId});
+      final Object? drained = result['drained'];
+      if (drained is! bool) {
+        return const AsrDrainResult(
+          drained: false,
+          error: '原生排空回执缺少 drained 布尔值',
+        );
+      }
+      return AsrDrainResult(drained: drained);
+    } catch (error) {
+      return AsrDrainResult(drained: false, error: error);
     }
   }
 

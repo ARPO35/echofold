@@ -12,9 +12,10 @@ import '../../native/platform_contracts.dart';
 
 /// 将真实原生识别事件映射为当前会话的阅读状态。
 ///
-/// 有持久化时，段列表的唯一权威是 `watchSemanticSegments` 投影：FINAL/GAP 先写库，
-/// 再由投影带出 L0/L1/L2/L3 与折叠态，不在内存里再追加一份。没有持久化的单元测试
-/// 才退回内存证据，Partial 与 Health 始终走实时路径。
+/// 有持久化时，段列表的唯一权威是 `SemanticProjection` 投影：FINAL/GAP 先写库，
+/// 再由投影带出 L0 原始证据、有效 L0/L1/L2/L3 与折叠态。控制器不再在内存里保留
+/// `_evidence`/`_recognized` 影子，也不为阅读重放事件日志。没有持久化的单元测试
+/// 才退回最小内存视图，Partial 与 Health 始终走实时路径。
 final class TranscriptController extends TranscriptReaderController {
   TranscriptController({
     required AsrEventBridge bridge,
@@ -33,10 +34,43 @@ final class TranscriptController extends TranscriptReaderController {
   final void Function(bool overloaded)? onOverload;
   final Future<Map<String, Object?>> Function(Map<String, Object?>) _recognize;
   Future<void> _writes = Future<void>.value();
-  Future<void> get settled => _writes;
-  final Map<String, String> _recognized = {};
-  /// 原始 FINAL 证据文字；重识别只改默认版本，不回写这里。
-  final Map<String, String> _evidence = {};
+
+  /// 持久故障（写失败或投影读回失败），不含瞬时 ASR 健康错误。Health 不得覆盖；
+  /// 写失败在后续成功写入后清除，投影失败在后续成功读回后清除。
+  AppFailure? _storageFailure;
+  AppFailure? _projectionFailure;
+
+  /// 交接用持久失败；`settled` 收束后读取，只代表证据可写可读，不阻断录音媒体。
+  AppFailure? get persistenceFailure => _storageFailure ?? _projectionFailure;
+
+  /// 写作屏障：等串行写入完成，并接上语义通知已启动的投影刷新尾；
+  /// 不新起刷新、不向上抛错。失败通过 [persistenceFailure] 暴露。
+  Future<void> get settled async {
+    await _writes;
+    await _waitForProjectionRefresh();
+  }
+
+  Future<void> _waitForProjectionRefresh() async {
+    // 让写入提交后排队的语义通知先启动刷新，再等待那个既有刷新尾。
+    await Future<void>.value();
+    for (int attempt = 0; attempt < 2; attempt++) {
+      final Future<void>? tail = _refreshTail;
+      if (tail == null) {
+        if (attempt == 0) {
+          await Future<void>.value();
+          continue;
+        }
+        return;
+      }
+      try {
+        await tail;
+      } catch (_) {
+        // 投影读取错误已记录为持久失败，settled 保持不抛。
+      }
+      return;
+    }
+  }
+
   final Set<String> _running = {};
   final Map<String, AppFailure> _recognitionFailures = {};
   int _selection = 0;
@@ -50,37 +84,59 @@ final class TranscriptController extends TranscriptReaderController {
     return result;
   }
 
-  /// 串行写入；完成后按同一会话刷新一次持久投影，保证 `settled` 收起时
-  /// 新增证据已经可读，而不是只等事务提交通知。
-  void _enqueue(Future<void> Function() action) {
-    _writes = _writes
-        .then((_) => action())
-        .then((_) => _refreshPersisted())
-        .catchError((Object error, StackTrace stack) {
-      if (!_disposed) {
-        _failure = AppFailure(
-            code: 'TRANSCRIPT_STORAGE', message: '转写保存或恢复失败：$error');
-        _publish();
+  /// 串行写入；正常写入只靠语义通知启动投影刷新。会话初始装载在自己的动作里
+  /// 显式请求一次读回；[afterSuccessfulWrite] 成功时清除旧写失败。
+  void _enqueue(
+    Future<void> Function() action, {
+    bool afterSuccessfulWrite = false,
+  }) {
+    final int selection = _selection;
+    final String? session = _sessionId;
+    _writes = _writes.then((_) async {
+      try {
+        await action();
+        if (afterSuccessfulWrite && _isCurrentSession(session, selection)) {
+          _clearStorageFailure();
+        }
+      } catch (error) {
+        if (_isCurrentSession(session, selection)) {
+          _storageFailure = AppFailure(
+              code: 'TRANSCRIPT_STORAGE', message: '转写保存或恢复失败：$error');
+          _publish();
+        }
       }
     });
   }
 
+  bool _isCurrentSession(String? session, int selection) =>
+      !_disposed && selection == _selection && session == _sessionId;
+
+  void _clearStorageFailure() {
+    if (_storageFailure == null) return;
+    _storageFailure = null;
+    _publish();
+  }
+
   late final StreamSubscription<AsrEvent> _subscription;
-  StreamSubscription<List<SegmentView>>? _persistedSubscription;
+  StreamSubscription<void>? _semanticSubscription;
   TranscriptUiState _state = const TranscriptUiState.empty();
   String? _sessionId;
   int _generation = -1;
   int _lastSeq = -1;
   int _asrLagMs = 0;
-  AppFailure? _failure;
+  AppFailure? _asrFailure;
   final Set<String> _committedIds = <String>{};
   ReadingMode _mode = ReadingMode.followBottom;
 
-  /// 无持久化时的内存证据；仅测试使用。
+  /// 无持久化时的最小内存视图；仅测试使用，不复制生产投影规则。
   final List<SegmentView> _localSegments = <SegmentView>[];
 
   /// 持久投影的当前快照，按 ordinal 排序。
   List<SegmentView> _persistedSegments = const <SegmentView>[];
+
+  /// 显式刷新与流通知合并：请求只置脏，读取串行执行；旧会话结果按选择号丢弃。
+  bool _refreshPending = false;
+  Future<void>? _refreshTail;
   String? _partial;
   int? _partialStartMs;
   int? _partialEndMs;
@@ -96,18 +152,18 @@ final class TranscriptController extends TranscriptReaderController {
     final String next = sessionId ?? '';
     if (next == _sessionId) return;
     _sessionId = next;
-    final selection = ++_selection;
-    unawaited(_persistedSubscription?.cancel());
-    _persistedSubscription = null;
-    _recognized.clear();
-    _evidence.clear();
+    ++_selection;
+    unawaited(_semanticSubscription?.cancel());
+    _semanticSubscription = null;
     _running.clear();
     _recognitionFailures.clear();
     _bridge.setSession(sessionId);
     _generation = -1;
     _lastSeq = -1;
     _asrLagMs = 0;
-    _failure = null;
+    _asrFailure = null;
+    _storageFailure = null;
+    _projectionFailure = null;
     _committedIds.clear();
     _localSegments.clear();
     _persistedSegments = const <SegmentView>[];
@@ -119,32 +175,17 @@ final class TranscriptController extends TranscriptReaderController {
     _publish();
     if (next.isEmpty) return;
     if (!_persistent) return;
-    // 先订阅触发流再读首帧，订阅期间提交的证据不会丢。
-    _persistedSubscription = store!
-        .watchSemanticSegments(next)
-        .listen((List<SegmentView> views) {
-      if (_disposed || selection != _selection || next != _sessionId) return;
-      _persistedSegments = views;
-      _publish();
-    }, onError: (Object error) {
-      if (_disposed || selection != _selection) return;
-      _failure = AppFailure(
-          code: 'TRANSCRIPT_PROJECTION', message: '转写投影读取失败：$error');
-      _publish();
+    // 语义失效通知与显式刷新走同一条合并路径，段列表不在这里自行拼接。
+    _semanticSubscription = store!.semanticChanges.listen((_) {
+      if (_disposed) return;
+      unawaited(_refreshPersisted());
     });
+    // 会话初始装载由一次显式请求读回；后续写入只靠语义通知启动刷新。
+    final int selection = _selection;
     _enqueue(() async {
       await store!.ensureSession(next);
-      final events = await store!.events(next);
-      if (_disposed || selection != _selection) return;
-      final saved = await store!.savedSegments(next);
-      for (final row in saved) {
-        if (row.read<String>('kind') == 'GAP') continue;
-        final String? l0 = row.readNullable<String>('l0_text');
-        if (l0 != null) _evidence[row.read<String>('id')] = l0;
-      }
-      for (final event in events) {
-        _apply(event, restoring: true);
-      }
+      if (_disposed || selection != _selection || next != _sessionId) return;
+      await _refreshPersisted();
     });
   }
 
@@ -160,13 +201,13 @@ final class TranscriptController extends TranscriptReaderController {
     if (_disposed || _sessionId == null || event.sessionId != _sessionId) return;
     if (event.generation < _generation) return;
     if (store != null && (event is AsrFinal || event is AsrGap)) {
-      _enqueue(() => store!.append(event));
+      _enqueue(() => store!.append(event), afterSuccessfulWrite: true);
     }
     _apply(event);
   }
 
-  void _apply(AsrEvent event, {bool restoring = false}) {
-    if (!restoring && event.generation < _generation) return;
+  void _apply(AsrEvent event) {
+    if (event.generation < _generation) return;
     if (event.generation > _generation) {
       _generation = event.generation;
       _lastSeq = -1;
@@ -175,8 +216,7 @@ final class TranscriptController extends TranscriptReaderController {
       _partialEndMs = null;
     }
     // 原生事件可乱序送达；FINAL/GAP 是不可变证据，不能被后续 Health 的序号门控丢弃。
-    if (!restoring &&
-        event.seq <= _lastSeq &&
+    if (event.seq <= _lastSeq &&
         event is! AsrFinal &&
         event is! AsrGap) {
       return;
@@ -189,7 +229,6 @@ final class TranscriptController extends TranscriptReaderController {
         _partialEndMs = event.endMs;
         break;
       case AsrFinal():
-        _evidence[event.finalId] = event.text;
         if (!_committedIds.add(event.finalId)) break;
         if (!_persistent) _addLocalFinal(event);
         _partial = null;
@@ -208,7 +247,7 @@ final class TranscriptController extends TranscriptReaderController {
         break;
       case AsrHealth():
         _asrLagMs = event.oldestUnprocessedAgeMs;
-        _failure = event.errorCode == null && event.errorMessage == null
+        _asrFailure = event.errorCode == null && event.errorMessage == null
             ? null
             : AppFailure(
                 code: event.errorCode ?? 'ASR_ERROR',
@@ -217,7 +256,7 @@ final class TranscriptController extends TranscriptReaderController {
             event.errorCode == 'ASR_OVERLOAD');
         break;
     }
-    if (!restoring) _publish();
+    _publish();
   }
 
   void _setOverloaded(bool value) {
@@ -266,22 +305,47 @@ final class TranscriptController extends TranscriptReaderController {
     ));
   }
 
-  /// 从持久投影刷新一次；外部提交（编辑/重识别/分层产物）也可直接复用。
-  Future<void> _refreshPersisted() async {
+  /// 请求刷新持久投影。并发请求只置脏标记，由同一条串行读取合并处理；
+  /// 返回的 future 在本次（含合并进来的）读取完成后结束。
+  Future<void> _refreshPersisted() {
+    _refreshPending = true;
+    return _refreshTail ??= _drainRefreshes();
+  }
+
+  Future<void> _drainRefreshes() async {
+    try {
+      while (_refreshPending && !_disposed) {
+        _refreshPending = false;
+        await _readProjectionOnce();
+      }
+    } finally {
+      _refreshTail = null;
+    }
+  }
+
+  Future<void> _readProjectionOnce() async {
     if (!_persistent || _disposed) return;
     final String? session = _sessionId;
     if (session == null || session.isEmpty) return;
     final int selection = _selection;
-    final List<SegmentView> views =
-        await SemanticProjection(store!.database).segmentViewsFor(session);
-    if (_disposed || selection != _selection || session != _sessionId) return;
-    _persistedSegments = views;
-    _publish();
+    try {
+      final List<SegmentView> views =
+          await SemanticProjection(store!.database).segmentViewsFor(session);
+      if (_disposed || selection != _selection || session != _sessionId) return;
+      _persistedSegments = views;
+      _projectionFailure = null;
+      _publish();
+    } catch (error) {
+      if (_disposed || selection != _selection || session != _sessionId) return;
+      _projectionFailure = AppFailure(
+          code: 'TRANSCRIPT_PROJECTION', message: '转写投影读取失败：$error');
+      _publish();
+    }
   }
 
   void _receiveError(Object error, StackTrace stackTrace) {
     if (_disposed) return;
-    _failure = const AppFailure(
+    _asrFailure = const AppFailure(
         code: 'ASR_CHANNEL_ERROR', message: '转写连接中断，录音状态请查看录音提示。');
     _publish();
   }
@@ -300,29 +364,28 @@ final class TranscriptController extends TranscriptReaderController {
       livePartialStartMs: _partialStartMs,
       livePartialEndMs: _partialEndMs,
       asrLagMs: _asrLagMs,
-      failure: _failure,
+      failure: _storageFailure ?? _projectionFailure ?? _asrFailure,
     );
     if (!_disposed) notifyListeners();
   }
 
   SegmentView _decorate(SegmentView view) {
-    final segment = view.segment;
+    final String segmentId = view.segment.id;
     return SegmentView(
-      segment: segment,
-      l0Text: segment.isGap
-          ? view.l0Text
-          : (_evidence[segment.id] ?? view.l0Text),
+      segment: view.segment,
+      l0Text: view.l0Text,
       l1Text: view.l1Text,
       l2Text: view.l2Text,
       l3Text: view.l3Text,
-      visibleText: _recognized[segment.id] ?? view.visibleText,
+      effectiveL0Text: view.effectiveL0Text,
+      visibleText: view.visibleText,
       visibleLayer: view.visibleLayer,
       isFolded: view.isFolded,
       manualExpanded: false,
       pendingProcessing: view.pendingProcessing,
       processingFailed: view.processingFailed,
-      rerecognizing: _running.contains(segment.id),
-      rerecognitionFailure: _recognitionFailures[segment.id],
+      rerecognizing: _running.contains(segmentId),
+      rerecognitionFailure: _recognitionFailures[segmentId],
     );
   }
 
@@ -357,18 +420,28 @@ final class TranscriptController extends TranscriptReaderController {
       if (store == null) {
         throw StateError('持久化未连接，不能提交重识别版本');
       }
-      await store!.saveRecognition(
-        segmentId: segmentId,
-        text: text,
-        modelId: model,
-        modelVersion: version,
-        start: segment.capturedStartMs,
-        end: segment.capturedEndMs,
-        createdAt: result['createdAtUtcMs'] as int,
-      );
-      if (!_disposed && selection == _selection) {
-        _recognized[segmentId] = text;
-        await _refreshPersisted();
+      try {
+        await store!.saveRecognition(
+          segmentId: segmentId,
+          text: text,
+          modelId: model,
+          modelVersion: version,
+          start: segment.capturedStartMs,
+          end: segment.capturedEndMs,
+          createdAt: result['createdAtUtcMs'] as int,
+        );
+      } catch (error) {
+        if (_isCurrentSession(segment.sessionId, selection)) {
+          _storageFailure = AppFailure(
+              code: 'TRANSCRIPT_STORAGE', message: '重新识别保存失败：$error');
+          _publish();
+        }
+        rethrow;
+      }
+      if (_isCurrentSession(segment.sessionId, selection)) {
+        _storageFailure = null;
+        // saveRecognition 已发语义失效通知；等它启动的既有投影刷新即可。
+        await _waitForProjectionRefresh();
       }
     } catch (error) {
       if (!_disposed && selection == _selection) {
@@ -386,7 +459,7 @@ final class TranscriptController extends TranscriptReaderController {
   @override
   void dispose() {
     _disposed = true;
-    unawaited(_persistedSubscription?.cancel());
+    unawaited(_semanticSubscription?.cancel());
     unawaited(_subscription.cancel());
     unawaited(_bridge.dispose());
     super.dispose();

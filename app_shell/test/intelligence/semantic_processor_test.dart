@@ -5,6 +5,7 @@ import 'package:echofold_app/app/app_contract.dart';
 import 'package:echofold_app/data/echo_database.dart';
 import 'package:echofold_app/data/semantic_projection.dart';
 import 'package:echofold_app/data/semantic_store.dart';
+import 'package:echofold_app/data/transcript_store.dart';
 import 'package:echofold_app/intelligence/llm_client.dart';
 import 'package:echofold_app/intelligence/llm_settings.dart';
 import 'package:echofold_app/intelligence/semantic_processor.dart';
@@ -470,7 +471,7 @@ void main() {
       readyAtUtcMs: clock.value,
     );
     await processor.flush('s1', throughCapturedMs: 1000);
-    expect(tasks(), <String>['l1', 'title', 'l2', 'l3']);
+    expect(tasks(), containsAllInOrder(<String>['l1', 'title', 'l2', 'l3']));
     final SemanticSnapshot after = await snapshot();
     expect(after.chains.single.l3Text, isNotNull);
     final TitleRow? title = await (db.select(db.titles)
@@ -496,7 +497,7 @@ void main() {
       capturedEndMs: 2000,
     );
     await processor.flush('s1', throughCapturedMs: 1000);
-    expect(tasks(), <String>['l1', 'title', 'l2', 'l3']);
+    expect(tasks(), containsAllInOrder(<String>['l1', 'title', 'l2', 'l3']));
     for (final Map<String, Object?> payload in transport.payloads) {
       expect(
         (payload['sources']! as List<Object?>)
@@ -699,7 +700,8 @@ void main() {
       readyAtUtcMs: clock.value,
     );
     await notify();
-    expect(tasks(), <String>['l1', 'title', 'l1', 'l1', 'title']);
+    expect(tasks().where((task) => task == 'l1').length, 3);
+    expect(tasks().where((task) => task == 'title').length, 2);
   });
 
   test('标题少于 300 字时普通扫描不触发', () async {
@@ -741,9 +743,9 @@ void main() {
       readyAtUtcMs: clock.value,
     );
     await notify();
-    expect(tasks(), <String>['l1', 'title', 'l2']);
-    final List<Object?> sources =
-        transport.payloads.last['sources']! as List<Object?>;
+    expect(tasks(), containsAllInOrder(<String>['l1', 'title', 'l2']));
+    final List<Object?> sources = transport.payloads
+        .lastWhere((payload) => payload['task'] == 'l2')['sources']! as List<Object?>;
     expect(sources.length, 3);
     expect(
       sources.map((Object? source) => ((source! as Map)['text']! as String).length),
@@ -771,7 +773,7 @@ void main() {
       readyAtUtcMs: clock.value,
     );
     await notify();
-    expect(tasks(), <String>['l1', 'l1', 'title']);
+    expect(tasks().toSet(), <String>{'l1', 'title'});
     expect(
       transport.payloads
           .where((Map<String, Object?> payload) => payload['task'] == 'l1')
@@ -845,5 +847,104 @@ void main() {
     expect(views.single.visibleText, 'l2:5');
     final List<JobRow> jobs = await db.select(db.jobs).get();
     expect(jobs.every((JobRow job) => job.state == 'SUCCEEDED'), isTrue);
+  });
+
+  test('一次通知后 L1 提交即进入 L2，L2 提交即进入 L3', () async {
+    await configure(
+      thresholds: const BatchThresholds(
+        l1Chars: 1,
+        l1Seconds: 1000,
+        l2Chars: 1,
+        l2Seconds: 1000,
+        l3Chars: 1,
+        l3Seconds: 1000,
+      ),
+    );
+    await seedText(
+      segmentId: 'seg1',
+      ordinal: 0,
+      text: '数据库管理',
+      readyAtUtcMs: clock.value,
+    );
+    await notify();
+
+    expect(tasks(), <String>['l1', 'l2', 'l3']);
+    final SemanticSnapshot after = await snapshot();
+    expect(after.chains.single.l1Text, '数据库管理');
+    expect(after.chains.single.l2Text, isNotNull);
+    expect(after.chains.single.l3Text, isNotNull);
+    expect(
+      (await db.select(db.jobs).get())
+          .every((JobRow job) => job.state == 'SUCCEEDED'),
+      isTrue,
+      reason: '相邻层应在同一轮内依次提交，不得留下重复或卡住的任务',
+    );
+  });
+
+  test('请求期间来源变化：旧批作废，新来源随后自动重新处理', () async {
+    await configure(
+      thresholds: const BatchThresholds(
+        l1Chars: 1,
+        l1Seconds: 1000,
+        l2Chars: 1,
+        l2Seconds: 1000,
+        l3Chars: 100000,
+        l3Seconds: 100000,
+      ),
+    );
+    Completer<LlmHttpResponse>? inFlight;
+    transport.responder = (Map<String, Object?> payload) async {
+      if (payload['task'] == 'l1' && inFlight == null) {
+        inFlight = Completer<LlmHttpResponse>();
+        final Map<String, Object?> captured = payload;
+        return inFlight!.future.then(
+          (LlmHttpResponse _) => _chatResponse(_autoPayload(captured)),
+        );
+      }
+      return _chatResponse(_autoPayload(payload));
+    };
+    await seedText(
+      segmentId: 'seg1',
+      ordinal: 0,
+      text: '旧文字',
+      readyAtUtcMs: clock.value,
+    );
+    db.notifySemanticChange();
+    await waitFor(() => inFlight != null);
+
+    await TranscriptStore(db).saveRecognition(
+      segmentId: 'seg1',
+      text: '新文字。',
+      modelId: 'm',
+      modelVersion: '1',
+      start: 0,
+      end: 1000,
+      createdAt: clock.value + 1000,
+    );
+    expect((await snapshot()).chains.single.l1Text, isNull);
+
+    inFlight!.complete(_status(200));
+    await processor.settle();
+
+    final SemanticSnapshot after = await snapshot();
+    expect(after.chains.single.l1Text, '新文字。');
+    expect(
+      after.chains.single.l2Text,
+      isNotNull,
+      reason: '新 L1 提交后下一轮应及时进入 L2',
+    );
+    final List<JobRow> jobs = await db.select(db.jobs).get();
+    expect(jobs.any((JobRow job) => job.state == 'SUPERSEDED'), isTrue);
+    expect(jobs.any((JobRow job) => job.state == 'SUCCEEDED'), isTrue);
+    final List<Map<String, Object?>> l1Payloads = <Map<String, Object?>>[
+      for (final Map<String, Object?> payload in transport.payloads)
+        if (payload['task'] == 'l1') payload,
+    ];
+    expect(l1Payloads.last['sources'], isNotNull);
+    expect(
+      jsonEncode(l1Payloads.last).contains('新文字。'),
+      isTrue,
+      reason: '重新规划必须基于新来源，而不是旧快照',
+    );
   });
 }

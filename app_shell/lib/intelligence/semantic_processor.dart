@@ -135,9 +135,9 @@ final class SemanticProcessor {
       final String? endpointIdentity = settings.endpointIdentity;
       if (endpointIdentity == null) return 'AI 端点无效，请重新保存设置。';
 
-      final SemanticSnapshot snapshot = await store.projection.load(sessionId);
-      final List<SemanticInput> pending =
-          await store.pending(sessionId, ProcessingStage.title);
+      final SemanticPlanSnapshot plan = await store.planSnapshot(sessionId);
+      final SemanticSnapshot snapshot = plan.snapshot;
+      final List<SemanticInput> pending = plan.pending(ProcessingStage.title);
       final List<SemanticInput> inputs = pending.isNotEmpty
           ? pending
           : <SemanticInput>[
@@ -270,22 +270,22 @@ final class SemanticProcessor {
 
   /// 按会话与层顺序规划；标题优先于阅读层，用户重试由排序时间自然前置。
   Future<void> _plan({String? flushSession, int? flushThroughMs}) async {
-    final List<String> sessions = flushSession != null
-        ? <String>[flushSession]
-        : await store.schedulableSessions();
-    for (final String sessionId in sessions) {
-      await _planSession(
-        sessionId,
-        flushThroughMs: flushThroughMs,
-      );
+    if (flushSession != null) {
+      final SemanticPlanSnapshot plan = await store.planSnapshot(flushSession);
+      await _planSession(plan, flushThroughMs: flushThroughMs);
+      return;
     }
+    await store.forEachSchedulablePlan((SemanticPlanSnapshot plan) async {
+      await _planSession(plan);
+    });
   }
 
   Future<void> _planSession(
-    String sessionId, {
+    SemanticPlanSnapshot plan, {
     int? flushThroughMs,
   }) async {
     final bool flush = flushThroughMs != null;
+    final String sessionId = plan.sessionId;
     for (final ProcessingStage stage in const <ProcessingStage>[
       ProcessingStage.title,
       ProcessingStage.l1,
@@ -295,7 +295,7 @@ final class SemanticProcessor {
       if (_disposed) return;
       final String? model = settings.modelFor(stage);
       if (model == null) continue;
-      final List<SemanticInput> all = await store.pending(sessionId, stage);
+      final List<SemanticInput> all = plan.pending(stage);
       if (all.isEmpty) continue;
       final List<SemanticInput> inputs = flush
           ? all
@@ -305,15 +305,13 @@ final class SemanticProcessor {
           : all;
       if (inputs.isEmpty) continue;
       if (stage == ProcessingStage.title) {
-        if (!await _titleEligible(sessionId, inputs, flush: flush)) continue;
+        if (!_titleEligible(plan.snapshot, inputs, flush: flush)) continue;
       } else if (!flush && !_triggerMet(stage, inputs)) {
         continue;
       }
-      final SemanticSnapshot snapshot =
-          await store.projection.load(sessionId);
       final List<List<SemanticInput>> groups =
-          _groupInputs(stage, inputs, snapshot);
-      final List<SourceVersionRef> identity = _speakerRefs(snapshot);
+          _groupInputs(stage, inputs, plan.snapshot);
+      final List<SourceVersionRef> identity = _speakerRefs(plan.snapshot);
       for (final List<SemanticInput> group in groups) {
         final SemanticBatch batch = _makeBatch(
           sessionId: sessionId,
@@ -355,12 +353,12 @@ final class SemanticProcessor {
   }
 
   /// 标题：首版需要稳定 L1 超过 300 字；更新按“距上一代标题新增字数”判定。
-  /// 冲刷时只要存在非空 L1 就触发。
-  Future<bool> _titleEligible(
-    String sessionId,
+  /// 冲刷时只要存在非空 L1 就触发。使用本轮规划快照，不额外重读投影。
+  bool _titleEligible(
+    SemanticSnapshot snapshot,
     List<SemanticInput> inputs, {
     required bool flush,
-  }) async {
+  }) {
     final int total = inputs.fold<int>(
       0,
       (int sum, SemanticInput input) => sum + input.text.length,
@@ -368,7 +366,6 @@ final class SemanticProcessor {
     if (total <= 0) return false;
     if (flush) return true;
     if (total <= titleStableChars) return false;
-    final SemanticSnapshot snapshot = await store.projection.load(sessionId);
     return _titleDeltaChars(snapshot, inputs) > titleStableChars;
   }
 
@@ -740,15 +737,14 @@ final class SemanticProcessor {
   Future<Duration?> _nextDelay() async {
     final int now = clock.nowUtcMs();
     Duration? earliest;
-    final List<String> sessions = await store.schedulableSessions();
-    for (final String sessionId in sessions) {
+    await store.forEachSchedulablePlan((SemanticPlanSnapshot plan) async {
       for (final ProcessingStage stage in const <ProcessingStage>[
         ProcessingStage.l1,
         ProcessingStage.l2,
         ProcessingStage.l3,
       ]) {
         if (settings.modelFor(stage) == null) continue;
-        final List<SemanticInput> inputs = await store.pending(sessionId, stage);
+        final List<SemanticInput> inputs = plan.pending(stage);
         if (inputs.isEmpty) continue;
         final BatchThresholds thresholds = settings.thresholds;
         final int seconds = switch (stage) {
@@ -764,9 +760,13 @@ final class SemanticProcessor {
         final int remaining = earliestReady + seconds * 1000 + 1 - now;
         final Duration delay =
             Duration(milliseconds: remaining < 1 ? 1 : remaining);
-        if (earliest == null || delay < earliest) earliest = delay;
+        if (earliest case final Duration current) {
+          if (delay < current) earliest = delay;
+        } else {
+          earliest = delay;
+        }
       }
-    }
+    });
     return earliest;
   }
 }

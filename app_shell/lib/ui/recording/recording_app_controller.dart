@@ -7,7 +7,6 @@ library;
 
 import 'dart:async';
 
-import 'package:drift/drift.dart' show QueryRow;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
@@ -28,7 +27,9 @@ import '../settings/app_settings.dart';
 import 'app_ports.dart';
 import 'reader_context.dart';
 import 'recording_admin.dart';
+import 'recording_catalog_summary.dart';
 import 'recording_controller.dart';
+import 'recording_handoff.dart';
 import 'transcript_controller.dart';
 
 final class RecordingAppController extends EchoAppController
@@ -62,7 +63,12 @@ final class RecordingAppController extends EchoAppController
         // ignore: prefer_initializing_formals
         _playback = playback,
         _titlesStore = TranscriptStore(database),
-        _reader = ReaderContext() {
+        _reader = ReaderContext(),
+        _catalogSummary = RecordingCatalogSummary(database),
+        _handoff = RecordingHandoff(
+          transcript: transcript,
+          processing: processing,
+        ) {
     _recordingLive = ValueNotifier<RecordingUiState>(this.recording);
     _recording.addListener(_onRecordingChanged);
     _transcript.addListener(_onTranscriptChanged);
@@ -100,13 +106,11 @@ final class RecordingAppController extends EchoAppController
 
   final TranscriptStore _titlesStore;
   final ReaderContext _reader;
+  final RecordingCatalogSummary _catalogSummary;
+  final RecordingHandoff _handoff;
   late final ValueNotifier<RecordingUiState> _recordingLive;
   StreamSubscription<List<TitleRow>>? _titlesSubscription;
 
-  final Map<String, TitlePresentation> _titles = <String, TitlePresentation>{};
-  List<RecordingCatalogEntry> _catalog = const <RecordingCatalogEntry>[];
-  List<SessionCardView> _sessions = const <SessionCardView>[];
-  Map<String, _SessionMeta> _meta = const <String, _SessionMeta>{};
   DiagnosticsUiState _diagnostics = const DiagnosticsUiState.empty();
 
   bool _sessionsLoading = false;
@@ -121,6 +125,13 @@ final class RecordingAppController extends EchoAppController
   bool _started = false;
   bool _disposed = false;
   int _commandDepth = 0;
+  /// 交付未确认的交接；任何改变会话的操作都必须先重试它，不能绕过尾部。
+  _PendingHandoff? _pendingHandoff;
+  Future<bool>? _handoffRetry;
+  bool _handoffActive = false;
+  /// 交接未完成时保持旧阅读证据，直到用户下一次显式改变会话。
+  bool _holdReadingContext = false;
+  static const String _handoffBusyNotice = '正在确认上一段录音的转写交付，请稍后再试。';
   /// 串行化打开会话，快速连续点击时只让最后一次真正生效，防止会话串台。
   int _openEpoch = 0;
   Future<void> _openTail = Future<void>.value();
@@ -153,9 +164,9 @@ final class RecordingAppController extends EchoAppController
       state: state.state,
       amplitudes: state.amplitudes,
       sessionId: state.sessionId,
-      sessionTitle: _titles[state.sessionId ?? '']?.displayTitle,
+      sessionTitle: _catalogSummary.storedTitle(state.sessionId ?? ''),
       elapsedMs: state.elapsedMs,
-      gapCount: _meta[state.sessionId ?? '']?.gapCount ?? 0,
+      gapCount: _catalogSummary.factsFor(state.sessionId ?? '')?.gapCount ?? 0,
       transcriptAvailable: true,
       storageWarning: state.storageWarning,
       failure: state.failure,
@@ -166,7 +177,7 @@ final class RecordingAppController extends EchoAppController
   RecordingUiState get recordingState => _recording.state;
 
   @override
-  List<SessionCardView> get sessions => _sessions;
+  List<SessionCardView> get sessions => _catalogSummary.cards;
 
   @override
   SettingsUiState get settings => SettingsUiState(
@@ -270,6 +281,7 @@ final class RecordingAppController extends EchoAppController
 
   @override
   Future<void> startOnlyRecording() async {
+    if (!await _canChangeSession()) return;
     await _recording.startOnlyRecording();
     _syncSessionFromRecording();
   }
@@ -307,30 +319,18 @@ final class RecordingAppController extends EchoAppController
     _sessionsLoading = true;
     _notify();
     try {
-      final List<RecordingCatalogEntry> catalog = await operations.loadSessions();
-      final List<QueryRow> rows = await database.customSelect(
-        'SELECT id, gap_count, failure_label, duration_ms FROM sessions',
-      ).get();
-      final Map<String, _SessionMeta> meta = <String, _SessionMeta>{
-        for (final QueryRow row in rows)
-          row.read<String>('id'): _SessionMeta(
-            gapCount: row.read<int>('gap_count'),
-            failureLabel: row.readNullable<String>('failure_label'),
-            durationMs: row.read<int>('duration_ms'),
-          ),
-      };
-      final List<QueryRow> titleRows =
-          await database.customSelect('SELECT * FROM titles').get();
-      for (final QueryRow row in titleRows) {
-        _titles[row.read<String>('session_id')] = _titleFromRow(row);
+      final List<RecordingCatalogEntry> catalog;
+      try {
+        catalog = await operations.loadSessions();
+      } catch (error) {
+        // 原生目录本身不可读：保留已缓存卡片，只报目录错误。
+        _sessionsFailure = AppFailure(
+            code: 'SESSIONS_READ', message: '录音列表读取失败：$error');
+        return;
       }
-      _catalog = catalog;
-      _meta = meta;
-      _sessionsFailure = null;
-      _recomputeSessions();
-    } catch (error) {
-      _sessionsFailure = AppFailure(
-          code: 'SESSIONS_READ', message: '录音列表读取失败：$error');
+      // 摘要模块区分原生目录与 Drift 附加事实；后者失败仍保留原生卡片。
+      _sessionsFailure =
+          await _catalogSummary.refresh(catalog: catalog);
     } finally {
       _sessionsLoading = false;
       _publishRecording();
@@ -377,6 +377,8 @@ final class RecordingAppController extends EchoAppController
   @override
   Future<void> clearNotice() async {
     if (_notice == null) return;
+    // 尾部未确认的提示保持到重试成功或会话被删除；普通一次性提示照常清除。
+    if (_pendingHandoff != null && _notice == _pendingHandoff!.notice) return;
     _notice = null;
     _notify();
   }
@@ -393,6 +395,7 @@ final class RecordingAppController extends EchoAppController
 
   @override
   Future<void> toggleRecording() async {
+    if (!await _canChangeSession()) return;
     final PlaybackController? playback = _playback;
     if (playback != null &&
         playback.value.active &&
@@ -417,18 +420,18 @@ final class RecordingAppController extends EchoAppController
   Future<void> _pauseAndFlush() async {
     if (!_recording.canPause) return;
     final String? sessionId = _recording.state.sessionId;
+    RecordingHandoffOutcome? outcome;
     _commandDepth++;
     try {
       await _recording.pause();
+      if (_recording.state.failure == null && sessionId != null) {
+        outcome = await _completeHandoff(sessionId, sealed: false);
+      }
     } finally {
       _commandDepth--;
     }
-    if (_recording.state.failure != null) {
-      _notify();
-      return;
-    }
-    if (sessionId != null) await _flushConfirmed(sessionId);
-    _syncSessionFromRecording();
+    // 交接未完整时保留旧阅读证据；音频已写入，不标成封存失败。
+    if (outcome == null || outcome.complete) _syncSessionFromRecording();
     await refreshSessions();
   }
 
@@ -436,19 +439,18 @@ final class RecordingAppController extends EchoAppController
   Future<void> stopRecording() async {
     if (!_recording.canStop) return;
     final String? sessionId = _recording.state.sessionId;
+    RecordingHandoffOutcome? outcome;
     _commandDepth++;
     try {
       await _recording.stop();
+      if (_recording.state.failure == null && sessionId != null) {
+        outcome = await _completeHandoff(sessionId, sealed: true);
+      }
     } finally {
       _commandDepth--;
     }
-    if (_recording.state.failure != null) {
-      _syncSessionFromRecording();
-      await refreshSessions();
-      return;
-    }
-    if (sessionId != null) await _flushConfirmed(sessionId);
-    _syncSessionFromRecording();
+    // 封存成功但交接未完整时保留旧阅读证据；音频不会被标成失败。
+    if (outcome == null || outcome.complete) _syncSessionFromRecording();
     await refreshSessions();
   }
 
@@ -457,28 +459,69 @@ final class RecordingAppController extends EchoAppController
     await stopRecording();
   }
 
-  /// 只在原生命令成功后，等对应证据提交，再按本次确认的采集水位冲刷一次。
-  /// UI 点按、无效命令与切页都不会进入这里。
-  Future<void> _flushConfirmed(String sessionId) async {
-    final int? watermark =
-        _recording.confirmedCapturedSessionId == sessionId
-            ? _recording.confirmedCapturedMs
-            : null;
-    if (watermark == null || watermark < 0) return;
-    await _transcript.settled;
-    if (_disposed) return;
-    await processing.flush(sessionId, throughCapturedMs: watermark);
+  /// 原生命令确认成功后的唯一交接入口：排空、等待写入可读、按本次水位冲刷。
+  /// 只有排空未确认保留阻塞重试；持久写/读或分层失败只产生可见提示。
+  Future<RecordingHandoffOutcome?> _completeHandoff(String sessionId,
+      {required bool sealed}) async {
+    final int? capturedMs = _recording.confirmedCapturedSessionId == sessionId
+        ? _recording.confirmedCapturedMs
+        : null;
+    if (capturedMs == null || capturedMs < 0) return null;
+    _handoffActive = true;
+    late final RecordingHandoffOutcome outcome;
+    try {
+      outcome = await _handoff.complete(
+        recording: _recording,
+        sessionId: sessionId,
+        capturedMs: capturedMs,
+      );
+    } finally {
+      _handoffActive = false;
+    }
+
+    if (_disposed) return outcome;
+    if (outcome.complete) {
+      final _PendingHandoff? prior = _pendingHandoff;
+      if (prior == null || prior.sessionId == sessionId) {
+        if (prior != null && _notice == prior.notice) _notice = null;
+        _pendingHandoff = null;
+      }
+      if (_notice == _handoffBusyNotice) _notice = null;
+      _holdReadingContext = false;
+      return outcome;
+    }
+
+    // 未完成：音频已确定（STOP 封存 / PAUSE 已写入），绝不改写成封存失败。
+    final String notice =
+        outcome.describe(saved: sealed ? '录音已保存' : '录音已暂停');
+    _notice = notice;
+    _holdReadingContext = true;
+    if (outcome.tailUnconfirmed) {
+      // 只有尾部未交付会阻塞下一次会话切换并保留重复点选重试。
+      _pendingHandoff = _PendingHandoff(
+        sessionId: sessionId,
+        capturedMs: capturedMs,
+        sealed: sealed,
+        notice: notice,
+      );
+    } else {
+      // 持久写/读或语义任务失败：可见错误、结果未完成，但不阻断媒体录制。
+      _pendingHandoff = null;
+    }
+    return outcome;
   }
 
   @override
   Future<void> createIdleSession() async {
     // 原生 START 会在开始录音时创建会话；空闲态只清空当前阅读上下文。
+    if (!await _canChangeSession()) return;
     _syncSession(null);
   }
 
   @override
   Future<void> selectSession(String sessionId) async {
     if (sessionId.isEmpty) return;
+    if (!await _canChangeSession()) return;
     if (_recordingActiveForOther(sessionId)) {
       _notice = '请先结束并保存当前录音，再切换历史会话。';
       _notify();
@@ -490,6 +533,9 @@ final class RecordingAppController extends EchoAppController
   @override
   Future<void> openRecording(String recordingId) async {
     if (_disposed || recordingId.isEmpty) return;
+    // 交付未确认时，重复点选会话原位重试；未确认前不打开/不切换到别的会话。
+    if (!await _canChangeSession()) return;
+    if (_disposed) return;
     final int epoch = ++_openEpoch;
     final Future<void> previous = _openTail;
     final Completer<void> gate = Completer<void>();
@@ -551,6 +597,7 @@ final class RecordingAppController extends EchoAppController
       }
       if (_disposed || epoch != _openEpoch) return;
       _lastRecordingSessionId = recordingId;
+      _holdReadingContext = false;
       _syncSession(recordingId);
       // 等持久投影把已存原始/衍生转写读回，再放开全局通知。
       await _transcript.settled;
@@ -561,8 +608,8 @@ final class RecordingAppController extends EchoAppController
     }
   }
 
-  /// 打开别的会话前保存当前活动录音：停止（封存）、等待最后 ASR 事件交付并落盘、
-  /// 最后一次按确认水位冲刷，然后释放旧阅读上下文。任一步失败都返回 false 并保留现场。
+  /// 打开别的会话前保存当前活动录音：停止（封存）、统一交接，再释放旧阅读上下文。
+  /// 交付未确认时返回 false 并保留现场；音频已保存，不误报封存失败。
   Future<bool> _saveActiveForOpen() async {
     if (!_recording.canStop) {
       _notice = '当前录音仍在处理中，请稍后再打开其他录音。';
@@ -573,6 +620,9 @@ final class RecordingAppController extends EchoAppController
     _commandDepth++;
     try {
       await _recording.stop();
+      if (recordingState.failure == null && sessionId != null) {
+        await _completeHandoff(sessionId, sealed: true);
+      }
     } finally {
       _commandDepth--;
     }
@@ -582,22 +632,84 @@ final class RecordingAppController extends EchoAppController
       await refreshSessions();
       return false;
     }
-    if (sessionId != null) {
-      // 原生必须先把最后 FINAL 交给 Flutter，再切会话；否则迟到事件会被过滤丢证。
-      await _recording.flushAsr(sessionId);
-      await _transcript.settled;
-      final int? watermark = _recording.confirmedCapturedSessionId == sessionId
-          ? _recording.confirmedCapturedMs
-          : null;
-      if (watermark != null && watermark >= 0) {
-        await processing.flush(sessionId, throughCapturedMs: watermark);
-      }
+    if (sessionId != null && _pendingHandoff?.sessionId == sessionId) {
+      // 音频已封存，但 ASR 尾部未确认：保留旧会话，原位重试后才能打开。
+      await refreshSessions();
+      return false;
     }
     _syncSessionFromRecording();
     await refreshSessions();
     return true;
   }
 
+  /// 任何改变会话的操作先处理未确认交接；失败则保留现场并提示原位重试。
+  Future<bool> _canChangeSession() async {
+    final Future<bool>? running = _handoffRetry;
+    if (running != null) {
+      final bool allowed = await running;
+      if (allowed) _holdReadingContext = false;
+      return allowed;
+    }
+    if (_handoffActive) {
+      _notice = _handoffBusyNotice;
+      _notify();
+      return false;
+    }
+    final bool allowed = await _retryPendingHandoff();
+    if (allowed) _holdReadingContext = false;
+    return allowed;
+  }
+
+  Future<bool> _retryPendingHandoff() {
+    final _PendingHandoff? pending = _pendingHandoff;
+    if (pending == null) return Future<bool>.value(true);
+    final Future<bool>? running = _handoffRetry;
+    if (running != null) return running;
+    final Future<bool> future = _runPendingHandoff(pending);
+    _handoffRetry = future;
+    return future.whenComplete(() {
+      if (identical(_handoffRetry, future)) _handoffRetry = null;
+    });
+  }
+
+  Future<bool> _runPendingHandoff(_PendingHandoff pending) async {
+    _handoffActive = true;
+    late final RecordingHandoffOutcome outcome;
+    try {
+      outcome = await _handoff.complete(
+        recording: _recording,
+        sessionId: pending.sessionId,
+        capturedMs: pending.capturedMs,
+      );
+    } finally {
+      _handoffActive = false;
+    }
+    if (_disposed) return false;
+    if (identical(_pendingHandoff, pending)) {
+      if (outcome.complete) {
+        _pendingHandoff = null;
+        _holdReadingContext = false;
+        if (_notice == pending.notice || _notice == _handoffBusyNotice) {
+          _notice = null;
+        }
+      } else if (outcome.tailUnconfirmed) {
+        final String notice =
+            outcome.describe(saved: pending.sealed ? '录音已保存' : '录音已暂停');
+        _pendingHandoff = pending.withNotice(notice);
+        _notice = notice;
+        _holdReadingContext = true;
+      } else {
+        // 尾部已交付，只是持久写/读或语义任务未完成：不再阻塞下一段媒体录音。
+        _pendingHandoff = null;
+        _notice =
+            outcome.describe(saved: pending.sealed ? '录音已保存' : '录音已暂停');
+        _holdReadingContext = true;
+      }
+      _notify();
+    }
+    // 只要尾部已交付，就允许继续开始/切换；持久失败仍以可见提示保留。
+    return !outcome.tailUnconfirmed;
+  }
 
   bool _recordingActiveForOther(String sessionId) {
     final RecordingUiState state = recordingState;
@@ -617,6 +729,12 @@ final class RecordingAppController extends EchoAppController
     }
     try {
       await operations.deleteSession(sessionId);
+      if (_pendingHandoff?.sessionId == sessionId) {
+        // 用户显式删除后不再保留该会话的重试；音频与转写均已清除。
+        if (_notice == _pendingHandoff?.notice) _notice = null;
+        _pendingHandoff = null;
+        _holdReadingContext = false;
+      }
       if (selectedSessionId == sessionId) _syncSession(null);
       await refreshSessions();
     } on export_ops.SessionOperationsException catch (error) {
@@ -941,17 +1059,16 @@ final class RecordingAppController extends EchoAppController
 
   void _onTitles(List<TitleRow> rows) {
     if (_disposed) return;
-    for (final TitleRow row in rows) {
-      // 持久行已带 revealedAtUtc 与 pendingFirstReveal；新版本在未 revealed 时
-      // 继承首次展示资格，revealed 后普通更新不会重新获得。
-      _titles[row.sessionId] = _presentation(row);
-    }
-    _recomputeSessions();
+    _catalogSummary.applyTitles(rows);
+    // 标题流恢复后清掉仅属标题读取的错误，目录/摘要错误保留。
+    if (_sessionsFailure?.code == 'TITLES_READ') _sessionsFailure = null;
     _publishRecording();
     _notify();
   }
 
   void _syncSessionFromRecording() {
+    // 交付未确认、正在交接或需保留旧阅读证据时，绝不因快照监听清空上下文。
+    if (_pendingHandoff != null || _handoffActive || _holdReadingContext) return;
     final String? next = _recording.state.sessionId;
     if (next != null && next.isNotEmpty) {
       _lastRecordingSessionId = next;
@@ -974,51 +1091,6 @@ final class RecordingAppController extends EchoAppController
     _transcript.setSession(sessionId);
     _notify();
   }
-
-  void _recomputeSessions() {
-    final List<SessionCardView> cards = <SessionCardView>[];
-    for (final RecordingCatalogEntry entry in _catalog) {
-      final _SessionMeta? meta = _meta[entry.sessionId];
-      final TitlePresentation title = _titles[entry.sessionId] ??
-          TitlePresentation(
-            sessionId: entry.sessionId,
-            placeholder: formatSessionDate(entry.createdAtUtcMs),
-          );
-      cards.add(SessionCardView(
-        session: SessionRecord(
-          id: entry.sessionId,
-          placeholderTitle: title.placeholder,
-          createdAtUtcMs: entry.createdAtUtcMs,
-          state: entry.state,
-          title: title.latestTitle,
-          durationMs: meta?.durationMs ?? entry.capturedMs,
-          gapCount: meta?.gapCount ?? 0,
-          failureLabel: meta?.failureLabel,
-          audioBytes: entry.audioBytes,
-        ),
-        title: title,
-      ));
-    }
-    cards.sort((SessionCardView a, SessionCardView b) =>
-        b.session.createdAtUtcMs.compareTo(a.session.createdAtUtcMs));
-    _sessions = List<SessionCardView>.unmodifiable(cards);
-  }
-
-  TitlePresentation _titleFromRow(QueryRow row) => TitlePresentation(
-        sessionId: row.read<String>('session_id'),
-        placeholder: row.read<String>('placeholder'),
-        latestTitle: row.readNullable<String>('latest_title'),
-        latestVersionId: row.readNullable<String>('latest_version_id'),
-        generatedAtUtcMs: row.readNullable<int>('generated_at_utc'),
-      );
-
-  TitlePresentation _presentation(TitleRow row) => TitlePresentation(
-        sessionId: row.sessionId,
-        placeholder: row.placeholder,
-        latestTitle: row.latestTitle,
-        latestVersionId: row.latestVersionId,
-        generatedAtUtcMs: row.generatedAtUtc,
-      );
 
   DiagnosticsUiState _mapDiagnostics(DiagnosticSnapshot snapshot) {
     final List<String> entries = <String>[
@@ -1057,15 +1129,26 @@ final class RecordingAppController extends EchoAppController
   }
 }
 
-/// 会话表中的真实元数据；缺失时由原生目录提供时长。
-final class _SessionMeta {
-  const _SessionMeta({
-    required this.gapCount,
-    required this.failureLabel,
-    required this.durationMs,
+/// 已确认命令但交付未完成的会话；保留水位与进入方式，便于原位重试。
+final class _PendingHandoff {
+  const _PendingHandoff({
+    required this.sessionId,
+    required this.capturedMs,
+    required this.sealed,
+    required this.notice,
   });
 
-  final int gapCount;
-  final String? failureLabel;
-  final int durationMs;
+  final String sessionId;
+  final int capturedMs;
+
+  /// STOP 已封存音频；PAUSE 只保证已写入块。
+  final bool sealed;
+  final String notice;
+
+  _PendingHandoff withNotice(String next) => _PendingHandoff(
+        sessionId: sessionId,
+        capturedMs: capturedMs,
+        sealed: sealed,
+        notice: next,
+      );
 }

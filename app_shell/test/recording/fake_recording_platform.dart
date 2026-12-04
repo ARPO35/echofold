@@ -34,6 +34,10 @@ final class FakeRecordingPlatform implements RecordingPlatform {
   Object? reopenError;
   Completer<void>? reopenGate;
   Completer<void>? flushGate;
+  /// 默认排空成功；[drainResults] 按调用顺序逐个消耗，模拟超时后重试。
+  bool drained = true;
+  final List<bool> drainResults = <bool>[];
+  Object? flushError;
 
   @override
   Stream<Object?> get sessions => sessionEvents.stream;
@@ -109,7 +113,11 @@ final class FakeRecordingPlatform implements RecordingPlatform {
       case PlatformMethods.flushAsr:
         flushedAsr.add(arguments!['sessionId']! as String);
         await flushGate?.future;
-        return <Object?, Object?>{'drained': true};
+        if (flushError case final Object error) throw error;
+        final bool result = drainResults.isNotEmpty
+            ? drainResults.removeAt(0)
+            : drained;
+        return <Object?, Object?>{'drained': result};
       case PlatformMethods.requestMicrophone:
         permissions++;
         return <Object?, Object?>{'granted': granted, 'permanentlyDenied': permanentlyDenied};

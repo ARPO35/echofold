@@ -338,6 +338,41 @@ void main() {
     });
   });
 
+  group('dispose', () {
+    test('释放注入的播放驱动', () async {
+      await operations.dispose();
+      expect(driver.disposed, isTrue);
+    });
+
+    test('dispose 后迟到的回听请求以 PLAYBACK_FAILED 失败且不复活播放器', () async {
+      await store.append(finalEvent());
+      invoker.handlers['recordings.list'] = () async => catalog(
+            chunks: <Map<String, Object?>>[
+              sealedChunk('c0', start: 0, end: 60000, path: '/data/c0.m4a'),
+              sealedChunk('c1', start: 60000, end: 120000, path: '/data/c1.m4a'),
+            ],
+          );
+      final SessionOperations lazy = SessionOperations(
+        database: database,
+        invoker: invoker,
+        saver: saver,
+        tempDirectory: () async => tempDir,
+      );
+      await lazy.dispose();
+
+      await expectLater(
+        lazy.playSegment('s1', 'f1'),
+        throwsA(isA<PlaybackException>()
+            .having((PlaybackException error) => error.code, 'code', 'PLAYBACK_FAILED')
+            .having(
+              (PlaybackException error) => error.message,
+              'message',
+              contains('播放器已释放'),
+            )),
+      );
+    });
+  });
+
   group('playSegment', () {
     test('跨暂停的两个密封块只含实际音频片段，不含暂停静音', () async {
       await store.append(finalEvent());
@@ -460,6 +495,24 @@ void main() {
           'SESSION_NOT_FOUND',
         )),
       );
+    });
+
+    test('快照通道不可用时目录内的暂停会话仍拒绝回听', () async {
+      await store.append(finalEvent());
+      // 移除快照处理器：fake invoker 抛 MissingPluginException，走目录兜底。
+      invoker.handlers.remove('recording.snapshot');
+      invoker.handlers['recordings.list'] =
+          () async => catalog(status: 'PAUSED');
+
+      await expectLater(
+        operations.playSegment('s1', 'f1'),
+        throwsA(isA<PlaybackException>().having(
+          (PlaybackException error) => error.code,
+          'code',
+          'SESSION_ACTIVE',
+        )),
+      );
+      expect(driver.plans, isEmpty);
     });
   });
 

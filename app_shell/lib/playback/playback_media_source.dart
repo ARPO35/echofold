@@ -4,6 +4,8 @@
 /// 播放位置使用原生块的 `capturedStartMs/capturedEndMs`（不含暂停间隙）。
 library;
 
+import 'package:flutter/services.dart';
+
 import '../diagnostics/platform_invoker.dart';
 import '../domain/models.dart';
 import '../native/platform_contracts.dart';
@@ -31,7 +33,10 @@ final class PlaybackSourceException implements Exception {
   String toString() => 'PlaybackSourceException($code): $message';
 }
 
-/// 生产实现：读取 `recordings.list` 并裁剪到请求区间。
+/// 生产实现：读取 `recordings.list`，过滤会话/块并裁剪到请求区间。
+///
+/// 目录访问、可播块转换与计划校验集中在这里：任何调用方（回听控制器、
+/// `SessionOperations`）都拿到同一份 [PlaybackSourceException] 稳定错误码。
 final class NativePlaybackMediaSource implements PlaybackMediaSource {
   NativePlaybackMediaSource({PlatformInvoker? invoker})
     : _invoker = invoker ?? MethodChannelPlatformInvoker();
@@ -51,6 +56,14 @@ final class NativePlaybackMediaSource implements PlaybackMediaSource {
       catalog = RecordingCatalog.parse(raw);
     } on PlaybackSourceException {
       rethrow;
+    } on PlatformException catch (error) {
+      // 原生错误码原样透传（如 RECORDINGS_UNAVAILABLE），不再包成通用字符串。
+      throw PlaybackSourceException(error.code, error.message ?? '读取录音目录失败');
+    } on MissingPluginException {
+      throw const PlaybackSourceException(
+        PlatformErrorCodes.recordingsUnavailable,
+        '录音目录通道不可用',
+      );
     } on FormatException catch (error) {
       throw PlaybackSourceException(
         PlatformErrorCodes.recordingsUnavailable,
@@ -64,13 +77,25 @@ final class NativePlaybackMediaSource implements PlaybackMediaSource {
     }
     final RecordingCatalogEntry? entry = catalog.byId(sessionId);
     if (entry == null) {
-      throw const PlaybackSourceException('SESSION_NOT_FOUND', '未知录音会话，无法播放');
+      throw const PlaybackSourceException(
+        PlatformErrorCodes.sessionNotFound,
+        '未知录音会话，无法播放',
+      );
     }
+    // 录音/停止中不能回听；暂停态由上层决定（可听已封存块），这里不改既有语义。
     if (entry.state == SessionState.recording ||
         entry.state == SessionState.stopping) {
       throw const PlaybackSourceException(
         PlatformErrorCodes.sessionActive,
         '录音进行中，请先手动暂停录音后再回听',
+      );
+    }
+    final int resolvedStart = startMs ?? 0;
+    final int resolvedEnd = endMs ?? _sessionEndMs(entry);
+    if (resolvedStart < 0 || resolvedEnd < resolvedStart) {
+      throw PlaybackSourceException(
+        'INVALID_RANGE',
+        '播放区间非法：$resolvedStart..$resolvedEnd',
       );
     }
     final List<AudioChunkRecord> chunks = <AudioChunkRecord>[];
@@ -83,8 +108,6 @@ final class NativePlaybackMediaSource implements PlaybackMediaSource {
       }
       chunks.add(_toRecord(chunk, index, sessionId));
     }
-    final int resolvedEnd = endMs ?? _sessionEndMs(entry);
-    final int resolvedStart = startMs ?? 0;
     final PlaybackPlan plan = PlaybackPlanner.plan(
       chunks: chunks,
       startMs: resolvedStart,

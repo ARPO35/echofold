@@ -18,6 +18,7 @@ import '../diagnostics/platform_invoker.dart';
 import '../domain/models.dart';
 import '../native/platform_contracts.dart';
 import '../playback/playback_driver.dart';
+import '../playback/playback_media_source.dart';
 import '../playback/playback_planner.dart';
 import '../playback/recording_catalog.dart';
 import '../playback/session_playback_service.dart' show PlaybackException;
@@ -102,6 +103,7 @@ final class SessionOperations {
     required EchoDatabase database,
     required PlatformInvoker invoker,
     PlaybackDriver? playback,
+    PlaybackMediaSource? mediaSource,
     ExportDestinationSaver? saver,
     Future<Directory> Function()? tempDirectory,
     DateTime Function()? nowUtc,
@@ -111,7 +113,9 @@ final class SessionOperations {
         _database = database,
         // ignore: prefer_initializing_formals
         _invoker = invoker,
-        _playback = playback ?? JustAudioPlaybackDriver(),
+        // 默认 just_audio 驱动延迟到首次真实回听再构造，退出页面时未播放不碰音频子系统。
+        _playback = playback ?? _LazyPlaybackDriver(),
+        _mediaSource = mediaSource ?? NativePlaybackMediaSource(invoker: invoker),
         _saver = saver ?? const SystemExportDestinationSaver(),
         _tempDirectory = tempDirectory ?? _defaultTempDirectory,
         _nowUtc = nowUtc ?? DateTime.now,
@@ -120,6 +124,7 @@ final class SessionOperations {
   final EchoDatabase _database;
   final PlatformInvoker _invoker;
   final PlaybackDriver _playback;
+  final PlaybackMediaSource _mediaSource;
   final ExportDestinationSaver _saver;
   final Future<Directory> Function() _tempDirectory;
   final DateTime Function() _nowUtc;
@@ -145,6 +150,9 @@ final class SessionOperations {
   }
 
   /// 回听一段；录音进行中拒绝并提示先手动暂停，不自动暂停采集。
+  ///
+  /// 目录读取、块过滤、可播块转换与计划验证统一交给 [PlaybackMediaSource]；
+  /// 这里只把它的稳定错误码原样转成 [PlaybackException]，保持 UI 的冲突/缺证据提示不变。
   Future<PlaybackRun> playSegment(String sessionId, String segmentId) async {
     if (sessionId.isEmpty || segmentId.isEmpty) {
       throw ArgumentError('sessionId 与 segmentId 不能为空');
@@ -155,26 +163,16 @@ final class SessionOperations {
     }
     await _ensureNotRecording(sessionId);
 
-    final RecordingCatalogEntry? entry = (await _readCatalog()).byId(sessionId);
-    if (entry == null) {
-      throw const PlaybackException('SESSION_NOT_FOUND', '未知录音会话，无法回听');
-    }
-    final List<AudioChunkRecord> chunks = <AudioChunkRecord>[];
-    for (int index = 0; index < entry.chunks.length; index++) {
-      final RecordingChunk chunk = entry.chunks[index];
-      if (range.chunkIds.isNotEmpty && !range.chunkIds.contains(chunk.chunkId)) {
-        continue;
-      }
-      chunks.add(_chunkRecord(chunk, index, sessionId));
-    }
-    final PlaybackPlan plan = PlaybackPlanner.plan(
-      chunks: chunks,
-      startMs: range.startMs,
-      endMs: range.endMs,
-    );
-    if (plan.clips.isEmpty) {
-      final String reason = plan.unavailable.isEmpty ? '该段没有可播放的音频证据' : plan.unavailable.first.reason;
-      throw PlaybackException('NO_AUDIO', reason);
+    final PlaybackPlan plan;
+    try {
+      plan = await _mediaSource.loadPlan(
+        sessionId,
+        startMs: range.startMs,
+        endMs: range.endMs,
+        chunkIds: range.chunkIds,
+      );
+    } on PlaybackSourceException catch (error) {
+      throw PlaybackException(error.code, error.message);
     }
     try {
       await _playback.play(plan);
@@ -343,24 +341,6 @@ final class SessionOperations {
     } on FormatException {
       return false;
     }
-  }
-
-  AudioChunkRecord _chunkRecord(RecordingChunk chunk, int index, String sessionId) {
-    // 密封但缺路径不能伪装成可播放：按损坏块交给规划器给出明确缺口。
-    final ChunkState state =
-        chunk.state == ChunkState.sealed && chunk.path == null ? ChunkState.corrupt : chunk.state;
-    return AudioChunkRecord(
-      id: chunk.chunkId,
-      sessionId: sessionId,
-      chunkSeq: index,
-      state: state,
-      createdAtUtcMs: 0,
-      tempPath: '',
-      finalPath: chunk.path,
-      capturedStartMs: chunk.capturedStartMs,
-      capturedEndMs: chunk.capturedEndMs,
-      checksum: chunk.checksum,
-    );
   }
 
   Future<ExportResult> _exportText(String sessionId, ExportFormat format) async {
@@ -534,6 +514,51 @@ final class _SegmentRange {
   final int startMs;
   final int endMs;
   final List<String> chunkIds;
+}
+
+/// 默认播放驱动的延迟外壳。
+///
+/// [JustAudioPlaybackDriver] 会立刻构造 `AudioPlayer`/音频会话；用户从未回听就退出时
+/// 不应占用设备音频。首次真实 [play] 才构造，[dispose] 只释放已构造的实例。
+/// 一旦开始 [dispose]，同步进入终态：dispose 前发起但尚未走到播放的请求只会失败，
+/// 绝不重建播放器。
+final class _LazyPlaybackDriver implements PlaybackDriver {
+  PlaybackDriver? _delegate;
+  Future<void>? _disposing;
+  bool _disposed = false;
+
+  PlaybackDriver _instance() {
+    if (_disposed) {
+      throw const PlaybackException('PLAYBACK_FAILED', '播放器已释放，无法开始回听');
+    }
+    return _delegate ??= JustAudioPlaybackDriver();
+  }
+
+  @override
+  Future<void> play(PlaybackPlan plan) async {
+    await _instance().play(plan);
+  }
+
+  @override
+  Future<void> stop() async {
+    if (_disposed) return;
+    final PlaybackDriver? delegate = _delegate;
+    if (delegate != null) await delegate.stop();
+  }
+
+  @override
+  Future<void> dispose() {
+    final Future<void>? ongoing = _disposing;
+    if (ongoing != null) return ongoing;
+    // 同步先标终态，再 await 已有实例释放；迟到的 play 不可能重新构造。
+    _disposed = true;
+    final PlaybackDriver? delegate = _delegate;
+    _delegate = null;
+    final Future<void> future =
+        delegate == null ? Future<void>.value() : delegate.dispose();
+    _disposing = future;
+    return future;
+  }
 }
 
 final class _AudioProduct {

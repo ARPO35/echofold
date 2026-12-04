@@ -49,6 +49,28 @@ class SessionAsrEventDeliveryTest {
     }
 
     @Test
+    fun `pendingFor 计入会话后备FINAL且忽略其他会话`() {
+        val buffer = AsrEventBuffer(capacity = 1)
+        val delivery = SessionAsrEventDelivery(buffer)
+        val queued = final(0)
+        val retained = final(1)
+        assertTrue(buffer.offer(queued))
+        assertFalse(delivery.offer(retained))
+
+        assertEquals(1, buffer.pendingFor("session"))
+        assertEquals(2, delivery.pendingFor("session"))
+        assertEquals(0, delivery.pendingFor("other"))
+
+        buffer.deliver { }
+        assertEquals(1, delivery.pendingFor("session"))
+
+        delivery.retryPending()
+        assertEquals(1, delivery.pendingFor("session"))
+        buffer.deliver { }
+        assertEquals(0, delivery.pendingFor("session"))
+    }
+
+    @Test
     fun `已有待发FINAL时拒绝继续生产且阻止新会话直到交付`() {
         val buffer = AsrEventBuffer(capacity = 1)
         val delivery = SessionAsrEventDelivery(buffer)

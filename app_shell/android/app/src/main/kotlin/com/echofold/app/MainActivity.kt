@@ -7,6 +7,7 @@ import android.net.Uri
 import android.provider.Settings
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import com.echofold.app.playback.PlaybackScratchBridge
 import com.echofold.app.recordings.AndroidChunkProbe
 import com.echofold.app.recordings.AndroidExportProductVerifier
@@ -368,17 +369,17 @@ class MainActivity : FlutterActivity() {
      * 再额外保持两个 20ms 静默周期，避免把“刚发出、Dart 尚未处理”当成已落盘。
      */
     private fun awaitAsrDrain(sessionId: String, result: MethodChannel.Result) {
-        val deadline = System.currentTimeMillis() + 4_000L
+        val deadline = SystemClock.elapsedRealtime() + 4_000L
         var quiet = 0
         val task = object : Runnable {
             override fun run() {
-                val pending = AsrEvents.buffer.pendingFor(sessionId)
+                val pending = SessionAsrRegistry.events.pendingFor(sessionId)
                 if (pending == 0) quiet++ else quiet = 0
                 if (quiet >= 2) {
                     result.success(mapOf("sessionId" to sessionId, "drained" to true))
                     return
                 }
-                if (System.currentTimeMillis() >= deadline) {
+                if (SystemClock.elapsedRealtime() >= deadline) {
                     result.success(mapOf("sessionId" to sessionId, "drained" to false))
                     return
                 }

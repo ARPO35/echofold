@@ -16,6 +16,27 @@ import '../domain/semantic_processing.dart';
 import 'echo_database.dart';
 import 'semantic_projection.dart';
 
+/// 单个会话在一次调度规划内的只读快照。
+///
+/// 同一 [snapshot] 支撑各层待批来源、标题资格、GAP/序数分组与说话人身份来源；
+/// 待批来源按层惰性计算并缓存。只在一次规划轮内使用，不得跨轮保留。
+/// 本对象不参与写协议：入队/领取仍按原持久规则记录来源，来源是否仍有效由
+/// 提交与下游失效路径按数据库当前状态重新校验。
+final class SemanticPlanSnapshot {
+  SemanticPlanSnapshot._(this.snapshot, this._pendingFor);
+
+  final SemanticSnapshot snapshot;
+  final List<SemanticInput> Function(ProcessingStage stage) _pendingFor;
+  final Map<ProcessingStage, List<SemanticInput>> _pendingByStage =
+      <ProcessingStage, List<SemanticInput>>{};
+
+  String get sessionId => snapshot.sessionId;
+
+  /// 该层当前可进入请求的待批来源；同一快照内只计算一次。
+  List<SemanticInput> pending(ProcessingStage stage) =>
+      _pendingByStage.putIfAbsent(stage, () => _pendingFor(stage));
+}
+
 /// 分层语义的调度与持久化入口。
 final class SemanticStore {
   SemanticStore(this.database) : projection = SemanticProjection(database);
@@ -36,6 +57,16 @@ final class SemanticStore {
   ) async {
     final SemanticSnapshot snapshot = await projection.load(sessionId);
     return _pending(snapshot, layer);
+  }
+
+  /// 读取一次规划用的会话快照：投影只加载一次，各层待批、标题资格、分组与
+  /// 身份来源共用；调用方不得跨轮缓存。
+  Future<SemanticPlanSnapshot> planSnapshot(String sessionId) async {
+    final SemanticSnapshot snapshot = await projection.load(sessionId);
+    return SemanticPlanSnapshot._(
+      snapshot,
+      (ProcessingStage stage) => _pending(snapshot, stage),
+    );
   }
 
   /// 入队一批；同一 idempotencyKey 幂等返回 true，容量满返回 false。
@@ -104,7 +135,9 @@ final class SemanticStore {
     final SemanticBatch? batch = await database.transaction(() async {
       final QueryRow? row = await database.customSelect(
         "SELECT * FROM jobs WHERE state = 'QUEUED' "
-        'ORDER BY ready_at_utc, created_at_utc, id LIMIT 1',
+        'ORDER BY ready_at_utc, '
+        "CASE WHEN layer = ${ProcessingStage.title.persistedLayer} THEN 0 ELSE 1 END, "
+        'created_at_utc, layer, id LIMIT 1',
       ).getSingleOrNull();
       if (row == null) return null;
       final int now = DateTime.now().millisecondsSinceEpoch;
@@ -250,18 +283,8 @@ final class SemanticStore {
 
   /// 有有效待处理输入或未终态任务的会话。
   Future<List<String>> schedulableSessions() async {
-    final Set<String> sessions = <String>{};
-    final List<QueryRow> activeJobs = await database.customSelect(
-      "SELECT DISTINCT session_id AS id FROM jobs WHERE state IN ('QUEUED', 'RUNNING')",
-    ).get();
-    for (final QueryRow row in activeJobs) {
-      sessions.add(row.read<String>('id'));
-    }
-    final List<QueryRow> candidates = await database.customSelect(
-      'SELECT DISTINCT session_id AS id FROM segments',
-    ).get();
-    for (final QueryRow row in candidates) {
-      final String sessionId = row.read<String>('id');
+    final Set<String> sessions = await _activeSemanticSessions();
+    for (final String sessionId in await _segmentSessions()) {
       if (sessions.contains(sessionId)) continue;
       final SemanticSnapshot snapshot = await projection.load(sessionId);
       for (final ProcessingStage stage in ProcessingStage.values) {
@@ -273,6 +296,32 @@ final class SemanticStore {
     }
     final List<String> result = sessions.toList()..sort();
     return result;
+  }
+
+  /// 逐个会话读取只读规划快照并交给 [visit]；同一时刻最多持有一份快照。
+  ///
+  /// 有活动任务的会话总会访问；其余会话只有存在任一层待批来源时才访问。
+  /// 按会话 ID 排序以保证调度顺序稳定；只在单轮内使用，不跨轮缓存。
+  Future<void> forEachSchedulablePlan(
+    Future<void> Function(SemanticPlanSnapshot plan) visit,
+  ) async {
+    final Set<String> active = await _activeSemanticSessions();
+    final Set<String> candidates = await _segmentSessions();
+    final List<String> sessionIds = <String>{...active, ...candidates}.toList()
+      ..sort();
+    for (final String sessionId in sessionIds) {
+      final SemanticPlanSnapshot plan = await planSnapshot(sessionId);
+      if (active.contains(sessionId)) {
+        await visit(plan);
+        continue;
+      }
+      for (final ProcessingStage stage in ProcessingStage.values) {
+        if (plan.pending(stage).isNotEmpty) {
+          await visit(plan);
+          break;
+        }
+      }
+    }
   }
 
   /// 沿来源依赖重新校验整会话：无效产物 STALE、失效任务作废、相关标题清除。
@@ -393,6 +442,30 @@ final class SemanticStore {
   }
 
   // ---- 内部 ----
+
+  /// 排队或运行中的任务所属会话；这些会话即使暂无新待批来源也要继续调度。
+  Future<Set<String>> _activeSemanticSessions() async {
+    final Set<String> sessions = <String>{};
+    final List<QueryRow> rows = await database.customSelect(
+      "SELECT DISTINCT session_id AS id FROM jobs WHERE state IN ('QUEUED', 'RUNNING')",
+    ).get();
+    for (final QueryRow row in rows) {
+      sessions.add(row.read<String>('id'));
+    }
+    return sessions;
+  }
+
+  /// 有段记录的会话；是否真正可调度由调用方按待批来源判断。
+  Future<Set<String>> _segmentSessions() async {
+    final Set<String> sessions = <String>{};
+    final List<QueryRow> rows = await database.customSelect(
+      'SELECT DISTINCT session_id AS id FROM segments',
+    ).get();
+    for (final QueryRow row in rows) {
+      sessions.add(row.read<String>('id'));
+    }
+    return sessions;
+  }
 
   /// 可进入请求的有效输入；不考虑任务占位（供 commit 复核）。
   List<SemanticInput> _eligible(SemanticSnapshot snapshot, ProcessingStage layer) {

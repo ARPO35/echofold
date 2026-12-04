@@ -104,11 +104,6 @@ final class TranscriptStore {
       versionId: 'speaker-edit:$id', sourceKind: SourceKind.speaker);
   }
 
-  Future<List<QueryRow>> savedSegments(String session) => database.customSelect('''SELECT s.*, f.text AS l0_text,
-    v.text AS visible_text FROM segments s LEFT JOIN final_sources f ON f.id = s.id
-    LEFT JOIN versions v ON v.id = s.default_version_id WHERE s.session_id = ? ORDER BY s.captured_start_ms, s.ordinal''',
-    variables: [Variable<String>(session)]).get();
-
   Future<void> saveRecognition({required String segmentId, required String text, required String modelId,
     required String modelVersion, required int start, required int end, required int createdAt}) async {
     await database.transaction(() async {
@@ -122,6 +117,12 @@ final class TranscriptStore {
       }
       final row = await database.customSelect('SELECT default_version_id FROM segments WHERE id = ?', variables: [Variable<String>(segmentId)]).getSingle();
       final parent = row.readNullable<String>('default_version_id');
+      final QueryRow? parentVersion = parent == null ? null : await database.customSelect(
+        'SELECT kind, layer FROM versions WHERE id = ?',
+        variables: [Variable<String>(parent)]).getSingleOrNull();
+      final bool parentIsUser = parentVersion != null &&
+          parentVersion.read<String>('kind') == VersionKind.user.wireName &&
+          parentVersion.read<int>('layer') == SemanticLayer.l1.level;
       // 自增修订号来自数据库，不依赖可能重复的毫秒时钟。
       final count = await database.customSelect('SELECT COUNT(*) AS n FROM versions WHERE segment_id = ?', variables: [Variable<String>(segmentId)]).getSingle();
       final id = '$segmentId:r${count.read<int>('n')}';
@@ -129,13 +130,20 @@ final class TranscriptStore {
         model_id, model_version, created_at_utc, finalized_at_utc, capture_start_ms, capture_end_ms, source_versions)
         VALUES (?, ?, 'RERECOGNITION', 0, ?, ?, ?, ?, ?, ?, ?, ?, '[]')''',
         [id, segmentId, text, parent, modelId, modelVersion, createdAt, createdAt, start, end]);
-      await database.customStatement('UPDATE segments SET default_version_id = ? WHERE id = ?', [id, segmentId]);
+      // 默认指针若已指向人工 L1，保持不动；新 L0 由投影按写入顺序读取，
+      // 不靠覆盖默认版本来表达“最新重识别”。
+      if (!parentIsUser) {
+        await database.customStatement('UPDATE segments SET default_version_id = ? WHERE id = ?', [id, segmentId]);
+      }
     });
     final QueryRow segmentRow = await database.customSelect(
       'SELECT session_id FROM segments WHERE id = ?',
       variables: [Variable<String>(segmentId)]).getSingle();
     await SemanticStore(database).invalidateDependents(segmentRow.read<String>('session_id'));
   }
+
+  /// 语义失效通知；阅读控制器与投影订阅共用同一触发源。
+  Stream<void> get semanticChanges => database.semanticChanges;
 
   /// 严格按 ordinal 的阅读段投影：有效 USER→AI L1→有效 ASR/重识别及独立 L0，
   /// 并给出有效 L2/L3、折叠态与处理中/失败态。

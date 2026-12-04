@@ -1,15 +1,32 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:drift/drift.dart' show QueryRow;
+import 'package:drift/drift.dart' hide isNotNull, isNull;
+import 'package:drift/native.dart' show NativeDatabase;
 import 'package:echofold_app/app/app_contract.dart';
 import 'package:echofold_app/data/echo_database.dart';
+import 'package:echofold_app/data/semantic_projection.dart';
 import 'package:echofold_app/data/semantic_store.dart';
 import 'package:echofold_app/data/transcript_store.dart';
 import 'package:echofold_app/domain/models.dart';
 import 'package:echofold_app/domain/semantic_processing.dart';
 import 'package:echofold_app/native/asr_event.dart';
 import 'package:flutter_test/flutter_test.dart';
+
+/// 只统计 SELECT 次数，用于确认规划快照只加载一次投影。
+final class _SelectCounter extends QueryInterceptor {
+  int selects = 0;
+
+  @override
+  Future<List<Map<String, Object?>>> runSelect(
+    QueryExecutor executor,
+    String statement,
+    List<Object?> args,
+  ) {
+    selects++;
+    return super.runSelect(executor, statement, args);
+  }
+}
 
 /// 分层语义存储：待批来源、队列、整批提交、依赖失效与标题首展。
 void main() {
@@ -723,5 +740,87 @@ void main() {
       key: 'title',
     );
     expect(await store.schedulableSessions(), isEmpty);
+  });
+
+  test('规划快照只加载一次投影，各层待批与标题资格共享', () async {
+    final _SelectCounter counter = _SelectCounter();
+    final EchoDatabase counted =
+        EchoDatabase(NativeDatabase.memory().interceptWith(counter));
+    try {
+      final TranscriptStore countedTranscript = TranscriptStore(counted);
+      await countedTranscript.append(finalEvent(seq: 1, finalId: 'f1'));
+      final SemanticStore countedStore = SemanticStore(counted);
+
+      int before = counter.selects;
+      final SemanticSnapshot snapshot = await countedStore.projection.load('s');
+      final int projectionSelects = counter.selects - before;
+      expect(projectionSelects, greaterThan(0));
+
+      before = counter.selects;
+      final SemanticPlanSnapshot plan = await countedStore.planSnapshot('s');
+      expect(
+        counter.selects - before,
+        projectionSelects,
+        reason: '规划快照应与单次投影读取等价，不能逐层重读',
+      );
+      expect(plan.snapshot.chains.single.segment.id, 'f1');
+
+      before = counter.selects;
+      expect(plan.pending(ProcessingStage.l1), isNotEmpty);
+      expect(plan.pending(ProcessingStage.l2), isEmpty);
+      expect(plan.pending(ProcessingStage.l3), isEmpty);
+      expect(plan.pending(ProcessingStage.title), isEmpty);
+      expect(counter.selects, before, reason: '同快照内各层待批不得再次查库');
+      expect(snapshot.chains.single.l0Text, '第一段。');
+
+      before = counter.selects;
+      final List<String> sessions = await countedStore.schedulableSessions();
+      final int listingSelects = counter.selects - before;
+      expect(sessions, <String>['s']);
+
+      before = counter.selects;
+      final List<String> visited = <String>[];
+      await countedStore.forEachSchedulablePlan(
+        (SemanticPlanSnapshot item) async {
+          visited.add(item.sessionId);
+          for (final ProcessingStage stage in ProcessingStage.values) {
+            item.pending(stage);
+          }
+        },
+      );
+      expect(visited, sessions);
+      expect(
+        counter.selects - before,
+        listingSelects,
+        reason: '规划扫描不得比仅取会话列表多读投影',
+      );
+    } finally {
+      await counted.close();
+    }
+  });
+
+  test('规划快照按轮读取：来源变化后旧快照保留旧来源、新快照给出新来源', () async {
+    await transcript.append(finalEvent(seq: 1, finalId: 'f1'));
+    final SemanticPlanSnapshot first = await store.planSnapshot('s');
+    expect(first.pending(ProcessingStage.l1).single.source.versionId, 'f1:l0');
+
+    await transcript.saveRecognition(
+      segmentId: 'f1',
+      text: '重新识别。',
+      modelId: 'm',
+      modelVersion: '1',
+      start: 0,
+      end: 1000,
+      createdAt: 9000,
+    );
+
+    expect(
+      first.pending(ProcessingStage.l1).single.source.versionId,
+      'f1:l0',
+      reason: '旧快照只读，不因新写入自行变化',
+    );
+    final SemanticPlanSnapshot second = await store.planSnapshot('s');
+    expect(second.pending(ProcessingStage.l1).single.source.versionId, 'f1:r1');
+    expect(second.pending(ProcessingStage.l1).single.text, '重新识别。');
   });
 }

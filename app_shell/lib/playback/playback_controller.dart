@@ -115,6 +115,110 @@ final class PlaybackUi {
   }
 }
 
+/// 回放读头交接状态：集中原生 token/epoch、读头所有权、普通引擎事件资格与交接
+/// 落点。各异步路径只与这一处交互，避免重复读取/更新分散的状态。
+///
+/// 所有权只有两种：原生采样读头持有游标（[token] 有效）时，普通引擎的位置与
+/// 播放态事件都不得推进画面；原生让位后普通引擎接管。每次让位/接管递增 [epoch]，
+/// 异步续段据此判断自己是否已被新手势/命令取代。
+final class _Handoff {
+  /// 进程内单调递增的会话身份来源；0 保留为“无读头”。
+  static int _seq = 0;
+
+  /// 当前原生会话/过渡身份；0 表示无。所有异步结果只在 token 仍有效时生效。
+  int token = 0;
+
+  /// 每次让位/接管都递增；异步续段据此判断自己是否已被取代。
+  int epoch = 0;
+
+  bool ready = false;
+  bool fallback = false;
+  bool dragging = false;
+
+  /// 1× 稳态：沿用同一原生音轨推进，不交接普通引擎，避免断点回跳。
+  bool steady = false;
+
+  int windowStartMs = 0;
+  int windowEndMs = 0;
+
+  /// 用户意图：true 为播放，false 为暂停。手势与过渡期间与阶段同步，但异步命令
+  /// 迟到时只按意图交接，绝不让旧命令改写新意图。
+  bool intentPlaying = false;
+
+  /// 已发出普通引擎播放命令但尚未收到 playing=true；期间迟到的旧暂停事件
+  /// （例如 fallback 手势开始时停播放器）不得清除本次恢复意图。
+  bool awaitingEngineStart = false;
+
+  /// 原生读头是否持有游标（token 有效）。
+  bool get nativeOwnsCursor => token != 0;
+
+  /// 为一次新的原生会话分配身份；[dragging] 表示由拖动而非点击开启。
+  int claim({required bool dragging}) {
+    token = ++_seq;
+    ready = false;
+    fallback = false;
+    steady = false;
+    this.dragging = dragging;
+    return token;
+  }
+
+  /// 放弃当前原生读头并递增 epoch；返回被放弃的 token（0 表示原本无）。
+  int surrender() {
+    final int previous = token;
+    token = 0;
+    epoch++;
+    ready = false;
+    fallback = false;
+    dragging = false;
+    steady = false;
+    windowStartMs = 0;
+    windowEndMs = 0;
+    return previous;
+  }
+
+  /// 一次交接完成：清空身份但不递增 epoch（旧异步已被 token=0 挡下）。
+  void release() {
+    token = 0;
+    ready = false;
+    fallback = false;
+    steady = false;
+  }
+
+  bool isValid(int candidate) => candidate != 0 && candidate == token;
+
+  /// 一次异步回执（settle/seek/暂停收尾）是否仍对应当前操作：epoch 未被新的
+  /// 让位/接管取代、手指未开始新拖动、且过渡身份仍是发起时的 [releaseToken]。
+  /// 旧回执据此放弃收尾，绝不清理随后开始的新操作。
+  bool receiptIsCurrent({required int epoch, int releaseToken = 0}) =>
+      !dragging &&
+      this.epoch == epoch &&
+      (releaseToken == 0 || token == releaseToken);
+
+  /// 普通引擎的位置流是否可推进游标：原生读头持有游标时让位。
+  bool engineMayDriveCursor(PlaybackPhase phase) =>
+      !nativeOwnsCursor &&
+      phase != PlaybackPhase.loading &&
+      phase != PlaybackPhase.idle &&
+      phase != PlaybackPhase.scratching;
+
+  /// 普通引擎的播放态事件是否可改写阶段。
+  bool engineMayDrivePlayback(PlaybackPhase phase) =>
+      !nativeOwnsCursor &&
+      phase != PlaybackPhase.loading &&
+      phase != PlaybackPhase.scratching &&
+      phase != PlaybackPhase.failed;
+
+  /// 交接落点：stop 返回的最终已播位置优先，缺失时退回最近已知位置。
+  int resolveHandoffPosition(int stopped, int lastKnown) =>
+      stopped >= 0 ? stopped : lastKnown;
+
+  /// 过渡结束后是否保留 1× 原生稳态，而不是交接普通引擎。
+  bool shouldStayNativeSteady({
+    required bool resumePlay,
+    required double targetRate,
+  }) => resumePlay && targetRate == 1.0 && !fallback;
+}
+
 /// 播放控制器；本身就是 [ValueListenable]，供页面局部重建。
 final class PlaybackController extends ValueNotifier<PlaybackUi> {
   PlaybackController({
@@ -396,8 +500,12 @@ final class PlaybackController extends ValueNotifier<PlaybackUi> {
     if (timeline == null || timeline.isEmpty) return;
     if (_phase == PlaybackPhase.scratching) return;
     final int target = timeline.clampSeekMs(positionMs);
+    final int epoch = _handoff.epoch;
     _positionMs = target;
     if (_phase == PlaybackPhase.ended) _phase = PlaybackPhase.paused;
+    _phase = _handoff.intentPlaying
+        ? PlaybackPhase.playing
+        : PlaybackPhase.paused;
     _emit();
     unawaited(ensureWaveform());
     await _engine.seekToSessionMs(target);
@@ -658,6 +766,7 @@ final class PlaybackController extends ValueNotifier<PlaybackUi> {
         finalPosition = timeline.clampSeekMs(finalPosition);
       }
       unawaited(_stopScratchToken(token));
+    final int previous = _handoff.surrender();
     }
     _positionMs = finalPosition;
     _phase = PlaybackPhase.paused;
