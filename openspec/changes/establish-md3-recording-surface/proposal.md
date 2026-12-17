@@ -52,5 +52,5 @@
 - [既有录制与阅读契约](../add-live-semantic-transcript/specs/live-transcript/spec.md)。
 - [既有采集与证据安全契约](../add-live-semantic-transcript/specs/audio-capture/spec.md)。
 - [既有完整实施任务](../add-live-semantic-transcript/tasks.md)，尤其 §1、§4、§5。
-- [TASK-04 限定录音切片](../../../.spec/tasks/TASK-04-flutter-ui.md)及 [TASK-01 前置尖刺](../../../.spec/tasks/TASK-01-foundation-spike.md)。
+- [原变更 §4 录音界面任务](../add-live-semantic-transcript/tasks.md)及 [§1 前置尖刺](../add-live-semantic-transcript/tasks.md)。
 - [本变更设计](design.md)、[实施与验收任务](tasks.md)。

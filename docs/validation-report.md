@@ -110,7 +110,7 @@ POM 原文同时给出 Apache 的 `https://www.apache.org/licenses/LICENSE-2.0.t
 - 接手 `adb devices` 列表为空；未连接设备，未安装或启动应用，真机调试、权限拒绝/撤销、通知/后台前台服务、录音恢复、MediaCodec/MediaMuxer 实际编码参数与 ASR 加载/时间戳均未通过验收。
 - 双设备身份与环境、工件哈希/ABI/INT8 来源、评测 manifest/评分器/规范化/预注册门槛、冻结试点、逐设备 30 分钟尖刺与 go/no-go 均未通过；没有 CER/WER、RTF、p95 落后、温度或功耗的本项目实测结论。两小时发布长测也未执行。
 
-以上缺口要求 §1.1 与整个 TASK-01 保持未完成。当前文档及计划见 [Flutter 本地开发说明](../app_shell/README.md)和 [TASK-01](../.spec/tasks/TASK-01-foundation-spike.md)；正式验收仍以[评测与验收](evaluation.md)及[评审决策清单](review-checklist.md)为准。
+以上缺口要求 §1.1 与整个 TASK-01 保持未完成。当前文档及计划见 [Flutter 本地开发说明](../app_shell/README.md)和 [add-live-semantic-transcript §1](../openspec/changes/add-live-semantic-transcript/tasks.md)；正式验收仍以[评测与验收](evaluation.md)及[评审决策清单](review-checklist.md)为准。
 
 ### 本地统一门禁与 Flutter 修复复核
 
@@ -162,7 +162,7 @@ No issues found!
 
 占位首页检查：`am start -W -n com.echofold.app/.MainActivity` 返回 `Status: ok`，前台 Activity 与进程存活；截图显示“EchoFold / 录音与转写界面将在后续切片接入”。停止进程后的再次启动返回 `LaunchState: COLD`、`TotalTime: 1527`、`Status: ok`。采集的 AndroidRuntime/Flutter 错误日志为空。本记录只证明当时应用外壳的安装与启动，不代表录音、通知、编码、ASR 或 §1 gate 验收通过；此前“未连接设备”的文字是接手时历史状态。
 
-用户随后要求开发录音采集界面，本轮实施范围和仍未通过的依赖见 [TASK-04](../.spec/tasks/TASK-04-flutter-ui.md)。采集界面新增实现的验证须另列实际结果，不能沿用占位首页结果。
+用户随后要求开发录音采集界面，本轮实施范围和仍未通过的依赖见 [add-live-semantic-transcript §4](../openspec/changes/add-live-semantic-transcript/tasks.md)。采集界面新增实现的验证须另列实际结果，不能沿用占位首页结果。
 
 ## 录音采集界面本地验证
 

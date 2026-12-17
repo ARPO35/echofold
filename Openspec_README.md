@@ -71,7 +71,9 @@ pnpm dlx @fission-ai/openspec@1.16.1 validate add-live-semantic-transcript --str
 pnpm dlx @fission-ai/openspec@1.16.1 status --change add-live-semantic-transcript
 ```
 
-接手时全局 `pnpm` 与 `openspec` 启动脚本失效，未重装、未修复、未下载新工具；本轮未执行上述命令。2026-11-09 的固定版本严格结构校验结果仅作为历史记录，不能据此证明当前工作树通过。当前任务仍未完成，OpenSpec `tasks.md` §1（含 1.1）保持未勾选；预注册冻结、技术尖刺、真实设备与实现验收均未完成，不能据此宣称可实施或进入 apply。构建、测试、lint 和真机门禁也不由本 README 预先宣称通过，接手基线与缺口见[校验报告](docs/validation-report.md)和[TASK-01](.spec/tasks/TASK-01-foundation-spike.md)。
+接手时全局 `pnpm` 与 `openspec` 启动脚本失效，未重装、未修复、未下载新工具；本轮未执行上述命令。2026-11-09 的固定版本严格结构校验结果仅作为历史记录，不能据此证明当前工作树通过。当前任务仍未完成，OpenSpec `tasks.md` §1（含 1.1）保持未勾选；预注册冻结、技术尖刺、真实设备与实现验收均未完成，不能据此宣称可实施或进入 apply。构建、测试、lint 和真机门禁也不由本 README 预先宣称通过，接手基线与缺口见[校验报告](docs/validation-report.md)和 [add-live-semantic-transcript 实施任务](openspec/changes/add-live-semantic-transcript/tasks.md)。
+
+2026-12-17：本机 `openspec` CLI 已用 npm 恢复到固定版本 1.16.1（用户目录安装），`openspec validate --all --strict --no-interactive` 对两个变更均通过；`pnpm` 启动脚本仍失效。步骤 7 的 `pnpm dlx` 命令在 pnpm 修复前可用 `openspec` 直接执行。
 
 实现验收完成后，才可在工具恢复并重新验证后归档变更，再将 delta specs 合并到 `openspec/specs/`。
 

@@ -72,7 +72,7 @@ cd app_shell && dart run build_runner build
 
 应用的 compileSdk/targetSdk 使用 `flutter.compileSdkVersion` / `flutter.targetSdkVersion`，不是工程内固定常量；换 Flutter SDK 后须重新确认。依赖许可已核对的具体版本、原始证据和未覆盖范围见[校验报告](../docs/validation-report.md)。这次核对没有完成全部传递依赖、原生工件或发布告知审查，也没有核验商店目标 API 政策。
 
-接手时 `adb devices` 无已连接设备属于历史状态；2026-11-15 已连接 NX712J（ADB `D123060104D2`、Android 14）并通过 `adb install -r` 安装本轮 APK，完成部分真实录音、麦克风前台服务、暂停/继续和编码解码验证，详情见[校验报告](../docs/validation-report.md)。两台参考设备、模型工件、预注册评测和 30 分钟可行性尖刺仍未通过。§1.1 与 TASK-01 保持未完成，继续工作范围见 [TASK-01](../.spec/tasks/TASK-01-foundation-spike.md)。
+接手时 `adb devices` 无已连接设备属于历史状态；2026-11-15 已连接 NX712J（ADB `D123060104D2`、Android 14）并通过 `adb install -r` 安装本轮 APK，完成部分真实录音、麦克风前台服务、暂停/继续和编码解码验证，详情见[校验报告](../docs/validation-report.md)。两台参考设备、模型工件、预注册评测和 30 分钟可行性尖刺仍未通过。§1.1 与 TASK-01 保持未完成，继续工作范围见 [add-live-semantic-transcript §1](../openspec/changes/add-live-semantic-transcript/tasks.md)。
 
 全局 `openspec` 与 `pnpm` 启动脚本在接手环境中失效且未修复；本次未重跑 OpenSpec 结构校验，历史通过记录不代表当前工作树通过。已执行的统一门禁命令、实际结果与未测项见[校验报告](../docs/validation-report.md)。
 
@@ -94,7 +94,7 @@ cd app_shell && dart run build_runner build
 
 ## Material 3 设计系统与录制界面
 
-设计依据见 [establish-md3-recording-surface 提案](../openspec/changes/establish-md3-recording-surface/proposal.md)、[设计决策](../openspec/changes/establish-md3-recording-surface/design.md)及[实施验收任务](../openspec/changes/establish-md3-recording-surface/tasks.md)，独立跟踪为 [TASK-10](../.spec/tasks/TASK-10-md3-recording-surface.md)。此变更关联原有未归档规格，不替代 TASK-01 前置尖刺或 TASK-04 完整界面验收。
+设计依据见 [establish-md3-recording-surface 提案](../openspec/changes/establish-md3-recording-surface/proposal.md)、[设计决策](../openspec/changes/establish-md3-recording-surface/design.md)及[实施验收任务](../openspec/changes/establish-md3-recording-surface/tasks.md)。此变更关联原有未归档规格，不替代 TASK-01 前置尖刺或 TASK-04 完整界面验收。
 
 `lib/main.dart` 使用 `EchoTheme.dark`，主题定义在 `lib/ui/theme/echo_theme.dart`。当前通过 Material 3 `ColorScheme.fromSeed` 生成深色语义方案；页面与组件读取 surface、onSurface、primary、error 等角色，Typography、胶囊形状及按钮/导航/弹窗等组件主题在同一入口维护，标准交互色与状态层交给 Flutter Material 组件。参考图只提供布局与明暗关系，不按图片 RGB 固定品牌调色板；系统壁纸取色不是本次必需功能，不要求安装 `dynamic_color`。
 
