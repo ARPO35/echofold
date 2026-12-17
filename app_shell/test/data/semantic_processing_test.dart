@@ -83,29 +83,17 @@ void main() {
     );
   });
 
-  test('批与输出 JSON 往返保持顺序与引用', () {
-    final SemanticBatch original = batch();
-    final SemanticBatch restored = SemanticBatch.fromJson(
+  test('输入 JSON 往返保持顺序与来源引用', () {
+    final SemanticInput original = input('a', 'a:l0', '甲。');
+    final SemanticInput restored = SemanticInput.fromJson(
       Map<String, Object?>.from(original.toJson()),
     );
-    expect(restored.sessionId, original.sessionId);
-    expect(restored.layer, original.layer);
-    expect(restored.userInitiated, isTrue);
-    expect(restored.endpointIdentity, original.endpointIdentity);
-    expect(restored.sourceSetHash, original.sourceSetHash);
-    expect(restored.inputs, original.inputs);
+    expect(restored, original);
+    expect(restored.source, original.source);
 
-    final SemanticOutput output = SemanticOutput(
-      segmentId: 'a',
-      text: '甲。',
-      citations: const <SemanticCitation>[SemanticCitation(sourceIndex: 0, start: 0, end: 1)],
-    );
-    final SemanticOutput copy = SemanticOutput.fromJson(
-      Map<String, Object?>.from(output.toJson()),
-    );
-    expect(copy.segmentId, output.segmentId);
-    expect(copy.text, output.text);
-    expect(copy.citations, output.citations);
+    final SemanticBatch value = batch();
+    expect(value.sourceSetHash, value.sourceSet.hash);
+    expect(value.inputs, <SemanticInput>[original, input('b', 'b:l0', '乙。')]);
   });
 
   test('空 ID、空白正文、负范围与倒序范围一律拒绝', () {
@@ -140,30 +128,43 @@ void main() {
       throwsFormatException,
     );
     expect(
-      () => SemanticCitation.fromJson(<String, Object?>{'sourceIndex': 0, 'start': 3, 'end': 2}),
+      () => SemanticInput.fromJson(<String, Object?>{
+        'segmentId': 'a',
+        'source': ref('a', 'a:l0', SourceKind.finalSource).toJson(),
+        'text': '甲。',
+        'readyAtUtcMs': 0,
+        'capturedEndMs': -1,
+      }),
       throwsFormatException,
     );
     expect(
-      () => SemanticCitation.fromJson(<String, Object?>{'sourceIndex': 0, 'start': -1, 'end': 2}),
-      throwsFormatException,
+      () => SemanticCitation(sourceIndex: 0, start: 3, end: 2),
+      throwsA(isA<AssertionError>()),
+    );
+    expect(
+      () => SemanticCitation(sourceIndex: 0, start: -1, end: 2),
+      throwsA(isA<AssertionError>()),
+    );
+    expect(
+      () => SemanticCitation(sourceIndex: -1, start: 0, end: 2),
+      throwsA(isA<AssertionError>()),
     );
     expect(
       () => SemanticOutput(segmentId: 'a', text: '  '),
       throwsArgumentError,
     );
     expect(
-      () => SemanticBatch.fromJson(<String, Object?>{
-        'sessionId': 's',
-        'layer': 7,
-        'inputs': <Object?>[input('a', 'a:l0', '甲。').toJson()],
-        'model': 'm',
-        'promptVersion': 'p',
-        'idempotencyKey': 'k',
-        'userInitiated': false,
-        'endpointIdentity': 'x',
-        'identityDependencies': <Object?>[],
-      }),
-      throwsFormatException,
+      () => SemanticBatch(
+        sessionId: 's',
+        layer: ProcessingStage.l1,
+        inputs: <SemanticInput>[input('a', 'a:l0', '甲。')],
+        model: '',
+        promptVersion: 'p',
+        idempotencyKey: 'k',
+        userInitiated: false,
+        endpointIdentity: 'x',
+      ),
+      throwsArgumentError,
     );
   });
 

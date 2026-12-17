@@ -1,24 +1,15 @@
-/// EchoFold 共享领域模型。
-///
-/// 这些类型同时被持久化层、语义编排和界面消费；任何字段语义变更都必须同步修改
-/// Kotlin 侧 `com.echofold.core.model` 与原生事件桥，禁止只在 Dart 侧悄悄改协议。
+/// EchoFold 共享领域模型；字段语义变更必须同步 Kotlin 侧协议。
 library;
 
 import 'dart:convert';
 
 import 'package:crypto/crypto.dart';
 
-/// 录音会话状态；与 Kotlin `SessionStatus` 的同名语义一致。
 enum SessionState {
-  idle('IDLE'),
-  recording('RECORDING'),
-  paused('PAUSED'),
-  stopping('STOPPING'),
-  lowStoragePaused('LOW_STORAGE_PAUSED'),
-  failed('FAILED');
+  idle('IDLE'), recording('RECORDING'), paused('PAUSED'), stopping('STOPPING'),
+  lowStoragePaused('LOW_STORAGE_PAUSED'), failed('FAILED');
 
   const SessionState(this.wireName);
-
   final String wireName;
 
   static SessionState fromWireName(String value) => values.firstWhere(
@@ -27,101 +18,61 @@ enum SessionState {
       );
 }
 
-/// 音频块状态；与 Kotlin `ChunkState` 一致。
 enum ChunkState {
-  placeholder('PLACEHOLDER'),
-  open('OPEN'),
-  sealing('SEALING'),
-  sealed('SEALED'),
-  sealFailed('SEAL_FAILED'),
-  recoverable('RECOVERABLE'),
-  corrupt('CORRUPT');
+  placeholder('PLACEHOLDER'), open('OPEN'), sealing('SEALING'), sealed('SEALED'),
+  sealFailed('SEAL_FAILED'), recoverable('RECOVERABLE'), corrupt('CORRUPT');
 
   const ChunkState(this.wireName);
-
   final String wireName;
 }
 
-/// 转写段类型。
 enum SegmentKind {
-  text('TEXT'),
-  gap('GAP');
+  text('TEXT'), gap('GAP');
 
   const SegmentKind(this.wireName);
-
   final String wireName;
 }
 
-/// 转写缺口原因；首版只允许 ASR 排队过载。
 enum GapReason {
   asrOverload('ASR_OVERLOAD');
 
   const GapReason(this.wireName);
-
   final String wireName;
 }
 
-/// 版本来源类型；参与规范来源集哈希。
 enum SourceKind {
-  finalSource('FINAL'),
-  ai('AI'),
-  user('USER'),
-  gap('GAP'),
-  speaker('SPEAKER');
+  finalSource('FINAL'), ai('AI'), user('USER'), gap('GAP'), speaker('SPEAKER');
 
   const SourceKind(this.wireName);
-
   final String wireName;
 }
 
-/// 不可变版本类型。
 enum VersionKind {
-  asr('ASR'),
-  ai('AI'),
-  user('USER'),
-  rerecognition('RERECOGNITION'),
-  gap('GAP');
+  asr('ASR'), ai('AI'), user('USER'), rerecognition('RERECOGNITION'), gap('GAP');
 
   const VersionKind(this.wireName);
-
   final String wireName;
 }
 
-/// 阅读层级。L0 是证据，不是生成层。
 enum SemanticLayer {
-  l0(0),
-  l1(1),
-  l2(2),
-  l3(3);
+  l0(0), l1(1), l2(2), l3(3);
 
   const SemanticLayer(this.level);
-
   final int level;
 }
 
-/// 生成物状态。
 enum ArtifactState {
-  processing('PROCESSING'),
-  ready('READY'),
-  failed('FAILED'),
-  stale('STALE');
+  processing('PROCESSING'), ready('READY'), failed('FAILED'), stale('STALE');
 
   const ArtifactState(this.wireName);
-
   final String wireName;
 }
 
-/// 处理任务状态。
 enum JobState {
-  queued('QUEUED'),
-  running('RUNNING'),
-  succeeded('SUCCEEDED'),
-  failed('FAILED'),
-  cancelled('CANCELLED'),
-  superseded('SUPERSEDED');
+  queued('QUEUED'), running('RUNNING'), succeeded('SUCCEEDED'),
+  failed('FAILED'), cancelled('CANCELLED'), superseded('SUPERSEDED');
 
   const JobState(this.wireName);
-
   final String wireName;
 }
 
@@ -144,9 +95,7 @@ final class SourceVersionRef {
       };
 
   static SourceVersionRef fromJson(Object? value) {
-    if (value is! Map) {
-      throw const FormatException('sourceVersions 元素必须是对象');
-    }
+    if (value is! Map) throw const FormatException('sourceVersions 元素必须是对象');
     final Object? sourceId = value['sourceId'];
     final Object? versionId = value['versionId'];
     final Object? sourceKind = value['sourceKind'];
@@ -183,9 +132,7 @@ final class SourceVersionRef {
 /// 规范来源集模式版本；变更会改变所有哈希。
 const String sourceSetSchema = 'echofold.source-set.v1';
 
-/// 有序来源版本集合。
-///
-/// 顺序就是语义输入顺序：禁止排序或去重；同一 `sourceId` 出现两次视为非法。
+/// 有序来源版本集合；禁止排序或去重。
 final class SourceSet {
   SourceSet(List<SourceVersionRef> ordered)
       : ordered = List<SourceVersionRef>.unmodifiable(ordered) {
@@ -196,38 +143,18 @@ final class SourceSet {
     for (final SourceVersionRef ref in ordered) {
       if (!seen.add(ref.sourceId)) {
         throw ArgumentError.value(
-          ordered,
-          'ordered',
-          'sourceId 重复：${ref.sourceId}；数组顺序有语义，禁止去重',
-        );
+          ordered, 'ordered', 'sourceId 重复：${ref.sourceId}；数组顺序有语义，禁止去重');
       }
     }
   }
 
   final List<SourceVersionRef> ordered;
 
-  /// 规范 JSON：固定键顺序、无无意义空白、数组顺序保留。
-  String get canonicalJson {
-    final StringBuffer buffer = StringBuffer('{"schema":')
-      ..write(_quote(sourceSetSchema))
-      ..write(',"sources":[');
-    for (int index = 0; index < ordered.length; index++) {
-      if (index > 0) {
-        buffer.write(',');
-      }
-      final SourceVersionRef ref = ordered[index];
-      buffer
-        ..write('{"sourceId":')
-        ..write(_quote(ref.sourceId))
-        ..write(',"versionId":')
-        ..write(_quote(ref.versionId))
-        ..write(',"sourceKind":')
-        ..write(_quote(ref.sourceKind.wireName))
-        ..write('}');
-    }
-    buffer.write(']}');
-    return buffer.toString();
-  }
+  /// 规范 JSON：固定键顺序、无空白、数组顺序保留。
+  String get canonicalJson => jsonEncode(<String, Object?>{
+        'schema': sourceSetSchema,
+        'sources': ordered.map((SourceVersionRef ref) => ref.toJson()).toList(),
+      });
 
   late final String hash = sha256.convert(utf8.encode(canonicalJson)).toString();
 
@@ -235,35 +162,25 @@ final class SourceSet {
       ordered.map((SourceVersionRef ref) => ref.toJson()).toList(growable: false);
 
   static SourceSet fromJson(Object? value, {String? expectedHash}) {
-    if (value is! List) {
-      throw const FormatException('sourceVersions 必须是数组');
-    }
+    if (value is! List) throw const FormatException('sourceVersions 必须是数组');
     final SourceSet set = SourceSet(
       value.map(SourceVersionRef.fromJson).toList(growable: false),
     );
     if (expectedHash != null && expectedHash != set.hash) {
-      throw FormatException(
-        'sourceSetHash 不匹配：$expectedHash != ${set.hash}',
-      );
+      throw FormatException('sourceSetHash 不匹配：$expectedHash != ${set.hash}');
     }
     return set;
   }
 
-  /// 逐项比较：哈希相同时仍比较所有来源的 ID、版本、顺序与类型。
+  /// 逐项比较 ID、版本、顺序与类型。
   bool matches(SourceSet other) {
-    if (hash != other.hash || ordered.length != other.ordered.length) {
-      return false;
-    }
+    if (hash != other.hash || ordered.length != other.ordered.length) return false;
     for (int index = 0; index < ordered.length; index++) {
-      if (ordered[index] != other.ordered[index]) {
-        return false;
-      }
+      if (ordered[index] != other.ordered[index]) return false;
     }
     return true;
   }
 }
-
-String _quote(String value) => jsonEncode(value);
 
 /// 一段不可变转写版本。
 final class TranscriptVersion {
@@ -283,16 +200,16 @@ final class TranscriptVersion {
     List<SourceVersionRef> sourceVersions = const <SourceVersionRef>[],
     this.isDefault = false,
   }) : sourceSet = sourceVersions.isEmpty ? null : SourceSet(sourceVersions) {
-    if (id.isEmpty) {
-      throw ArgumentError.value(id, 'id', '不能为空');
-    }
+    if (id.isEmpty) throw ArgumentError.value(id, 'id', '不能为空');
     if (segmentId.isEmpty) {
       throw ArgumentError.value(segmentId, 'segmentId', '不能为空');
     }
     if (captureStartMs < 0 || captureEndMs < captureStartMs) {
       throw ArgumentError('音频区间非法：$captureStartMs..$captureEndMs');
     }
-    if (foldable && text.trim().isEmpty) {
+    if (kind != VersionKind.gap &&
+        layer == SemanticLayer.l0 &&
+        text.trim().isEmpty) {
       throw ArgumentError('TEXT 版本的正文不能为空白');
     }
     if (kind == VersionKind.gap && text != TranscriptSegment.gapDisplayText) {
@@ -318,29 +235,7 @@ final class TranscriptVersion {
   final SourceSet? sourceSet;
   final bool isDefault;
 
-  bool get foldable => kind != VersionKind.gap && layer == SemanticLayer.l0;
-
   String? get sourceSetHash => sourceSet?.hash;
-
-  List<SourceVersionRef> get sourceVersions =>
-      sourceSet?.ordered ?? const <SourceVersionRef>[];
-
-  TranscriptVersion copyWith({bool? isDefault}) => TranscriptVersion(
-        id: id,
-        segmentId: segmentId,
-        kind: kind,
-        layer: layer,
-        text: text,
-        createdAtUtcMs: createdAtUtcMs,
-        finalizedAtUtcMs: finalizedAtUtcMs,
-        captureStartMs: captureStartMs,
-        captureEndMs: captureEndMs,
-        parentVersionId: parentVersionId,
-        modelId: modelId,
-        modelVersion: modelVersion,
-        sourceVersions: sourceVersions,
-        isDefault: isDefault ?? this.isDefault,
-      );
 }
 
 /// 一个不可变转写段。
@@ -370,9 +265,7 @@ final class TranscriptSegment {
       if (sourceFinalIds.toSet().length != sourceFinalIds.length) {
         throw ArgumentError('TEXT 段的 sourceFinalIds 不能重复');
       }
-      if (gapReason != null) {
-        throw ArgumentError('TEXT 段不得带 gapReason');
-      }
+      if (gapReason != null) throw ArgumentError('TEXT 段不得带 gapReason');
     } else {
       if (sourceFinalIds.isNotEmpty) {
         throw ArgumentError('GAP 段的 sourceFinalIds 必须为空');
@@ -397,20 +290,6 @@ final class TranscriptSegment {
   final String? defaultVersionId;
 
   bool get isGap => kind == SegmentKind.gap;
-
-  TranscriptSegment copyWith({String? defaultVersionId}) =>
-      TranscriptSegment(
-        id: id,
-        sessionId: sessionId,
-        kind: kind,
-        ordinal: ordinal,
-        capturedStartMs: capturedStartMs,
-        capturedEndMs: capturedEndMs,
-        chunkIds: chunkIds,
-        sourceFinalIds: sourceFinalIds,
-        gapReason: gapReason,
-        defaultVersionId: defaultVersionId ?? this.defaultVersionId,
-      );
 }
 
 /// 当前会话的原始 FINAL 证据。
@@ -475,14 +354,9 @@ final class SessionRecord {
   final int audioBytes;
 
   String get displayTitle => title ?? placeholderTitle;
-
-  bool get isActive =>
-      state == SessionState.recording ||
-      state == SessionState.paused ||
-      state == SessionState.stopping;
 }
 
-/// 音频块索引；只保存元数据，音频文件本身由原生层管理。
+/// 音频块索引；只保存元数据。
 final class AudioChunkRecord {
   const AudioChunkRecord({
     required this.id,
@@ -521,39 +395,6 @@ final class AudioChunkRecord {
   final String? failureStage;
 }
 
-/// 处理任务；`idempotencyKey` 唯一。
-final class ProcessingJob {
-  const ProcessingJob({
-    required this.id,
-    required this.idempotencyKey,
-    required this.sessionId,
-    required this.targetId,
-    required this.layer,
-    required this.state,
-    required this.sourceSet,
-    required this.promptVersion,
-    required this.model,
-    required this.createdAtUtcMs,
-    required this.updatedAtUtcMs,
-    this.attempts = 0,
-    this.errorCategory,
-  });
-
-  final String id;
-  final String idempotencyKey;
-  final String sessionId;
-  final String targetId;
-  final SemanticLayer layer;
-  final JobState state;
-  final SourceSet sourceSet;
-  final String promptVersion;
-  final String model;
-  final int createdAtUtcMs;
-  final int updatedAtUtcMs;
-  final int attempts;
-  final String? errorCategory;
-}
-
 /// 语义产物（L1/L2/L3 或标题）。
 final class SemanticArtifact {
   const SemanticArtifact({
@@ -587,23 +428,6 @@ final class SemanticArtifact {
   final String? errorCategory;
 
   String get sourceSetHash => sourceSet.hash;
-
-  SemanticArtifact copyWith({ArtifactState? state, String? errorCategory}) =>
-      SemanticArtifact(
-        id: id,
-        sessionId: sessionId,
-        segmentId: segmentId,
-        layer: layer,
-        text: text,
-        state: state ?? this.state,
-        sourceSet: sourceSet,
-        promptVersion: promptVersion,
-        model: model,
-        createdAtUtcMs: createdAtUtcMs,
-        parentVersionId: parentVersionId,
-        citations: citations,
-        errorCategory: errorCategory ?? this.errorCategory,
-      );
 }
 
 /// 产物中对来源文字的引用范围。
@@ -628,9 +452,7 @@ final class ArtifactCitation {
       };
 
   static ArtifactCitation fromJson(Object? value) {
-    if (value is! Map) {
-      throw const FormatException('citation 必须是对象');
-    }
+    if (value is! Map) throw const FormatException('citation 必须是对象');
     return ArtifactCitation(
       sourceId: value['sourceId'] as String,
       versionId: value['versionId'] as String,
@@ -659,29 +481,16 @@ final class TitlePresentation {
   final int? generatedAtUtcMs;
 
   String get displayTitle => latestTitle ?? placeholder;
-
-  TitlePresentation withLatestTitle({
-    required String title,
-    required String versionId,
-    required SourceSet sources,
-    required int generatedAtUtcMs,
-  }) =>
-      TitlePresentation(
-        sessionId: sessionId,
-        placeholder: placeholder,
-        latestTitle: title,
-        latestVersionId: versionId,
-        sourceSet: sources,
-        generatedAtUtcMs: generatedAtUtcMs,
-      );
 }
+
+String _two(int value) => value.toString().padLeft(2, '0');
 
 /// 排序/展示用的本地时间标签。
 String formatSessionDate(int utcMs) {
-  final DateTime local = DateTime.fromMillisecondsSinceEpoch(utcMs, isUtc: true).toLocal();
-  String two(int value) => value.toString().padLeft(2, '0');
-  return '${local.year}-${two(local.month)}-${two(local.day)} '
-      '${two(local.hour)}:${two(local.minute)}';
+  final DateTime local =
+      DateTime.fromMillisecondsSinceEpoch(utcMs, isUtc: true).toLocal();
+  return '${local.year}-${_two(local.month)}-${_two(local.day)} '
+      '${_two(local.hour)}:${_two(local.minute)}';
 }
 
 /// 毫秒时长的人类可读格式。
@@ -690,9 +499,6 @@ String formatDuration(int ms) {
   final int hours = totalSeconds ~/ 3600;
   final int minutes = (totalSeconds % 3600) ~/ 60;
   final int seconds = totalSeconds % 60;
-  if (hours > 0) {
-    return '$hours:${minutes.toString().padLeft(2, '0')}:'
-        '${seconds.toString().padLeft(2, '0')}';
-  }
-  return '$minutes:${seconds.toString().padLeft(2, '0')}';
+  if (hours > 0) return '$hours:${_two(minutes)}:${_two(seconds)}';
+  return '$minutes:${_two(seconds)}';
 }
