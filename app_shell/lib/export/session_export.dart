@@ -1,7 +1,4 @@
-/// 会话文本/结构化导出。
-///
-/// 只接受领域模型，不接受配置或密钥对象；导出内容明确标注 ASR/AI/USER/GAP/重识别层级，
-/// GAP 保留跳过区间与原因，不把字面 `...` 伪装成说话内容。
+/// 会话文本/结构化导出；只接受领域模型，不含配置或密钥。
 library;
 
 import 'dart:convert';
@@ -48,8 +45,6 @@ final class SessionExportSnapshot {
 
   final SessionRecord session;
   final TitlePresentation? title;
-
-  /// 标题产物原文与跨输入引用；标题不是阅读层，故不混入 L0–L3 产物。
   final TitleExportArtifact? titleArtifact;
   final List<AudioChunkRecord> chunks;
   final List<FinalSource> finals;
@@ -57,7 +52,6 @@ final class SessionExportSnapshot {
   final Map<String, List<TranscriptVersion>> versionsBySegment;
   final Map<String, List<SemanticArtifact>> artifactsBySegment;
 
-  /// 导出只接纳当前会话及当前段的证据，避免混合查询泄漏其他会话。
   TitlePresentation? get sessionTitle =>
       title?.sessionId == session.id ? title : null;
 
@@ -79,10 +73,11 @@ final class SessionExportSnapshot {
           .toList(growable: false);
 }
 
-/// Markdown 导出；标题、转写和语义产物按纯文本转义，内容换行保留为 `<br>`。
+/// Markdown 导出；标题、转写和语义产物按纯文本转义，换行保留为 `<br>`。
 String exportSessionMarkdown(SessionExportSnapshot snapshot) {
   final StringBuffer out = StringBuffer();
-  final String title = snapshot.sessionTitle?.latestTitle ?? snapshot.session.displayTitle;
+  final String title =
+      snapshot.sessionTitle?.latestTitle ?? snapshot.session.displayTitle;
   out
     ..writeln('# ${_markdownText(title)}')
     ..writeln()
@@ -123,10 +118,9 @@ String exportSessionMarkdown(SessionExportSnapshot snapshot) {
           '–${_time(segment.capturedEndMs)}；原始证据不可变。',
         )
         ..writeln();
-      _writeVersions(out, snapshot.versionsOf(segment.id), indent: '');
+      _writeVersions(out, snapshot.versionsOf(segment.id));
       continue;
     }
-
     final List<TranscriptVersion> versions = snapshot.versionsOf(segment.id);
     final TranscriptVersion? defaultVersion = _defaultVersion(segment, versions);
     final List<TranscriptVersion> l1 =
@@ -147,8 +141,7 @@ String exportSessionMarkdown(SessionExportSnapshot snapshot) {
     for (final TranscriptVersion version in l2) {
       out.writeln('- L2 ${_originLabel(version)}：${_markdownText(version.text)}');
     }
-    final List<SemanticArtifact> artifacts = snapshot.artifactsOf(segment.id);
-    for (final SemanticArtifact artifact in artifacts) {
+    for (final SemanticArtifact artifact in snapshot.artifactsOf(segment.id)) {
       final String layer = switch (artifact.layer) {
         SemanticLayer.l1 => 'L1',
         SemanticLayer.l2 => 'L2 要点',
@@ -161,10 +154,9 @@ String exportSessionMarkdown(SessionExportSnapshot snapshot) {
       out.writeln('- $layer$state：${_markdownText(artifact.text)}');
     }
     out.writeln();
-    _writeVersions(out, versions, indent: '');
+    _writeVersions(out, versions);
     out.writeln();
   }
-
   return '${out.toString().trimRight()}\n';
 }
 
@@ -206,69 +198,61 @@ String exportSessionJson(SessionExportSnapshot snapshot) {
             'parentVersionId': snapshot.titleArtifact!.parentVersionId,
             'sourceVersions': snapshot.titleArtifact!.sourceSet.toJson(),
             'sourceSetHash': snapshot.titleArtifact!.sourceSetHash,
-            'citations': snapshot.titleArtifact!.citations
-                .map((ArtifactCitation citation) => citation.toJson())
-                .toList(growable: false),
+            'citations': _citationsJson(snapshot.titleArtifact!.citations),
           },
     'chunks': snapshot.sessionChunks
-        .map(
-          (AudioChunkRecord chunk) => <String, Object?>{
-            'id': chunk.id,
-            'chunkSeq': chunk.chunkSeq,
-            'state': chunk.state.wireName,
-            'createdAtUtcMs': chunk.createdAtUtcMs,
-            'sealedAtUtcMs': chunk.sealedAtUtcMs,
-            'capturedStartMs': chunk.capturedStartMs,
-            'capturedEndMs': chunk.capturedEndMs,
-            'durationMs': chunk.durationMs,
-            'codec': chunk.codec,
-            'sampleRate': chunk.sampleRate,
-            'bitRate': chunk.bitRate,
-            'checksum': chunk.checksum,
-            'failureStage': chunk.failureStage,
-            'path': chunk.finalPath ?? chunk.tempPath,
-          },
-        )
+        .map((AudioChunkRecord chunk) => <String, Object?>{
+              'id': chunk.id,
+              'chunkSeq': chunk.chunkSeq,
+              'state': chunk.state.wireName,
+              'createdAtUtcMs': chunk.createdAtUtcMs,
+              'sealedAtUtcMs': chunk.sealedAtUtcMs,
+              'capturedStartMs': chunk.capturedStartMs,
+              'capturedEndMs': chunk.capturedEndMs,
+              'durationMs': chunk.durationMs,
+              'codec': chunk.codec,
+              'sampleRate': chunk.sampleRate,
+              'bitRate': chunk.bitRate,
+              'checksum': chunk.checksum,
+              'failureStage': chunk.failureStage,
+              'path': chunk.finalPath ?? chunk.tempPath,
+            })
         .toList(growable: false),
     'finals': snapshot.sessionFinals
-        .map(
-          (FinalSource source) => <String, Object?>{
-            'id': source.id,
-            'text': source.text,
-            'finalizedAtUtcMs': source.finalizedAtUtcMs,
-            'captureStartedMonoNs': source.captureStartedMonoNs,
-            'captureEndedMonoNs': source.captureEndedMonoNs,
-            'capturedStartMs': source.capturedStartMs,
-            'capturedEndMs': source.capturedEndMs,
-            'chunkIds': source.chunkIds,
-            'modelId': source.modelId,
-            'modelVersion': source.modelVersion,
-          },
-        )
+        .map((FinalSource source) => <String, Object?>{
+              'id': source.id,
+              'text': source.text,
+              'finalizedAtUtcMs': source.finalizedAtUtcMs,
+              'captureStartedMonoNs': source.captureStartedMonoNs,
+              'captureEndedMonoNs': source.captureEndedMonoNs,
+              'capturedStartMs': source.capturedStartMs,
+              'capturedEndMs': source.capturedEndMs,
+              'chunkIds': source.chunkIds,
+              'modelId': source.modelId,
+              'modelVersion': source.modelVersion,
+            })
         .toList(growable: false),
     'segments': snapshot.segments
         .where((TranscriptSegment segment) => segment.sessionId == snapshot.session.id)
-        .map(
-          (TranscriptSegment segment) => <String, Object?>{
-            'id': segment.id,
-            'ordinal': segment.ordinal,
-            'kind': segment.kind.wireName,
-            'sourceFinalIds': segment.sourceFinalIds,
-            'capturedStartMs': segment.capturedStartMs,
-            'capturedEndMs': segment.capturedEndMs,
-            'chunkIds': segment.chunkIds,
-            'gapReason': segment.gapReason?.wireName,
-            'defaultVersionId': segment.defaultVersionId,
-            'versions': snapshot
-                .versionsOf(segment.id)
-                .map(_versionJson)
-                .toList(growable: false),
-            'artifacts': snapshot
-                .artifactsOf(segment.id)
-                .map(_artifactJson)
-                .toList(growable: false),
-          },
-        )
+        .map((TranscriptSegment segment) => <String, Object?>{
+              'id': segment.id,
+              'ordinal': segment.ordinal,
+              'kind': segment.kind.wireName,
+              'sourceFinalIds': segment.sourceFinalIds,
+              'capturedStartMs': segment.capturedStartMs,
+              'capturedEndMs': segment.capturedEndMs,
+              'chunkIds': segment.chunkIds,
+              'gapReason': segment.gapReason?.wireName,
+              'defaultVersionId': segment.defaultVersionId,
+              'versions': snapshot
+                  .versionsOf(segment.id)
+                  .map(_versionJson)
+                  .toList(growable: false),
+              'artifacts': snapshot
+                  .artifactsOf(segment.id)
+                  .map(_artifactJson)
+                  .toList(growable: false),
+            })
         .toList(growable: false),
   };
   return const JsonEncoder.withIndent('  ').convert(root);
@@ -301,43 +285,34 @@ Map<String, Object?> _artifactJson(SemanticArtifact artifact) => <String, Object
       'parentVersionId': artifact.parentVersionId,
       'sourceVersions': artifact.sourceSet.toJson(),
       'sourceSetHash': artifact.sourceSetHash,
-      'citations': artifact.citations
-          .map((ArtifactCitation citation) => citation.toJson())
-          .toList(growable: false),
+      'citations': _citationsJson(artifact.citations),
       'errorCategory': artifact.errorCategory,
     };
+
+List<Map<String, Object?>> _citationsJson(List<ArtifactCitation> citations) =>
+    citations.map((ArtifactCitation citation) => citation.toJson()).toList(growable: false);
 
 TranscriptVersion? _defaultVersion(
   TranscriptSegment segment,
   List<TranscriptVersion> versions,
 ) {
   for (final TranscriptVersion version in versions) {
-    if (version.id == segment.defaultVersionId) {
-      return version;
-    }
+    if (version.id == segment.defaultVersionId) return version;
   }
   for (final TranscriptVersion version in versions) {
-    if (version.isDefault) {
-      return version;
-    }
+    if (version.isDefault) return version;
   }
   return null;
 }
 
-void _writeVersions(
-  StringBuffer out,
-  List<TranscriptVersion> versions, {
-  required String indent,
-}) {
-  if (versions.isEmpty) {
-    return;
-  }
-  out.writeln('$indent来源版本：');
+void _writeVersions(StringBuffer out, List<TranscriptVersion> versions) {
+  if (versions.isEmpty) return;
+  out.writeln('来源版本：');
   for (final TranscriptVersion version in versions) {
     final String? hash = version.sourceSetHash;
     final String source = hash == null ? '' : '，sourceSetHash=$hash';
     out.writeln(
-      '$indent- `${version.id}` ${_layerLabel(version)} ${_originLabel(version)}'
+      '- `${version.id}` ${_layerLabel(version)} ${_originLabel(version)}'
       '（父：${version.parentVersionId ?? '无'}$source）',
     );
   }
@@ -346,7 +321,11 @@ void _writeVersions(
 String _layerLabel(TranscriptVersion version) {
   switch (version.layer) {
     case SemanticLayer.l0:
-      return version.kind == VersionKind.gap ? 'L0 GAP' : version.kind == VersionKind.rerecognition ? '本地重识别' : 'L0 原始 ASR';
+      return version.kind == VersionKind.gap
+          ? 'L0 GAP'
+          : version.kind == VersionKind.rerecognition
+              ? '本地重识别'
+              : 'L0 原始 ASR';
     case SemanticLayer.l1:
       return 'L1 校订';
     case SemanticLayer.l2:

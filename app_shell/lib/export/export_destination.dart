@@ -1,7 +1,4 @@
 /// 导出内容的系统保存边界。
-///
-/// 生产实现使用 Android 系统文档保存选择器；用户取消返回 null，不算失败。
-/// 音频只读取原生已验证的缓存产物，读完即交给选择器，不伪造“已保存”。
 library;
 
 import 'dart:io';
@@ -17,7 +14,6 @@ abstract interface class ExportDestinationSaver {
     required String mimeType,
   });
 
-  /// 音频走同一选择器；大文件读取失败必须抛错，不能返回假成功。
   Future<Uri?> saveAudioFile({
     required String fileName,
     required String sourcePath,
