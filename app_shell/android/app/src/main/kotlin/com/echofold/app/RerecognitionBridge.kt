@@ -24,8 +24,8 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * 手动重识别只返回候选结果；Dart 的真实版本事务是唯一提交者，不创建第二份 L0/版本库。
- * 引擎工厂必须按固定安装取租约，并与实时识别共享互斥门；活动录音时由工厂明确拒绝。
+ * 手动重识别只返回候选结果；Dart 的真实版本事务是唯一提交者。
+ * 引擎工厂按固定安装取租约，并与实时识别共享互斥门。
  */
 internal class RerecognitionBridge(
     private val sessionStore: () -> FileSessionStore,
@@ -42,7 +42,6 @@ internal class RerecognitionBridge(
         { task -> Thread(task, "echofold-rerecognition").apply { isDaemon = true } },
     )
 
-    /** 该会话是否仍有重识别任务在读取音频；删除/导出前用它避免与解码并发。 */
     fun hasActiveTask(sessionId: String): Boolean =
         synchronized(lock) { pending.keys.any { it.first == sessionId } }
 
@@ -53,8 +52,7 @@ internal class RerecognitionBridge(
             val key = string(args, "sessionId") to string(args, "segmentId")
             if (call.method == "model.cancelRerecognition") {
                 val task = synchronized(lock) { pending[key] }
-                val cancelled = task?.cancel() ?: false
-                result.success(cancelled)
+                result.success(task?.cancel() ?: false)
                 return true
             }
             val input = RerecognitionInput(
@@ -73,7 +71,7 @@ internal class RerecognitionBridge(
                     executor.execute {
                         try {
                             task.checkCancelled()
-                            // 仓储会缓存快照；每个后台请求重新打开，看到前台服务最新封存结果。
+                            // 每个后台请求重新打开仓储，看到前台服务最新封存结果。
                             val processor = RerecognitionProcessor(sessionStore(), chunks(), resolveModel, acquireEngine)
                             val output = processor.transcribe(input, task::checkCancelled)
                             task.checkCancelled()
@@ -161,7 +159,7 @@ internal data class RerecognitionInput(
     }
 }
 
-/** 可独立验证的只读执行路径：先完整校验仓储，再取得固定模型租约，最后顺序送入真实引擎。 */
+/** 只读执行路径：先完整校验仓储，再取得固定模型租约，最后顺序送入真实引擎。 */
 internal class RerecognitionProcessor(
     private val sessions: FileSessionStore,
     private val chunks: FileChunkRepository,
@@ -238,7 +236,6 @@ internal class RerecognitionProcessor(
             "text" to text.toString(), "modelId" to model.modelId, "modelVersion" to model.modelVersion,
             "createdAtUtcMs" to clock(), "capturedStartMs" to request.capturedStartMs,
             "capturedEndMs" to request.capturedEndMs,
-            // 回传不可变输入身份，Dart 提交时可拒绝切会话/来源变化的迟到结果。
             "sessionId" to request.sessionId, "segmentId" to request.segmentId,
             "chunkIds" to request.chunkIds, "sourceFinalIds" to request.sourceFinalIds,
         )
@@ -246,8 +243,7 @@ internal class RerecognitionProcessor(
 
     private fun selectChunks(request: RerecognitionRequest): List<AudioChunk> {
         // 只查询本会话；不接受 Dart 路径，也不跨会话按全局 ID 搜索。
-        val all = chunks.listBySession(request.sessionId)
-        val byId = all.associateBy { it.id }
+        val byId = chunks.listBySession(request.sessionId).associateBy { it.id }
         val selected = request.chunkIds.map { requireNotNull(byId[it]) { "音频块不属于请求会话：$it" } }
         var cursor = request.capturedStartMs
         var previousSequence = -1

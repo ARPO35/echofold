@@ -9,6 +9,7 @@ import com.echofold.asr.engine.SharedAsrEnginePool
 import com.echofold.asr.install.InstallationIds
 import com.echofold.asr.install.JdkHttpRangeClient
 import com.echofold.asr.install.ModelInstaller
+import com.echofold.asr.internal.sha256Hex
 import com.echofold.asr.model.ModelChannel
 import com.echofold.asr.model.ModelManifest
 import com.echofold.asr.repository.FileLeaseStore
@@ -17,7 +18,6 @@ import com.echofold.asr.repository.ModelLeaseManager
 import com.echofold.asr.repository.ModelRepository
 import com.echofold.asr.trust.ManifestVerifier
 import com.echofold.asr.trust.TrustedKeyRegistry
-import com.echofold.asr.internal.sha256Hex
 import com.echofold.capture.pcm.SessionAsrBinding
 import com.echofold.capture.pcm.SessionAsrFactory
 import com.echofold.capture.pcm.SessionAsrSink
@@ -29,20 +29,27 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
 /** 本地 X-ASR 工件清单与既有 MANUAL 安装协议适配。 */
-internal class BuiltinXAsrBundle private constructor(private val context: Context) : java.io.Closeable {
+internal class BuiltinXAsrBundle private constructor(private val context: Context) {
     private val root = File(context.filesDir, "asr")
     private val indexStore = FileModelIndexStore(File(root, "echofold-model-index.json"))
-    val repository = ModelRepository(
+    private val repository = ModelRepository(
         indexStore,
         ModelLeaseManager(FileLeaseStore(File(root, "echofold-model-leases.json"))),
     )
     private val installer = ModelInstaller(root, JdkHttpRangeClient(), android.os.Build.SUPPORTED_ABIS.first(), RUNTIME_VERSION)
-    private val verifier = ManifestVerifier(TrustedKeyRegistry.empty(),
-        com.echofold.asr.trust.FileAcceptedGenerationStore(File(root, "accepted-generations.json")))
-
-    /** 进程内共享引擎池：同一安装+配置复用已加载权重，会话结束不销毁。 */
+    private val verifier = ManifestVerifier(
+        TrustedKeyRegistry.empty(),
+        com.echofold.asr.trust.FileAcceptedGenerationStore(File(root, "accepted-generations.json")),
+    )
     private val enginePool = SharedAsrEnginePool { config, callbacks ->
-        provider({ callbacks.onFinalText(it) }, { callbacks.onPartialText(it) }).create(config)
+        AsrEngineProvider.forDevice(
+            repository = repository,
+            runtimeProvider = { ReflectiveSherpaRuntime() },
+            runtimeVersion = RUNTIME_VERSION,
+            resampler = LinearResampler(),
+            onFinalText = { callbacks.onFinalText(it) },
+            onPartialText = { callbacks.onPartialText(it) },
+        ).create(config)
     }
     private val warmup = ModelWarmupState()
     private val lifecycle = ModelLifecycle(
@@ -55,12 +62,10 @@ internal class BuiltinXAsrBundle private constructor(private val context: Contex
     private val warmupExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { task ->
         Thread(task, "echofold-model-warmup").apply { isDaemon = true }
     }
-
     private var runtimeInstallationId: String? = null
     private var runtimeGeneration = 0
     private var activeSessions = 0
     private var clients = 0
-    private var closed = false
 
     fun status(): Map<String, Any?> {
         val selected = repository.current()?.takeIf(::compatible)
@@ -82,15 +87,6 @@ internal class BuiltinXAsrBundle private constructor(private val context: Contex
         ) + lifecycle.readiness(selected)
     }
 
-    fun provider(onFinalText: (String) -> Unit, onPartialText: (String) -> Unit = {}): AsrEngineProvider = AsrEngineProvider.forDevice(
-        repository = repository,
-        runtimeProvider = { ReflectiveSherpaRuntime() },
-        runtimeVersion = RUNTIME_VERSION,
-        resampler = LinearResampler(),
-        onFinalText = onFinalText,
-        onPartialText = onPartialText,
-    )
-
     fun resolveModel(installationId: String): ModelRef {
         val selected = repository.find(installationId) ?: throw AsrEngineException("固定模型安装不存在")
         require(compatible(selected)) { "模型不是固定 X-ASR 版本：$installationId" }
@@ -101,13 +97,7 @@ internal class BuiltinXAsrBundle private constructor(private val context: Contex
         acquireEngine(sessionId, model, onText, { })
 
     @Synchronized
-    private fun acquireEngine(
-        sessionId: String,
-        model: ModelRef,
-        onText: (String) -> Unit,
-        onPartialText: (String) -> Unit,
-    ): AsrEngine {
-        check(!closed) { "模型管理器已关闭" }
+    private fun acquireEngine(sessionId: String, model: ModelRef, onText: (String) -> Unit, onPartialText: (String) -> Unit): AsrEngine {
         check(activeSessions == 0) { "模型正在录音或重识别，请稍后再试" }
         val config = AsrConfig(model)
         val lease = repository.acquireLease(model.installationId, sessionId)
@@ -125,7 +115,10 @@ internal class BuiltinXAsrBundle private constructor(private val context: Contex
             override fun acceptPcm(frame: PcmFrame) = session.acceptPcm(frame)
             override fun flushSegment() = session.flushSegment()
             override fun close() {
-                synchronized(this) { if (released) return; released = true }
+                synchronized(this) {
+                    if (released) return
+                    released = true
+                }
                 try {
                     session.close()
                 } finally {
@@ -154,8 +147,8 @@ internal class BuiltinXAsrBundle private constructor(private val context: Contex
             override fun close() = session.close()
         }
         try {
-            SessionAsrBinding(model, config, SessionAsrSink(sessionId, config, tracked, { error ->
-                // 运行时失效：丢弃共享权重，下一次会话/预热显式重建，不静默沿用旧实例。
+            SessionAsrBinding(model, config, SessionAsrSink(sessionId, tracked, { error ->
+                // 运行时失效：丢弃共享权重，下一次会话/预热显式重建。
                 enginePool.invalidate(error.message ?: error.javaClass.simpleName)
                 onFailure(error)
             })) { }
@@ -165,7 +158,7 @@ internal class BuiltinXAsrBundle private constructor(private val context: Contex
         }
     }
 
-    /** 启动预热：后台线程初始化当前已选模型，不阻塞 UI 线程，不改变 status()["available"] 判定。 */
+    /** 后台初始化当前已选模型，不阻塞 UI，也不改变 status()["available"] 判定。 */
     fun warmupAsync() {
         warmupExecutor.execute {
             val selected = repository.current()?.takeIf(::compatible)
@@ -183,15 +176,13 @@ internal class BuiltinXAsrBundle private constructor(private val context: Contex
                 }
                 warmup.markReady(selected.installationId)
             } catch (error: Throwable) {
-                // 失败不静默降级也不假启动：原因保留在 warmState，供设置查询与重试。
                 warmup.markFailed(selected.installationId, error.message ?: error.javaClass.simpleName)
             }
         }
     }
 
-    /** 显式切换模型等场景：丢弃进程内共享权重，下一次会话/预热重建，原因可查。 */
     @Synchronized
-    fun invalidateEngine(reason: String) {
+    private fun invalidateEngine(reason: String) {
         runtimeGeneration++
         enginePool.invalidate(reason)
     }
@@ -204,15 +195,12 @@ internal class BuiltinXAsrBundle private constructor(private val context: Contex
         invalidateEngine("model.select")
     }
 
-    /** 删除安装：选中/租用中先 pending-delete，零引用后物理清理。 */
     @Synchronized
     fun deleteInstallation(installationId: String): Map<String, Any?> = lifecycle.delete(installationId)
 
-    /** 回滚到上一个兼容安装并预热；活动会话期间拒绝。 */
     @Synchronized
     fun rollback(installationId: String?): com.echofold.asr.repository.InstalledModel = lifecycle.rollback(installationId)
 
-    /** 重建运行时并重新预热当前选择；失败原因可经 status() 查询。 */
     @Synchronized
     fun retryWarmup(): Map<String, Any?> = lifecycle.retryWarmup()
 
@@ -223,17 +211,7 @@ internal class BuiltinXAsrBundle private constructor(private val context: Contex
         if (clients == 0 && activeSessions == 0) invalidateEngine("client.release")
     }
 
-    @Synchronized
-    override fun close() {
-        if (closed) return
-        closed = true
-        warmupExecutor.shutdown()
-        importExecutor.shutdown()
-        if (activeSessions == 0) enginePool.invalidate("bundle.close")
-    }
-
-    private fun compatible(model: com.echofold.asr.repository.InstalledModel): Boolean =
-        model.modelId == MODEL_ID && model.modelVersion == MODEL_VERSION
+    private fun compatible(model: com.echofold.asr.repository.InstalledModel): Boolean = lifecycle.compatible(model)
 
     private val importing = java.util.concurrent.atomic.AtomicBoolean(false)
     private val importExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { task ->
@@ -254,7 +232,7 @@ internal class BuiltinXAsrBundle private constructor(private val context: Contex
         var verifiedSize = 0L
         try {
             ZipOutputStream(archive.outputStream().buffered()).use { zip ->
-                for (spec in FILES.values) {
+                for (spec in FILES) {
                     zip.putNextEntry(ZipEntry(spec.path).apply { time = 0L })
                     val document = findDocument(tree, spec.path)
                     val digest = MessageDigest.getInstance("SHA-256")
@@ -278,31 +256,36 @@ internal class BuiltinXAsrBundle private constructor(private val context: Contex
                     zip.closeEntry()
                 }
             }
+            val archiveHash = archive.sha256Hex()
             val manifest = ModelManifest(
                 modelId = MODEL_ID, version = MODEL_VERSION, signatureGeneration = 1,
                 channel = ModelChannel.MANUAL, runtimeMinVersion = RUNTIME_VERSION, abi = listOf("arm64-v8a"),
-                url = "https://huggingface.co/openEuler/sherpa-onnx-asr/resolve/$REVISION/bundle.metadata",
-                sha256 = archive.sha256Hex(), compressedSize = archive.length(), extractedSize = verifiedSize,
+                url = "https://huggingface.co/openEuler/sherpa-onnx-asr/resolve/$MODEL_VERSION/bundle.metadata",
+                sha256 = archiveHash, compressedSize = archive.length(), extractedSize = verifiedSize,
                 license = "Apache-2.0", capabilities = listOf("streaming", "zh", "en", "cpu"),
             )
-            val verified = verifier.verifyManual(manifest, archive.sha256Hex(), userConfirmed = true)
+            val verified = verifier.verifyManual(manifest, archiveHash, userConfirmed = true)
             val installed = installer.importManual(verified, archive)
             synchronized(this) {
-                check(!closed && activeSessions == 0) { "会话使用中不能切换模型，请结束后重新导入" }
+                check(activeSessions == 0) { "会话使用中不能切换模型，请结束后重新导入" }
                 repository.install(installed, select = true)
                 invalidateEngine("model.import")
             }
             return checkNotNull(repository.find(InstallationIds.of(manifest)))
-        } finally { archive.delete() }
+        } finally {
+            archive.delete()
+        }
     }
 
     private fun findDocument(tree: Uri, path: String): Uri {
         var parent = DocumentsContract.getTreeDocumentId(tree)
         for (part in path.split('/')) {
             val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parent)
-            parent = context.contentResolver.query(children,
+            parent = context.contentResolver.query(
+                children,
                 arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME),
-                null, null, null)?.use { cursor ->
+                null, null, null,
+            )?.use { cursor ->
                 var found: String? = null
                 while (cursor.moveToNext()) {
                     if (cursor.getString(1) == part) { found = cursor.getString(0); break }
@@ -326,12 +309,11 @@ internal class BuiltinXAsrBundle private constructor(private val context: Contex
         const val RUNTIME_VERSION = "1.13.6"
         const val MODEL_ID = "x-asr-480ms-int8"
         const val MODEL_VERSION = "ef45908b6d6d293fc4100797488e95b2b08662ba"
-        const val REVISION = MODEL_VERSION
-        val FILES = linkedMapOf(
-            "encoder.int8.onnx" to FileSpec("artifacts/encoder/encoder.int8.onnx", 155278641L, "7cbe8ee82e9124b30f7b4ca3df0d35b1e72ab7d45feed4143119b173e674de4e"),
-            "decoder.onnx" to FileSpec("artifacts/decoder/decoder.onnx", 11309084L, "fd2ac10c5936a1411f7a68e669e8cfec882b17791dd2ca44ab9baf69bb8ab855"),
-            "joiner.int8.onnx" to FileSpec("artifacts/joiner/joiner.int8.onnx", 2581422L, "82e88dad29301e29144565cd3b7347fa163f07ddb30ea60346b7c4c536adf4ba"),
-            "tokens.txt" to FileSpec("artifacts/tokens/tokens.txt", 59240L, "ad0df596d9cc60c90795409549ccf7d1c4f901bdc060dd6b2b067d9ef2fddfaf"),
+        val FILES = listOf(
+            FileSpec("artifacts/encoder/encoder.int8.onnx", 155278641L, "7cbe8ee82e9124b30f7b4ca3df0d35b1e72ab7d45feed4143119b173e674de4e"),
+            FileSpec("artifacts/decoder/decoder.onnx", 11309084L, "fd2ac10c5936a1411f7a68e669e8cfec882b17791dd2ca44ab9baf69bb8ab855"),
+            FileSpec("artifacts/joiner/joiner.int8.onnx", 2581422L, "82e88dad29301e29144565cd3b7347fa163f07ddb30ea60346b7c4c536adf4ba"),
+            FileSpec("artifacts/tokens/tokens.txt", 59240L, "ad0df596d9cc60c90795409549ccf7d1c4f901bdc060dd6b2b067d9ef2fddfaf"),
         )
     }
 

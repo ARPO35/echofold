@@ -66,9 +66,12 @@ internal class AacRerecognitionDecoder : RerecognitionAudioDecoder {
                         channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
                         pcmEncoding = if (format.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
                             format.getInteger(MediaFormat.KEY_PCM_ENCODING)
-                        } else AudioFormat.ENCODING_PCM_16BIT
+                        } else {
+                            AudioFormat.ENCODING_PCM_16BIT
+                        }
                         progressed = true
                     }
+
                     else -> if (index >= 0) {
                         try {
                             require(rate > 0 && channels in 1..8) { "解码 PCM 格式非法" }
@@ -102,16 +105,21 @@ internal class AacRerecognitionDecoder : RerecognitionAudioDecoder {
         } finally {
             try {
                 codec?.let { active ->
-                    try { if (started) active.stop() } finally { active.release() }
+                    try {
+                        if (started) active.stop()
+                    } finally {
+                        active.release()
+                    }
                 }
-            } finally { extractor.release() }
+            } finally {
+                extractor.release()
+            }
         }
     }
 }
 
 /**
- * 在固定的 16k 采样网格上插值，不按 MediaCodec 缓冲重新启动相位。
- * 每个块的起止均来自有效采集时间；相邻毫秒边界恰好落在同一 16k 网格上。
+ * 在固定的 16k 采样网格上插值，不按解码缓冲重启相位；相邻毫秒边界落在同一 16k 网格。
  */
 internal class RerecognitionClipResampler(
     private val startInChunkMs: Long,
@@ -141,9 +149,7 @@ internal class RerecognitionClipResampler(
             if (previous != null && index <= previous) continue
             val numerator = (firstTarget + emitted) * expectedRate
             val left = numerator / 16_000
-            if (index > left && previous != left) {
-                error("音频块解码缺失裁切区间内的采样点")
-            }
+            if (index > left && previous != left) error("音频块解码缺失裁切区间内的采样点")
             while (emitted < outputCount) {
                 val target = (firstTarget + emitted) * expectedRate
                 val targetLeft = target / 16_000
