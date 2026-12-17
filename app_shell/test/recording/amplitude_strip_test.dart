@@ -17,6 +17,23 @@ List<AmplitudePoint> _points(int latestMs) => <AmplitudePoint>[
     ),
 ];
 
+/// 模拟录音控制器的窗口批次：旧点复用同一对象，仅新点为新实例。
+List<AmplitudePoint> _appendBatch(
+  List<AmplitudePoint> previous,
+  int fromMs,
+  int toMs,
+) =>
+    <AmplitudePoint>[
+      ...previous.where((AmplitudePoint p) => p.capturedEndMs > fromMs - 1000),
+      for (int time = fromMs; time <= toMs; time += 20)
+        AmplitudePoint(
+          monoNs: time * 1000000,
+          capturedEndMs: time,
+          rms: time % 60 == 0 ? 0.2 : 0.8,
+          peak: 0.8,
+        ),
+    ];
+
 Future<void> _mount(
   WidgetTester tester,
   List<AmplitudePoint> points, {
@@ -89,6 +106,30 @@ Future<int> _maxAlphaAt(WidgetTester tester, int x) async {
 }
 
 void main() {
+
+  testWidgets('连续追加振幅批次复用包络路径，样本对象整体替换才重建',
+      (WidgetTester tester) async {
+    // 正常动效：游标停在 latest - 100ms，尾部新样本位于视口外，可复用路径。
+    List<AmplitudePoint> points = _points(400);
+    await _mount(tester, points);
+    await tester.pump();
+    final int initialBuilds = AmplitudeStrip.pathBuildCount;
+    expect(initialBuilds, greaterThan(0));
+
+    // 尾部追加 20ms 新样本：旧点对象身份全部保留，变化在视口右侧之外。
+    points = _appendBatch(points, 420, 420);
+    await _mount(tester, points);
+    await tester.pump();
+    expect(AmplitudeStrip.pathBuildCount, initialBuilds,
+        reason: '尾部追加未进入视口时不应重建整段包络');
+
+    // 用全新对象替换（模拟换会话/重置），必须重建。
+    points = _points(400);
+    await _mount(tester, points);
+    await tester.pump();
+    expect(AmplitudeStrip.pathBuildCount, greaterThan(initialBuilds),
+        reason: '样本对象整体替换必须重建包络');
+  });
   for (final int frameMicros in <int>[10000, 8333]) {
     testWidgets('相邻 $frameMicrosµs 帧之间真实像素向左移动，路径不重建',
         (WidgetTester tester) async {

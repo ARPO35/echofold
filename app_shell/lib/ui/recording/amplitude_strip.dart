@@ -2,7 +2,7 @@
 ///
 /// 只用原生上报的真实振幅样本；游标在样本批次之间平滑推进，但不会越过真实数据。
 library;
-
+import 'dart:math' as math;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
@@ -26,6 +26,10 @@ class AmplitudeStrip extends StatefulWidget {
   final Duration window;
   final double height;
 
+  /// 仅供测试：最近一次挂载的包络重建次数；每次 initState 归零。
+  @visibleForTesting
+  static int pathBuildCount = 0;
+
   @override
   State<AmplitudeStrip> createState() => _AmplitudeStripState();
 }
@@ -39,18 +43,24 @@ class _AmplitudeStripState extends State<AmplitudeStrip>
   final ValueNotifier<double> _cursorMs = ValueNotifier<double>(0);
   Path _path = Path();
   Size _pathSize = Size.zero;
+
+  // 路径以绝对时间 0 为原点构建；缓存样本用于判断可见区是否变化。
+  List<AmplitudePoint> _pathPoints = const <AmplitudePoint>[];
+
   bool _reduceMotion = false;
   bool _tickerModeEnabled = true;
   bool _appResumed = true;
   bool _needsCursorAlignment = false;
-  double _targetCursorMs = 0;
   Duration _lastTickElapsed = Duration.zero;
   int? _firstCapturedMs;
   int? _latestCapturedMs;
 
+  double get _targetCursorMs => (_latestCapturedMs ?? 0).toDouble();
+
   @override
   void initState() {
     super.initState();
+    AmplitudeStrip.pathBuildCount = 0;
     _ticker = createTicker(_onTick);
     _emphasis = AnimationController(
       vsync: this,
@@ -77,7 +87,8 @@ class _AmplitudeStripState extends State<AmplitudeStrip>
     super.didUpdateWidget(oldWidget);
     if (!identical(oldWidget.amplitudes, widget.amplitudes)) {
       _updateSamples();
-      _rebuildPath(_pathSize);
+      // 新批次通常只是尾部追加：可见样本没变时复用已构建的 Path。
+      if (!_reuseEnvelopePath()) _rebuildPath(_pathSize);
     }
     if (oldWidget.window != widget.window || oldWidget.height != widget.height) {
       _rebuildPath(_pathSize);
@@ -99,7 +110,6 @@ class _AmplitudeStripState extends State<AmplitudeStrip>
     if (points.isEmpty) {
       _firstCapturedMs = null;
       _latestCapturedMs = null;
-      _targetCursorMs = 0;
       _needsCursorAlignment = false;
       _cursorMs.value = 0;
       _syncTicker();
@@ -108,15 +118,10 @@ class _AmplitudeStripState extends State<AmplitudeStrip>
 
     final int first = points.first.capturedEndMs;
     final int latest = points.last.capturedEndMs;
-    final bool samplesAdvanced =
-        _latestCapturedMs == null || latest > _latestCapturedMs!;
-    reset = reset ||
-        _latestCapturedMs == null ||
-        first < _firstCapturedMs! ||
-        latest < _latestCapturedMs!;
+    final bool samplesAdvanced = _latestCapturedMs == null || latest > _latestCapturedMs!;
+    reset = reset || _latestCapturedMs == null || first < _firstCapturedMs! || latest < _latestCapturedMs!;
     _firstCapturedMs = first;
     _latestCapturedMs = latest;
-    _targetCursorMs = latest.toDouble();
     if (reset) {
       // 保留一批真实采样余量；后续按帧推进，断流后最多追到最后真实样本。
       _needsCursorAlignment = false;
@@ -124,10 +129,7 @@ class _AmplitudeStripState extends State<AmplitudeStrip>
       _cursorMs.value = (latest - _displayLagMs).clamp(first, latest).toDouble();
     }
     _syncTicker();
-    if (samplesAdvanced &&
-        !widget.frozen &&
-        _tickerModeEnabled &&
-        _appResumed) {
+    if (samplesAdvanced && !widget.frozen && _tickerModeEnabled && _appResumed) {
       // 恢复回调可能先于积压样本重建；收到可见时的新采样才消费对齐请求。
       _needsCursorAlignment = false;
     }
@@ -146,9 +148,7 @@ class _AmplitudeStripState extends State<AmplitudeStrip>
     if (!mounted) return;
     if (!_tickerModeEnabled || !_appResumed) {
       _needsCursorAlignment = true;
-    } else if (!widget.frozen &&
-        _needsCursorAlignment &&
-        _latestCapturedMs != null) {
+    } else if (!widget.frozen && _needsCursorAlignment && _latestCapturedMs != null) {
       // 只补真实音频进度，不补后台墙钟；没有积压时也不能向右回跳。
       final double aligned = (_latestCapturedMs! - _displayLagMs)
           .clamp(_firstCapturedMs!, _latestCapturedMs!)
@@ -183,8 +183,7 @@ class _AmplitudeStripState extends State<AmplitudeStrip>
       _emphasis.stop();
       _emphasis.value = target;
     } else if (_emphasis.value != target) {
-      _emphasis.animateTo(target,
-          duration: EchoMotion.of(context).base, curve: Curves.easeOut);
+      _emphasis.animateTo(target, duration: EchoMotion.of(context).base, curve: Curves.easeOut);
     }
   }
 
@@ -194,25 +193,66 @@ class _AmplitudeStripState extends State<AmplitudeStrip>
         size.width <= 0 ||
         size.height <= 0) {
       _path = Path();
+      _pathPoints = const <AmplitudePoint>[];
       _pathSize = size;
       return;
     }
     final int windowMs = widget.window.inMilliseconds.clamp(1, 1 << 31);
+    final List<AmplitudePoint> points = widget.amplitudes;
+    _pathPoints = points;
+    // 固定绝对原点 0：路径坐标就是 capturedEndMs * pixelsPerMs，
+    // 与批次首样本无关，因此仅追加/裁掉视口外样本时可复用。
     _path = buildAmplitudeEnvelope(
-      widget.amplitudes,
+      points,
       pixelsPerMs: size.width / windowMs,
       height: size.height,
+      originMs: 0,
     );
+    AmplitudeStrip.pathBuildCount++;
     _pathSize = size;
+  }
+
+  /// 新批次相对缓存批次仅追加右侧、裁掉左侧，且变化都在视口外时复用 Path。
+  bool _reuseEnvelopePath() {
+    final List<AmplitudePoint> cached = _pathPoints;
+    final List<AmplitudePoint> next = widget.amplitudes;
+    if (cached.isEmpty || next.isEmpty) return false;
+
+    final int startTime = next.first.capturedEndMs;
+    int low = 0;
+    int high = cached.length;
+    while (low < high) {
+      final int mid = (low + high) >> 1;
+      if (cached[mid].capturedEndMs < startTime) {
+        low = mid + 1;
+      } else {
+        high = mid;
+      }
+    }
+    final int start = low;
+    final int shared = math.min(cached.length - start, next.length);
+    if (shared <= 0) return false;
+    for (int i = 0; i < shared; i++) {
+      if (!identical(cached[start + i], next[i])) return false;
+    }
+
+    final int windowMs = widget.window.inMilliseconds;
+    final double cursor = _cursorMs.value;
+    final double visibleFrom = cursor - windowMs;
+    // 被裁掉的左侧样本必须已离开视口；新增的右侧样本必须还在视口外。
+    if (start > 0 && cached[start - 1].capturedEndMs > visibleFrom) {
+      return false;
+    }
+    if (shared < next.length && next[shared].capturedEndMs <= cursor) {
+      return false;
+    }
+    return true;
   }
 
   @override
   Widget build(BuildContext context) {
-    final ColorScheme scheme = Theme.of(context).colorScheme;
-    final Color color = scheme.onSurface;
-    final double height = widget.height.isFinite && widget.height > 0
-        ? widget.height
-        : 0;
+    final Color color = Theme.of(context).colorScheme.onSurface;
+    final double height = widget.height.isFinite && widget.height > 0 ? widget.height : 0;
     return Semantics(
       label: widget.frozen ? '振幅已冻结' : '实时振幅',
       child: SizedBox(
@@ -220,9 +260,7 @@ class _AmplitudeStripState extends State<AmplitudeStrip>
         width: double.infinity,
         child: LayoutBuilder(
           builder: (BuildContext context, BoxConstraints constraints) {
-            final double width = constraints.hasBoundedWidth
-                ? constraints.maxWidth
-                : 0;
+            final double width = constraints.hasBoundedWidth ? constraints.maxWidth : 0;
             final Size size = Size(width, height);
             if (_pathSize != size) _rebuildPath(size);
             return RepaintBoundary(
@@ -232,7 +270,6 @@ class _AmplitudeStripState extends State<AmplitudeStrip>
                   painter: _AmplitudePainter(
                     path: _path,
                     cursor: _cursorMs,
-                    firstCapturedMs: _firstCapturedMs,
                     windowMs: widget.window.inMilliseconds,
                     color: color,
                     emphasis: _emphasis,
@@ -261,17 +298,15 @@ final class _AmplitudePainter extends CustomPainter {
   _AmplitudePainter({
     required this.path,
     required this.cursor,
-    required this.firstCapturedMs,
     required this.windowMs,
     required this.color,
     required this.emphasis,
     required Size size,
-  }) : _envelope = WaveformEnvelopePainter(color: color, size: size),
-       super(repaint: Listenable.merge(<Listenable>[cursor, emphasis]));
+  })  : _envelope = WaveformEnvelopePainter(color: color, size: size),
+        super(repaint: Listenable.merge(<Listenable>[cursor, emphasis]));
 
   final Path path;
   final ValueListenable<double> cursor;
-  final int? firstCapturedMs;
   final int windowMs;
   final Color color;
   final Animation<double> emphasis;
@@ -284,7 +319,7 @@ final class _AmplitudePainter extends CustomPainter {
       canvas,
       size,
       path: path,
-      originMs: (firstCapturedMs ?? 0).toDouble(),
+      originMs: 0,
       anchorX: size.width,
       positionMs: cursor.value,
       pixelsPerMs: size.width / safeWindow,
@@ -295,7 +330,6 @@ final class _AmplitudePainter extends CustomPainter {
   @override
   bool shouldRepaint(_AmplitudePainter oldDelegate) =>
       !identical(oldDelegate.path, path) ||
-      oldDelegate.firstCapturedMs != firstCapturedMs ||
       oldDelegate.windowMs != windowMs ||
       oldDelegate.color != color;
 }

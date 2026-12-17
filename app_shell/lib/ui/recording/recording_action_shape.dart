@@ -5,7 +5,6 @@ import 'package:flutter/material.dart';
 import '../motion/echo_motion.dart';
 
 /// 同一组轮廓节点连续变形：录制圆点 → 暂停双条 → 继续三角。
-/// 控制器从当前值反向，快速暂停/继续不会重置形状。
 class RecordingActionShape extends StatefulWidget {
   const RecordingActionShape({super.key, required this.phase, required this.color});
 
@@ -28,8 +27,7 @@ class _RecordingActionShapeState extends State<RecordingActionShape>
       _phase.stop();
       _phase.value = widget.phase;
     } else if (_phase.value != widget.phase) {
-      _phase.animateTo(widget.phase,
-          duration: motion.base, curve: motion.geometryCurve);
+      _phase.animateTo(widget.phase, duration: motion.base, curve: motion.geometryCurve);
     }
   }
 
@@ -67,23 +65,24 @@ final class _ActionPainter extends CustomPainter {
   final Paint _paint = Paint();
   final Path _path = Path();
 
-  // 只在首次使用时采样；绘制时复用路径，不逐帧创建节点集合。
+  static List<Offset> _sample(List<Offset> vertices) => <Offset>[
+    for (int i = 0; i < 16; i++)
+      Offset.lerp(vertices[i ~/ 4], vertices[(i ~/ 4 + 1) % 4], i % 4 / 4)!,
+  ];
+
   static final List<List<Offset>> _contours = <List<Offset>>[
     for (int side = 0; side < 2; side++)
       <Offset>[
         for (int i = 0; i < 16; i++)
-          Offset(math.cos(math.pi / 2 + side * math.pi + i * math.pi / 15) * 0.7,
-              math.sin(math.pi / 2 + side * math.pi + i * math.pi / 15) * 0.7),
+          Offset(
+            math.cos(math.pi / 2 + side * math.pi + i * math.pi / 15) * 0.7,
+            math.sin(math.pi / 2 + side * math.pi + i * math.pi / 15) * 0.7,
+          ),
       ],
     _sample(const <Offset>[Offset(-0.65, -0.75), Offset(-0.22, -0.75), Offset(-0.22, 0.75), Offset(-0.65, 0.75)]),
     _sample(const <Offset>[Offset(0.22, 0.75), Offset(0.22, -0.75), Offset(0.65, -0.75), Offset(0.65, 0.75)]),
     _sample(const <Offset>[Offset(-0.55, -0.8), Offset(0, -0.45), Offset(0, 0.45), Offset(-0.55, 0.8)]),
     _sample(const <Offset>[Offset(0, 0.45), Offset(0, -0.45), Offset(0.75, 0), Offset(0.75, 0)]),
-  ];
-
-  static List<Offset> _sample(List<Offset> vertices) => <Offset>[
-    for (int i = 0; i < 16; i++)
-      Offset.lerp(vertices[i ~/ 4], vertices[(i ~/ 4 + 1) % 4], i % 4 / 4)!,
   ];
 
   @override

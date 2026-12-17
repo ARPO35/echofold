@@ -10,7 +10,9 @@ import 'package:echofold_app/playback/playback_controller.dart';
 import 'package:echofold_app/playback/playback_engine.dart';
 import 'package:echofold_app/playback/playback_media_source.dart';
 import 'package:echofold_app/playback/playback_planner.dart';
-import 'package:echofold_app/playback/scratch_audio.dart' show ScratchConfig;
+import 'package:echofold_app/playback/playback_timeline.dart';
+import 'package:echofold_app/playback/scratch_audio.dart';
+import 'package:echofold_app/ui/playback/playback_waveform.dart';
 import 'package:echofold_app/ui/recording/recording_platform.dart';
 import 'package:echofold_app/ui/recording/amplitude_strip.dart';
 import 'package:echofold_app/ui/recording/recording_app_controller.dart';
@@ -168,6 +170,147 @@ final class _PlaybackStubSource implements PlaybackMediaSource {
   }) =>
       throw UnimplementedError('页面渲染测试不读取真实播放计划');
 }
+
+/// 可真实加载计划的假引擎：只用于验证录音暂停拖动手势，不触碰设备音频。
+final class _DragEngine implements PlaybackAudioEngine {
+  final StreamController<int> _positions = StreamController<int>.broadcast(sync: true);
+  final StreamController<bool> _playing = StreamController<bool>.broadcast(sync: true);
+  int position = 0;
+  bool _isPlaying = false;
+
+  @override
+  Stream<int> get positionSessionMs => _positions.stream;
+
+  @override
+  Stream<bool> get playing => _playing.stream;
+
+  @override
+  int get positionMs => position;
+
+  @override
+  bool get isPlaying => _isPlaying;
+
+  @override
+  Future<LoadedPlayback> load(
+    PlaybackPlan plan, {
+    required int initialSessionMs,
+  }) async {
+    final PlaybackTimeline timeline = PlaybackTimeline(plan);
+    position = timeline.locate(initialSessionMs).sessionMs;
+    return LoadedPlayback(timeline);
+  }
+
+  @override
+  Future<void> play() async {
+    _isPlaying = true;
+    _playing.add(true);
+  }
+
+  @override
+  Future<void> pause() async {
+    _isPlaying = false;
+    _playing.add(false);
+  }
+
+  @override
+  Future<void> seekToSessionMs(int sessionMs) async {
+    position = sessionMs;
+  }
+
+  @override
+  Future<void> setSpeed(double speed) async {}
+
+  @override
+  Future<void> unload() async {
+    position = 0;
+  }
+
+  @override
+  Future<void> dispose() async {
+    await _positions.close();
+    await _playing.close();
+  }
+}
+
+/// 单块连续会话的假播放源，记录 loadPlan 次数以验证只起手一次。
+final class _DragSource implements PlaybackMediaSource {
+  _DragSource(this.plan);
+
+  final PlaybackPlan plan;
+  int calls = 0;
+
+  @override
+  Future<PlaybackPlan> loadPlan(
+    String sessionId, {
+    int? startMs,
+    int? endMs,
+    List<String>? chunkIds,
+  }) async {
+    calls++;
+    return plan;
+  }
+}
+
+/// 测试用原生搓碟端口：始终报告不可用，避免真实 MethodChannel 在测试中挂起；
+/// 控制器据此走静默定位路径，仍可验证手指位移如何驱动波形位置。
+final class _FallbackScratch implements ScratchAudioPort {
+  int stops = 0;
+
+  @override
+  Future<ScratchSession> start({
+    required int gestureId,
+    required String sessionId,
+    required List<ScratchSegment> segments,
+    required int positionMs,
+    required double rate,
+  }) async =>
+      throw const ScratchException('SCRATCH_UNAVAILABLE', '测试无原生搓碟');
+
+  @override
+  Future<void> drag({
+    required int gestureId,
+    required int positionMs,
+    required int inertiaMs,
+  }) async {}
+
+  @override
+  Future<int> transition({
+    required int gestureId,
+    required double targetRate,
+    required int durationMs,
+  }) async =>
+      -1;
+
+  @override
+  Future<int> stop({int? gestureId}) async {
+    stops++;
+    return 0;
+  }
+
+  @override
+  Future<int> positionMs({required int gestureId}) async => -1;
+
+  @override
+  Future<void> dispose() async {}
+}
+
+PlaybackPlan _dragPlan(String session) => PlaybackPlanner.plan(
+  chunks: <AudioChunkRecord>[
+    AudioChunkRecord(
+      id: '$session-c0',
+      sessionId: session,
+      chunkSeq: 0,
+      state: ChunkState.sealed,
+      createdAtUtcMs: 0,
+      tempPath: '',
+      finalPath: '/data/$session-0.m4a',
+      capturedStartMs: 0,
+      capturedEndMs: 6000,
+    ),
+  ],
+  startMs: 0,
+  endMs: 6000,
+);
 
 /// 直接构造一个已激活的播放视图，只验证页面如何呈现波形与空视口提示。
 PlaybackController _playbackView({
@@ -479,6 +622,116 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
     expect(platform.commands, <String>['PAUSE', 'RESUME']);
   });
+  testWidgets('振幅和时长推进只更新局部叶子，不重建header结构', (WidgetTester tester) async {
+    await _mount(tester, controller);
+    await _start(tester);
+    final Widget mainBefore = tester.widget(find.byKey(_main));
+    final Widget shapeBefore = tester.widget(find.byKey(const Key('recording-shape-image')));
+
+    int mainBuilds = 0;
+    int shapeBuilds = 0;
+    int durationBuilds = 0;
+    debugOnRebuildDirtyWidget = (Element element, bool builtOnce) {
+      final Key? key = element.widget.key;
+      if (key == const Key('recording-main-action')) {
+        mainBuilds++;
+      } else if (key == const Key('recording-shape-image')) {
+        shapeBuilds++;
+      } else if (key == const Key('recording-duration')) {
+        durationBuilds++;
+      }
+    };
+    addTearDown(() => debugOnRebuildDirtyWidget = null);
+
+    platform.publish('RECORDING', capturedMs: 4567);
+    platform.amplitude(1, 4567);
+    await tester.pump();
+    expect(find.text('00:00:04'), findsOneWidget);
+    expect(tester.widget<AmplitudeStrip>(find.byType(AmplitudeStrip)).amplitudes, hasLength(1));
+    expect(mainBuilds, 0, reason: '高频时长/振幅变化不能重建header主按钮结构');
+    expect(shapeBuilds, 0, reason: '动作形状子树不得随高频字段重建');
+    expect(durationBuilds, greaterThan(0), reason: '时长文本应独立更新');
+    expect(identical(tester.widget(find.byKey(_main)), mainBefore), isTrue);
+    expect(identical(tester.widget(find.byKey(const Key('recording-shape-image'))), shapeBefore),
+        isTrue);
+
+    platform.amplitude(2, 5200);
+    await tester.pump();
+    expect(tester.widget<AmplitudeStrip>(find.byType(AmplitudeStrip)).amplitudes, hasLength(2));
+    expect(find.text('00:00:04'), findsOneWidget);
+    expect(mainBuilds, 0);
+    expect(shapeBuilds, 0);
+  });
+
+  testWidgets('回放位置与振幅推进不重建header和速度胶囊，speed变化才重建胶囊',
+      (WidgetTester tester) async {
+    final PlaybackController playback = _playbackView(positionMs: 0);
+    await _mount(tester, controller, playback: playback);
+    final Widget mainBefore = tester.widget(find.byKey(_main));
+    expect(find.byType(PlaybackWaveform), findsOneWidget);
+    expect(find.byKey(const Key('playback-waveform-status')), findsOneWidget);
+    expect(find.byType(PlaybackSpeedCapsule), findsOneWidget);
+
+    int mainBuilds = 0;
+    int capsuleBuilds = 0;
+    int durationBuilds = 0;
+    debugOnRebuildDirtyWidget = (Element element, bool builtOnce) {
+      final Key? key = element.widget.key;
+      if (key == const Key('recording-main-action')) {
+        mainBuilds++;
+      } else if (element.widget is PlaybackSpeedCapsule) {
+        capsuleBuilds++;
+      } else if (key == const Key('recording-duration')) {
+        durationBuilds++;
+      }
+    };
+    addTearDown(() => debugOnRebuildDirtyWidget = null);
+
+    List<AmplitudePoint> amplitudesAt(int ms) => <AmplitudePoint>[
+          AmplitudePoint(monoNs: ms.toInt(), capturedEndMs: ms, rms: 0.5, peak: 0.5),
+        ];
+    PlaybackUi view({
+      required int positionMs,
+      required double speed,
+      List<AmplitudePoint> amplitudes = const <AmplitudePoint>[],
+    }) =>
+        PlaybackUi(
+          sessionId: 's1',
+          segmentId: null,
+          phase: PlaybackPhase.ready,
+          playing: false,
+          positionMs: positionMs,
+          durationMs: 120000,
+          speed: speed,
+          amplitudes: amplitudes,
+          waveformLoading: false,
+          scratch: const ScratchConfig(),
+          scratchAvailable: false,
+        );
+
+    playback.value = view(positionMs: 16000, speed: 1, amplitudes: amplitudesAt(16000));
+    await tester.pump();
+    expect(find.text('00:00:16'), findsOneWidget);
+    expect(tester.widget<PlaybackWaveform>(find.byType(PlaybackWaveform)).positionMs, 16000);
+    expect(find.byKey(const Key('playback-waveform-status')), findsNothing);
+    expect(mainBuilds, 0, reason: '位置/振幅推进不重建header结构');
+    expect(capsuleBuilds, 0, reason: '位置推进不重建速度胶囊与定位链');
+    expect(durationBuilds, greaterThan(0), reason: '回放时长文本应独立更新');
+    expect(identical(tester.widget(find.byKey(_main)), mainBefore), isTrue);
+
+    playback.value = view(positionMs: 16000, speed: 2, amplitudes: amplitudesAt(16000));
+    await tester.pump();
+    expect(capsuleBuilds, greaterThan(0), reason: 'speed 变化才重建速度胶囊');
+    expect(mainBuilds, 0, reason: 'speed 不在header结构字段中');
+    expect(tester.widget<PlaybackSpeedCapsule>(find.byType(PlaybackSpeedCapsule)).speed, 2);
+
+    final int capsuleBeforeExit = capsuleBuilds;
+    playback.value = const PlaybackUi.idle();
+    await tester.pump();
+    expect(capsuleBuilds, greaterThan(capsuleBeforeExit), reason: '显示状态变化重建胶囊');
+    expect(find.byType(AmplitudeStrip), findsOneWidget);
+  });
+
   testWidgets('主控制只有一个带标签的按钮语义，支持真实辅助操作并反映禁用状态', (WidgetTester tester) async {
     final SemanticsHandle handle = tester.ensureSemantics();
     await _mount(tester, controller);
@@ -1039,6 +1292,85 @@ void main() {
             FloatingCapsuleMetrics.height +
             FloatingCapsuleMetrics.stackGap,
       );
+    });
+  });
+
+  group('录音暂停拖动波形进入回放', () {
+    testWidgets('同一手势跨 AmplitudeStrip→PlaybackWaveform 切换仍驱动定位',
+        (WidgetTester tester) async {
+      final _DragSource source = _DragSource(_dragPlan('session-1'));
+      final _DragEngine engine = _DragEngine();
+      final PlaybackController playback = PlaybackController(
+        engine: engine,
+        source: source,
+        scratch: _FallbackScratch(),
+      );
+      await _mount(tester, controller, playback: playback);
+      await _start(tester);
+      platform.publish('RECORDING', capturedMs: 3000);
+      platform.amplitude(1, 3000);
+      await tester.pump();
+      await tester.tap(find.byKey(_main));
+      await tester.pumpAndSettle();
+      expect(controller.state.state, SessionState.paused);
+      expect(find.byType(AmplitudeStrip), findsOneWidget);
+      expect(playback.value.active, isFalse);
+
+      final int commandsBefore = platform.commands.length;
+      final Rect strip = tester.getRect(find.byType(AmplitudeStrip));
+      final TestGesture gesture =
+          await tester.startGesture(strip.centerRight - const Offset(12, 0));
+      await tester.pump();
+      // 右移：时间轴后退。首段位移发生在切换前的加载期，需被保存并重放。
+      await gesture.moveBy(const Offset(40, 0));
+      await tester.pumpAndSettle();
+      expect(playback.value.active, isTrue, reason: '暂停态拖动应自动起手回放');
+      expect(find.byType(PlaybackWaveform), findsOneWidget);
+      expect(find.byType(AmplitudeStrip), findsNothing);
+      expect(playback.value.phase, PlaybackPhase.scratching);
+      final int afterFirst = playback.value.positionMs;
+      expect(afterFirst, lessThan(3000), reason: '右移 = 时间轴后退');
+
+      // 切换后继续同一手势：反向左移必须继续推进同一读头（识别器未被拆掉）。
+      await gesture.moveBy(const Offset(-80, 0));
+      await tester.pump();
+      final int afterSecond = playback.value.positionMs;
+      expect(afterSecond, greaterThan(afterFirst),
+          reason: '同一 pointer stream 在切换后继续生效');
+
+      await gesture.up();
+      await tester.pumpAndSettle();
+      expect(playback.value.active, isTrue);
+      expect(playback.value.phase, PlaybackPhase.paused);
+      expect(source.calls, 1, reason: '整个手势只起手一次回放');
+      expect(platform.commands.length, commandsBefore,
+          reason: '拖动波形不发送录音命令');
+      expect(platform.starts, 1);
+    });
+
+    testWidgets('录制中拖动波形既不进入回放也不结束录音',
+        (WidgetTester tester) async {
+      final _DragSource source = _DragSource(_dragPlan('session-1'));
+      final PlaybackController playback = PlaybackController(
+        engine: _DragEngine(),
+        source: source,
+        scratch: _FallbackScratch(),
+      );
+      await _mount(tester, controller, playback: playback);
+      await _start(tester);
+      expect(controller.state.state, SessionState.recording);
+      final Rect strip = tester.getRect(find.byType(AmplitudeStrip));
+      final TestGesture gesture =
+          await tester.startGesture(strip.centerRight - const Offset(12, 0));
+      await gesture.moveBy(const Offset(-120, 0));
+      await tester.pumpAndSettle();
+      await gesture.up();
+      await tester.pumpAndSettle();
+      expect(playback.value.active, isFalse);
+      expect(find.byType(AmplitudeStrip), findsOneWidget);
+      expect(platform.commands, isEmpty);
+      expect(controller.state.state, SessionState.recording);
+      expect(source.calls, 0);
     });
   });
 

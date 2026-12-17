@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 
-import 'package:flutter/foundation.dart' show ValueListenable, ValueNotifier;
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/gestures.dart' show DragStartBehavior;
 import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart';
@@ -10,6 +10,7 @@ import 'package:flutter/semantics.dart' show CustomSemanticsAction;
 import '../../app/app_contract.dart';
 import '../../domain/models.dart';
 import '../../playback/playback_controller.dart';
+import '../diagnostics/debug_log.dart';
 import '../floating_capsule_metrics.dart';
 import '../motion/echo_motion.dart';
 import '../motion/echo_press.dart';
@@ -23,14 +24,10 @@ import 'recording_admin.dart';
 import 'recording_action_shape.dart';
 import 'session_list.dart';
 
-/// 读屏自定义动作标签；与左滑共用同一结束业务命令，不做第二套逻辑。
-const CustomSemanticsAction _endAndSaveAction =
-    CustomSemanticsAction(label: '结束并保存');
+/// 读屏自定义动作标签；与左滑共用同一结束业务命令。
+const CustomSemanticsAction _endAndSaveAction = CustomSemanticsAction(label: '结束并保存');
 
 /// 录音壳：顶部唯一开始/暂停/继续与左滑结束，中部阅读页、列表页和设置页保活。
-///
-/// 页面只持有 [EchoAppController]；数据库、录音控制器、处理器与阅读控制器由
-/// `EchoFoldApp` 生命周期持有，重建页面或切页不会重连、暂停或重新排队。
 class RecordingPage extends StatefulWidget {
   const RecordingPage({super.key, required this.app});
 
@@ -64,37 +61,37 @@ class _RecordingPageState extends State<RecordingPage>
   final Set<int> _visiblePages = <int>{1};
   String? _shownNotice;
 
-  /// 阅读区选段（常用）胶囊是否可见；由阅读组件帧末真实可见性回调驱动，
-  /// 播放倍速胶囊据此上移或落回同一底线。
+  /// 稳定父级识别器的位移换算；与回放波形共用同一 px/ms 与方向逻辑。
+  final WaveformDragTracker _waveformDrag = WaveformDragTracker();
+
+  /// 每次按下自增；异步续体、监听回调只服务同一 id，旧手势迟到结果直接丢弃。
+  int _waveformGestureSeq = 0;
+  bool _waveformGestureActive = false;
+  bool _waveformGestureEnded = false;
+  bool _waveformGestureScratchStarted = false;
+  bool _waveformGestureScratchStarting = false;
+  bool _waveformGestureOwnsPlayback = false;
+  String? _waveformGestureSessionId;
+  int _waveformPendingDeltaMs = 0;
+
+  /// 当前监听的录音高频视图与播放控制器；换 app 时重绑，避免旧监听残留。
+  ValueListenable<RecordingUiState>? _observedRecording;
+  PlaybackController? _observedPlayback;
+
+  /// 阅读区选段（常用）胶囊是否可见；由阅读组件帧末真实可见性回调驱动。
   bool _commonCapsuleVisible = false;
-  late final ValueNotifier<RecordingUiState> _fallbackRecording;
-  AppSettings? _fallbackSettings;
 
   EchoAppController get _app => widget.app;
-
-  RecordingAdmin? get _admin => _app is RecordingAdmin ? _app as RecordingAdmin : null;
-
-  /// 播放回调只在播放模式（已装配控制器）下触发；缺失即编程错误。
-  PlaybackController get _playbackNow =>
-      _admin?.playback ?? (throw StateError('播放控制器未装配'));
-
-  /// 设置与性能叠图共用同一实例；生产由组装层持有，缺少时退回内存默认值。
-  AppSettings get _appSettings =>
-      _admin?.appSettings ?? (_fallbackSettings ??= AppSettings(null));
+  RecordingAdmin get _admin => _app as RecordingAdmin;
+  AppSettings get _appSettings => _admin.appSettings;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _fallbackRecording = ValueNotifier<RecordingUiState>(_app.recording);
     _app.addListener(_changed);
-    unawaited(_initialize());
-  }
-
-  Future<void> _initialize() async {
-    final RecordingAdmin? admin = _admin;
-    if (admin == null) return;
-    await admin.initialize();
+    _bindLiveSources();
+    unawaited(_admin.initialize());
   }
 
   @override
@@ -103,9 +100,10 @@ class _RecordingPageState extends State<RecordingPage>
     if (oldWidget.app != widget.app) {
       oldWidget.app.removeListener(_changed);
       widget.app.addListener(_changed);
-      _fallbackRecording.value = widget.app.recording;
       _shownNotice = null;
-      unawaited(_initialize());
+      _resetWaveformGesture();
+      _bindLiveSources();
+      unawaited(_admin.initialize());
     }
   }
 
@@ -126,26 +124,18 @@ class _RecordingPageState extends State<RecordingPage>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
-      final RecordingAdmin? admin = _admin;
-      if (admin != null) {
-        unawaited(admin.initialize());
-        unawaited(admin.refreshModel());
-      }
+      unawaited(_admin.initialize());
+      unawaited(_admin.refreshModel());
     }
   }
 
   void _changed() {
-    final RecordingAdmin? admin = _admin;
-    if (admin?.notice == null) _shownNotice = null;
-    // 非 Admin 控制器没有细粒度录音流，仍用全局监听兜底；Admin 的高频
-    // elapsed/amplitudes 只走 recordingLive，不会到这里。
-    _fallbackRecording.value = _app.recording;
+    if (_admin.notice == null) _shownNotice = null;
     if (mounted) setState(() {});
   }
 
-  /// 录音页头部唯一数据源：优先 [RecordingAdmin.recordingLive]，其余控制器兜底。
-  ValueListenable<RecordingUiState> get _recordingSource =>
-      _admin?.recordingLive ?? _fallbackRecording;
+  /// 录音页头部唯一数据源：录音页只服务带高频视图的 [RecordingAdmin]。
+  ValueListenable<RecordingUiState> get _recordingSource => _admin.recordingLive;
 
   void _rebuildSlide() {
     if (mounted) setState(() => _dragOffset = math.max(0, _slide.value));
@@ -155,8 +145,222 @@ class _RecordingPageState extends State<RecordingPage>
     if (mounted) setState(() {});
   }
 
-  /// 展示区退出进度：0 完全可见，1 完全隐藏；由拖动与提交动画共同归一化。
-  double get _exitProgress => _exitFade.value;
+  // ---- 波形水平拖动：录音暂停进入回放 / 已有回放搓碟共用同一手势 ----
+
+  /// 重新绑定录音高频视图与播放控制器监听；同一实例不重复挂。
+  void _bindLiveSources() {
+    final ValueListenable<RecordingUiState> source = _recordingSource;
+    if (!identical(source, _observedRecording)) {
+      _observedRecording?.removeListener(_onRecordingLiveChanged);
+      _observedRecording = source;
+      source.addListener(_onRecordingLiveChanged);
+    }
+    final PlaybackController? playback = _admin.playback;
+    if (!identical(playback, _observedPlayback)) {
+      _observedPlayback?.removeListener(_onPlaybackChanged);
+      _observedPlayback = playback;
+      playback?.addListener(_onPlaybackChanged);
+    }
+  }
+
+  /// 允许从波形起手进入回放的录音态：暂停与存储不足暂停都还有已封存音频。
+  static bool _isPausedScrubState(RecordingUiState state) =>
+      state.state == SessionState.paused || state.state == SessionState.lowStoragePaused;
+
+  void _onWaveformDragStart(DragStartDetails details) {
+    _waveformDrag.start(details.localPosition.dx);
+    _resetWaveformGesture();
+    final int id = _waveformGestureSeq;
+    _waveformGestureActive = true;
+
+    final PlaybackController? playback = _admin.playback;
+    if (playback == null) {
+      _waveformGestureActive = false;
+      return;
+    }
+    if (playback.value.active) {
+      // 已有回放：同一手势直接搓碟，不改会话。
+      _waveformGestureSessionId = playback.value.sessionId;
+      unawaited(_ensureWaveformScratch(playback, id));
+      return;
+    }
+    final RecordingUiState state = _recordingSource.value;
+    final String? sessionId = state.sessionId;
+    if (!_isPausedScrubState(state) || sessionId == null) {
+      // 录制中、保存中或空闲：不抢手势，也不改任何播放状态。
+      _waveformGestureActive = false;
+      return;
+    }
+    // 录音暂停且已有已封存会话：从现有原始采音绝对终点进入回放，不自动播放。
+    _waveformGestureSessionId = sessionId;
+    _waveformGestureOwnsPlayback = true;
+    DebugLog.instance.write(
+      DebugLogCategory.recording,
+      DebugLogLevel.debug,
+      '暂停态拖动波形进入回放',
+    );
+    unawaited(_startWaveformPlayback(playback, id, sessionId, state.elapsedMs));
+  }
+
+  void _onWaveformDragUpdate(DragUpdateDetails details, double width) {
+    if (!_waveformGestureActive) return;
+    final int delta = _waveformDrag.update(details.localPosition.dx, width);
+    if (delta == 0) return;
+    final PlaybackController? playback = _admin.playback;
+    if (playback == null) {
+      _invalidateWaveformGesture();
+      return;
+    }
+    final PlaybackUi ui = playback.value;
+    if (_waveformGestureSessionId != null &&
+        ui.sessionId != null &&
+        ui.sessionId != _waveformGestureSessionId) {
+      // 会话被切换：旧手势失效，不把位移写进新会话。
+      _invalidateWaveformGesture();
+      return;
+    }
+    if (!_waveformGestureScratchStarted) {
+      // 加载/开轨中先累计，待 beginScratch 就绪后一次性重放，避免首段位移丢失。
+      _waveformPendingDeltaMs += delta;
+      return;
+    }
+    playback.updateScratchDisplacement(delta);
+  }
+
+  void _endWaveformPointer() {
+    if (!_waveformGestureActive) return;
+    _waveformGestureActive = false;
+    _waveformGestureEnded = true;
+    final PlaybackController? playback = _admin.playback;
+    if (playback == null) {
+      _resetWaveformGesture();
+      return;
+    }
+    if (_waveformGestureScratchStarted) {
+      unawaited(_finishWaveformGesture(playback, _waveformGestureSeq));
+    }
+    // 未开轨时不在这里结束：startSession/beginScratch 的异步续体会在就绪后补发，
+    // 保证快速松手也把落点写入控制器。
+  }
+
+  /// 录音暂停起手后：等控制器真正 ready 再开搓碟，期间累计的位移一次重放。
+  Future<void> _startWaveformPlayback(
+    PlaybackController playback,
+    int id,
+    String sessionId,
+    int startMs,
+  ) async {
+    try {
+      await playback.startSession(sessionId, startMs: startMs, autoPlay: false);
+    } catch (_) {
+      // 控制器已在 value 暴露失败；本次手势结束即可，不重复弹错。
+    }
+    if (!mounted || _waveformGestureSeq != id) return;
+    // 加载期间若录音已恢复/切会话，回滚刚拉起的回放，绝不留后台播放。
+    final RecordingUiState now = _recordingSource.value;
+    if (!_isPausedScrubState(now) || now.sessionId != sessionId) {
+      _invalidateWaveformGesture(exitPlayback: true);
+      return;
+    }
+    if (!playback.value.active || playback.value.phase == PlaybackPhase.failed) {
+      _resetWaveformGesture();
+      return;
+    }
+    await _ensureWaveformScratch(playback, id);
+  }
+
+  /// 确保进入搓碟：未 ready 时先不动，由播放监听在就绪后重试。
+  Future<void> _ensureWaveformScratch(PlaybackController playback, int id) async {
+    if (_waveformGestureScratchStarted || _waveformGestureScratchStarting) return;
+    if (_waveformGestureSeq != id) return;
+    final PlaybackUi ui = playback.value;
+    if (!ui.active || !ui.canPlay) return;
+    _waveformGestureScratchStarting = true;
+    try {
+      await playback.beginScratch();
+    } finally {
+      _waveformGestureScratchStarting = false;
+    }
+    if (!mounted || _waveformGestureSeq != id) return;
+    if (playback.value.phase != PlaybackPhase.scratching) return;
+    _waveformGestureScratchStarted = true;
+    final int pending = _waveformPendingDeltaMs;
+    _waveformPendingDeltaMs = 0;
+    if (pending != 0) playback.updateScratchDisplacement(pending);
+    if (_waveformGestureEnded) {
+      unawaited(_finishWaveformGesture(playback, id));
+    }
+  }
+
+  Future<void> _finishWaveformGesture(PlaybackController playback, int id) async {
+    if (_waveformGestureSeq != id) return; // 已被新手势接管
+    _clearWaveformGesture();
+    await playback.endScratch();
+    // endScratch 已把回放停在手指落点；保持回放视图（录音仍暂停），不自动播放。
+  }
+
+  void _onRecordingLiveChanged() {
+    if (!_waveformGestureActive && !_waveformGestureEnded) return;
+    final RecordingUiState state = _observedRecording?.value ?? _recordingSource.value;
+    final bool sameSession = state.sessionId == _waveformGestureSessionId;
+    if (!_isPausedScrubState(state) || !sameSession) {
+      // 恢复录制/切会话/会话清除：旧拖动失效；由本手势拉起的回放一并退出。
+      _invalidateWaveformGesture(exitPlayback: _waveformGestureOwnsPlayback);
+    }
+  }
+
+  void _onPlaybackChanged() {
+    if (!_waveformGestureActive && !_waveformGestureEnded) return;
+    final PlaybackController? playback = _admin.playback;
+    if (playback == null) return;
+    final PlaybackUi ui = playback.value;
+    if (_waveformGestureSessionId != null &&
+        ui.sessionId != null &&
+        ui.sessionId != _waveformGestureSessionId) {
+      _invalidateWaveformGesture();
+      return;
+    }
+    if (!_waveformGestureOwnsPlayback && !ui.active) {
+      // 原本已在回放却被退出：旧手势失效。
+      _invalidateWaveformGesture();
+      return;
+    }
+    if (!_waveformGestureScratchStarted &&
+        !_waveformGestureScratchStarting &&
+        ui.active &&
+        ui.canPlay) {
+      // 加载完成：补一次开轨；快速松手时由续体在就绪后补发落点。
+      unawaited(_ensureWaveformScratch(playback, _waveformGestureSeq));
+    }
+  }
+
+  void _invalidateWaveformGesture({bool exitPlayback = false}) {
+    final PlaybackController? playback = _admin.playback;
+    final bool scratchStarted = _waveformGestureScratchStarted;
+    final bool owns = _waveformGestureOwnsPlayback;
+    _resetWaveformGesture();
+    if (playback == null) return;
+    if (exitPlayback && owns) {
+      unawaited(playback.exit());
+    } else if (scratchStarted) {
+      unawaited(playback.endScratch());
+    }
+  }
+
+  void _clearWaveformGesture() {
+    _waveformGestureActive = false;
+    _waveformGestureEnded = false;
+    _waveformGestureScratchStarted = false;
+    _waveformGestureScratchStarting = false;
+    _waveformGestureOwnsPlayback = false;
+    _waveformGestureSessionId = null;
+    _waveformPendingDeltaMs = 0;
+  }
+
+  void _resetWaveformGesture() {
+    _waveformGestureSeq++;
+    _clearWaveformGesture();
+  }
 
   /// 让退出遮罩平滑推进；减少动态效果时直接落位。
   Future<void> _animateExitTo(double target, EchoMotion motion) async {
@@ -166,9 +370,7 @@ class _RecordingPageState extends State<RecordingPage>
       return;
     }
     try {
-      await _exitFade
-          .animateTo(target, duration: motion.base, curve: motion.fadeCurve)
-          .orCancel;
+      await _exitFade.animateTo(target, duration: motion.base, curve: motion.fadeCurve).orCancel;
     } on TickerCanceled {
       // 页面已释放或手势重新接管；保留当前呈现值，不强制归零。
     }
@@ -182,9 +384,6 @@ class _RecordingPageState extends State<RecordingPage>
   }
 
   /// 左滑达标：先把剩余退出遮罩播完（期间保留当前视图），再提交录音保存。
-  ///
-  /// 保存事务可能很快清空内容，因此不能与遮罩并行；减少动态效果时直接落位。
-  /// 保存失败时从全隐位置完整恢复展示区；成功时内容已清空，遮罩直接复位。
   Future<void> _beginExit() async {
     if (_exiting || !mounted) return;
     setState(() => _exiting = true);
@@ -200,8 +399,8 @@ class _RecordingPageState extends State<RecordingPage>
       return;
     }
     final RecordingUiState state = _app.recording;
-    final bool failed = state.state != SessionState.idle ||
-        (_admin?.recoveryRequired ?? false);
+    final bool failed =
+        state.state != SessionState.idle || _admin.recoveryRequired;
     if (failed) {
       await _animateExitTo(0, motion);
       if (mounted) setState(() => _exiting = false);
@@ -218,17 +417,16 @@ class _RecordingPageState extends State<RecordingPage>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _invalidateWaveformGesture(exitPlayback: _waveformGestureOwnsPlayback);
+    _observedRecording?.removeListener(_onRecordingLiveChanged);
+    _observedPlayback?.removeListener(_onPlaybackChanged);
     _app.removeListener(_changed);
-    _fallbackRecording.dispose();
     _slide.dispose();
     _exitFade.dispose();
-    _fallbackSettings?.dispose();
     super.dispose();
   }
 
   bool get _recordPageActive => _destination == 1 && _visiblePages.contains(1);
-
-  bool get _listPageActive => _destination == 0 && _visiblePages.contains(0);
 
   /// 唯一的 Tab 切换入口：底栏点击与列表显式打开会话共用，保持动画/保活语义。
   void _selectDestination(int value) {
@@ -241,8 +439,6 @@ class _RecordingPageState extends State<RecordingPage>
   }
 
   /// 列表用户点开某条会话后，只在控制器确实接受该 ID 时切到阅读页。
-  ///
-  /// 控制器后台自动选中（录音开始/标题刷新）不会调用这里，因此不会自行导航。
   void _openSessionFromList(String sessionId) {
     if (!mounted || _app.selectedSessionId != sessionId) return;
     if (_destination == 1) return;
@@ -250,9 +446,9 @@ class _RecordingPageState extends State<RecordingPage>
   }
 
   Future<void> _start() async {
-    final RecordingAdmin? admin = _admin;
-    if (_confirming || (admin != null && !admin.canStartRecording)) return;
-    if (admin == null || admin.modelReady) {
+    final RecordingAdmin admin = _admin;
+    if (_confirming || !admin.canStartRecording) return;
+    if (admin.modelReady) {
       await _app.toggleRecording();
       return;
     }
@@ -287,12 +483,9 @@ class _RecordingPageState extends State<RecordingPage>
   }
 
   Future<void> _mainAction() async {
-    final RecordingAdmin? admin = _admin;
-    final bool canStart = admin?.canStartRecording ?? _app.recording.canStart;
-    if (canStart) return _start();
-    final bool canPause = admin?.canPauseRecording ?? _app.recording.canPause;
-    final bool canResume = admin?.canResumeRecording ?? _app.recording.canResume;
-    if (canPause || canResume) await _app.toggleRecording();
+    final RecordingAdmin admin = _admin;
+    if (admin.canStartRecording) return _start();
+    if (admin.canPauseRecording || admin.canResumeRecording) await _app.toggleRecording();
   }
 
   void _animateBack(double velocity) {
@@ -321,8 +514,7 @@ class _RecordingPageState extends State<RecordingPage>
     _gestureTravel = _dragStart - details.globalPosition.dx;
     _slide.value = (_dragOrigin + _gestureTravel).clamp(0, _trackWidth);
     // 展示区退出进度与手指位移同归一化，越过阈值提交时继续推进到底。
-    _exitFade.value =
-        _trackWidth <= 0 ? 0 : (_slide.value / _trackWidth).clamp(0.0, 1.0);
+    _exitFade.value = _trackWidth <= 0 ? 0 : (_slide.value / _trackWidth).clamp(0.0, 1.0);
   }
 
   void _dragEnd(DragEndDetails details, bool canStop) {
@@ -339,34 +531,16 @@ class _RecordingPageState extends State<RecordingPage>
 
   String _statusLabel(SessionState state) => switch (state) {
         SessionState.idle => '准备录音',
-        SessionState.recording =>
-          (_admin?.onlyRecording ?? false) ? '正在录音' : '正在录音与转写',
+        SessionState.recording => _admin.onlyRecording ? '正在录音' : '正在录音与转写',
         SessionState.paused => '已暂停',
         SessionState.stopping => '正在保存',
         SessionState.lowStoragePaused => '存储不足，录音已暂停',
         SessionState.failed => '录音未能保存',
       };
 
-  String _duration(int milliseconds) {
-    final int seconds = milliseconds ~/ 1000;
-    final String hours = (seconds ~/ 3600).toString().padLeft(2, '0');
-    final String minutes = (seconds ~/ 60 % 60).toString().padLeft(2, '0');
-    final String remainder = (seconds % 60).toString().padLeft(2, '0');
-    return '$hours:$minutes:$remainder';
-  }
-
-  /// 底部悬浮倍速胶囊：只列真实档位，不占位；播放模式外不显示。
-  Widget _playbackSpeedCapsule(PlaybackController playback, double speed) {
-    return PlaybackSpeedCapsule(
-      speed: speed,
-      onSpeedSelected: (double value) => unawaited(playback.setSpeed(value)),
-      onExit: () => unawaited(playback.exit()),
-    );
-  }
-
   /// 从转写胶囊“播放”：从该段真实音频区间进入独立播放模式。
   Future<void> _playTranscriptSegment(SegmentView segment) async {
-    final PlaybackController? playback = _admin?.playback;
+    final PlaybackController? playback = _admin.playback;
     final String? sessionId = _app.selectedSessionId;
     if (playback == null || sessionId == null) return;
     final SessionState state = _app.recording.state;
@@ -391,7 +565,7 @@ class _RecordingPageState extends State<RecordingPage>
 
   /// 转写区挂载点：播放模式把绝对采音毫秒位置透传给阅读组件。
   Widget _buildTranscriptSurface() {
-    final PlaybackController? playback = _admin?.playback;
+    final PlaybackController? playback = _admin.playback;
     Widget build({int? positionMs}) => KeyedSubtree(
           key: const PageStorageKey<String>('recording-transcript-scroll'),
           child: TranscriptReader(
@@ -401,8 +575,7 @@ class _RecordingPageState extends State<RecordingPage>
             onCapsuleVisibilityChanged: _onCommonCapsuleVisibilityChanged,
             onPlaySegment: playback == null
                 ? null
-                : (SegmentView segment) =>
-                    unawaited(_playTranscriptSegment(segment)),
+                : (SegmentView segment) => unawaited(_playTranscriptSegment(segment)),
           ),
         );
     if (playback == null) return build();
@@ -433,7 +606,7 @@ class _RecordingPageState extends State<RecordingPage>
   }
 
   Widget _errorPanel(RecordingUiState state) {
-    final RecordingAdmin? admin = _admin;
+    final RecordingAdmin admin = _admin;
     final ColorScheme colors = Theme.of(context).colorScheme;
     final EchoMotion motion = EchoMotion.of(context);
     final AppFailure? failure = state.failure;
@@ -454,18 +627,20 @@ class _RecordingPageState extends State<RecordingPage>
                 if (state.storageWarning case final String warning)
                   Text(warning, style: TextStyle(color: colors.onErrorContainer)),
                 if (failure != null)
-                  Text(failure.message,
-                      key: const Key('recording-error'),
-                      style: TextStyle(color: colors.onErrorContainer)),
-                if (admin?.permanentlyDenied ?? false)
+                  Text(
+                    failure.message,
+                    key: const Key('recording-error'),
+                    style: TextStyle(color: colors.onErrorContainer),
+                  ),
+                if (admin.permanentlyDenied)
                   EchoPress(
                     child: TextButton.icon(
-                      onPressed: (admin?.modelBusy ?? false) ? null : admin!.openPermissionSettings,
+                      onPressed: admin.modelBusy ? null : admin.openPermissionSettings,
                       icon: const Icon(Icons.settings),
                       label: const Text('打开系统设置'),
                     ),
                   ),
-                if (admin != null && !admin.connected)
+                if (!admin.connected)
                   EchoPress(
                     child: TextButton.icon(
                       onPressed: admin.modelBusy ? null : () => unawaited(admin.initialize()),
@@ -486,10 +661,10 @@ class _RecordingPageState extends State<RecordingPage>
   }
 
   Widget _sessionActions(RecordingUiState state) {
-    final RecordingAdmin? admin = _admin;
+    final RecordingAdmin admin = _admin;
+    final bool recovery = admin.recoveryRequired;
     final bool failedToSave = state.state == SessionState.failed && state.sessionId != null;
-    final bool recovery = admin?.recoveryRequired ?? false;
-    final bool canStop = admin?.canStopRecording ?? state.canStop;
+    final bool canStop = admin.canStopRecording;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
@@ -511,146 +686,80 @@ class _RecordingPageState extends State<RecordingPage>
   }
 
   bool _hasSessionActions(RecordingUiState state) {
-    final RecordingAdmin? admin = _admin;
-    final bool failedToSave = state.state == SessionState.failed && state.sessionId != null;
-    final bool recovery = admin?.recoveryRequired ?? false;
-    return failedToSave ||
-        recovery ||
+    return (state.state == SessionState.failed && state.sessionId != null) ||
+        _admin.recoveryRequired ||
         state.failure != null ||
         state.storageWarning != null;
   }
 
-  Widget _readingPage({required Key key, required List<Widget> children}) =>
-      EchoPress(
-        scale: 0.996,
-        borderRadius: BorderRadius.circular(24),
-        child: SingleChildScrollView(
-          key: key,
-          padding: const EdgeInsets.fromLTRB(24, 24, 24, 32),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: children,
-          ),
-        ),
-      );
+  Widget _listPage() =>
+      SessionListPanel(app: _app, admin: _admin, onOpenSession: _openSessionFromList);
 
-  Widget _listPage() {
-    final RecordingAdmin? admin = _admin;
-    final TextTheme text = Theme.of(context).textTheme;
-    if (admin == null) {
-      return _readingPage(
-        key: const PageStorageKey<String>('recording-list-scroll'),
-        children: <Widget>[
-          Text('会话目录尚不可用。', style: text.bodyLarge),
-        ],
-      );
-    }
-    // 列表标题、说明与「当前会话」摘要由列表自身负责，壳层不再重复状态/时间。
-    return SessionListPanel(
-      app: _app,
-      admin: admin,
-      active: _listPageActive,
-      onOpenSession: _openSessionFromList,
-    );
-  }
-
-  Widget _settingsPage() =>
-      SettingsSurface(app: _app, admin: _admin, settings: _appSettings);
+  Widget _settingsPage() => SettingsSurface(app: _app, admin: _admin, settings: _appSettings);
 
   void _maybeShowNotice() {
-    final RecordingAdmin? admin = _admin;
-    final String? notice = admin?.notice;
+    final RecordingAdmin admin = _admin;
+    final String? notice = admin.notice;
     if (notice == null || notice == _shownNotice) return;
     _shownNotice = notice;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(notice)));
-      unawaited(admin?.clearNotice());
+      unawaited(admin.clearNotice());
     });
   }
 
-  @override
-  Widget build(BuildContext context) {
-    _maybeShowNotice();
-    final ColorScheme colors = Theme.of(context).colorScheme;
-    final EchoMotion motion = EchoMotion.of(context);
-
-    final Widget reading = TranscriptExitMask(
-      progress: _exitProgress,
-      child: _buildTranscriptSurface(),
-    );
-
-    final List<Widget> pages = <Widget>[
-      _listPage(),
-      reading,
-      _settingsPage(),
-    ];
-
-    return Scaffold(
-      body: SafeArea(
-        child: Column(
+  Widget _buildHeader(ColorScheme colors, EchoMotion motion) {
+    final RecordingAdmin admin = _admin;
+    final PlaybackController? playbackController = admin.playback;
+    return _HeaderStructureBuilder(
+      recording: _recordingSource,
+      playback: playbackController,
+      builder: (BuildContext context, RecordingUiState state, PlaybackUi playback) {
+        final bool playbackMode = playback.active;
+        final bool canStart = admin.canStartRecording;
+        final bool canPause = admin.canPauseRecording;
+        final bool canResume = admin.canResumeRecording;
+        final bool canStop = admin.canStopRecording;
+        final bool busy = admin.modelBusy;
+        final bool canMain = !_exiting &&
+            (playbackMode
+                ? (!playback.busy && playback.canPlay)
+                : (!_confirming && (canStart || canPause || canResume)));
+        // 只有正常录音允许结束时才暴露可执行的自定义语义动作；失败重试保存仍走可见按钮。
+        final bool canEnd = !_exiting && !playbackMode && canStop && state.canStop;
+        final TextTheme text = Theme.of(context).textTheme;
+        final double phase = playbackMode
+            ? (playback.playing ? 1 : 2)
+            : switch (state.state) {
+                SessionState.recording => 1,
+                SessionState.paused => 2,
+                _ => 0,
+              };
+        final String startLabel = admin.modelReady ? '开始录音与转写' : '开始仅录音';
+        final String actionLabel = _exiting
+            ? '正在保存'
+            : playbackMode
+                ? (playback.playing ? '暂停回放' : '继续回放')
+                : switch (state.state) {
+                    SessionState.recording => '暂停录音；向左拖动结束并保存',
+                    SessionState.paused => '继续录音；向左拖动结束并保存',
+                    _ => startLabel,
+                  };
+        final String hint = playbackMode
+            ? (playback.failure?.message ?? '')
+            : canStop
+                ? ''
+                : switch (state.state) {
+                    SessionState.idle => '点击按钮$startLabel',
+                    _ => busy ? '正在确认录音状态…' : '请先处理上方提示',
+                  };
+        final VoidCallback? mainTap = playbackMode
+            ? (canMain ? () => unawaited(playbackController!.togglePlayPause()) : null)
+            : (canMain ? _mainAction : null);
+        return Column(
+          mainAxisSize: MainAxisSize.min,
           children: <Widget>[
-            if (_destination == 1)
-              ListenableBuilder(
-                listenable: Listenable.merge(<Listenable>[
-                  _recordingSource,
-                  if (_admin?.playback != null) _admin!.playback!,
-                ]),
-                builder: (BuildContext context, Widget? _) {
-                  final RecordingUiState state = _recordingSource.value;
-                  final RecordingAdmin? admin = _admin;
-                  final PlaybackController? playbackController = admin?.playback;
-                  final PlaybackUi playback =
-                      playbackController?.value ?? const PlaybackUi.idle();
-                  final bool playbackMode = playback.active;
-                  final bool canStart = admin?.canStartRecording ?? state.canStart;
-                  final bool canPause = admin?.canPauseRecording ?? state.canPause;
-                  final bool canResume = admin?.canResumeRecording ?? state.canResume;
-                  final bool canStop = admin?.canStopRecording ?? state.canStop;
-                  final bool busy = admin?.modelBusy ?? state.isDispatching;
-                  final bool canMain = !_exiting &&
-                      (playbackMode
-                          ? (!playback.busy && playback.canPlay)
-                          : (!_confirming && (canStart || canPause || canResume)));
-                  // 只有正常录音（录制/暂停/存储不足暂停）允许结束时才暴露
-                  // 真实可执行的自定义语义动作；失败重试保存仍走可见按钮。
-                  final bool canEnd = !_exiting && !playbackMode && canStop && state.canStop;
-                  final TextTheme text = Theme.of(context).textTheme;
-                  final double phase = playbackMode
-                      ? (playback.playing ? 1 : 2)
-                      : state.state == SessionState.recording
-                          ? 1
-                          : state.state == SessionState.paused
-                              ? 2
-                              : 0;
-                  final bool modelReady = admin?.modelReady ?? false;
-                  final String startLabel = modelReady ? '开始录音与转写' : '开始仅录音';
-                  final String actionLabel = _exiting
-                      ? '正在保存'
-                      : playbackMode
-                          ? (playback.playing ? '暂停回放' : '继续回放')
-                          : state.state == SessionState.recording
-                              ? '暂停录音；向左拖动结束并保存'
-                              : state.state == SessionState.paused
-                                  ? '继续录音；向左拖动结束并保存'
-                                  : startLabel;
-                  final String hint = playbackMode
-                      ? (playback.failure?.message ?? '')
-                      : canStop
-                          ? ''
-                          : state.state == SessionState.idle
-                              ? '点击按钮$startLabel'
-                              : busy
-                                  ? '正在确认录音状态…'
-                                  : '请先处理上方提示';
-                  final VoidCallback? mainTap = playbackMode
-                      ? (canMain
-                          ? () => unawaited(playbackController!.togglePlayPause())
-                          : null)
-                      : (canMain ? _mainAction : null);
-                  return Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: <Widget>[
             Padding(
               padding: const EdgeInsets.fromLTRB(24, 16, 24, 0),
               child: Material(
@@ -662,6 +771,7 @@ class _RecordingPageState extends State<RecordingPage>
                   child: LayoutBuilder(builder: (BuildContext context, BoxConstraints box) {
                     const double buttonSize = 64;
                     _trackWidth = math.max(0, box.maxWidth - buttonSize);
+                    final double waveformWidth = math.max(0, box.maxWidth - buttonSize - 20);
                     return SizedBox(
                       height: buttonSize,
                       child: Stack(
@@ -670,66 +780,21 @@ class _RecordingPageState extends State<RecordingPage>
                           Positioned(
                             left: 8,
                             right: buttonSize + 12,
-                            child: playbackMode
-                                ? Stack(
-                                    fit: StackFit.passthrough,
-                                    children: <Widget>[
-                                      PlaybackWaveform(
-                                        key: ValueKey<String>(
-                                            'playback-waveform-${playback.sessionId}'),
-                                        amplitudes: playback.amplitudes,
-                                        positionMs: playback.positionMs,
-                                        durationMs: playback.durationMs,
-                                        active: playback.active,
-                                        playing: playback.playing,
-                                        height: 48,
-                                        scratchEnabled: playback.scratchAvailable,
-                                        onScratchStart: () =>
-                                            unawaited(_playbackNow.beginScratch()),
-                                        onScratchRate: _playbackNow.updateScratchRate,
-                                        onScratchDeltaMs:
-                                            _playbackNow.updateScratchDisplacement,
-                                        onScratchEnd: () =>
-                                            unawaited(_playbackNow.endScratch()),
-                                      ),
-                                      // 只有当前视口没有任何真实包络时才提示；缓存里
-                                      // 远处旧点或相邻块成功都不算“有波形”。绝不拿
-                                      // 录音实时振幅冒充历史波形，也不阻塞播放。
-                                      if (!playback.hasWaveformNear(
-                                        playback.positionMs,
-                                        PlaybackWaveform.defaultWindowMs ~/ 2 +
-                                            200,
-                                      ))
-                                        Positioned.fill(
-                                          child: IgnorePointer(
-                                            child: Center(
-                                              child: Text(
-                                                playback.waveformMessage ??
-                                                    (playback.waveformLoading
-                                                        ? '正在加载波形…'
-                                                        : '此处暂无波形'),
-                                                key: const Key(
-                                                    'playback-waveform-status'),
-                                                maxLines: 1,
-                                                overflow: TextOverflow.ellipsis,
-                                                style: text.bodySmall?.copyWith(
-                                                    color:
-                                                        colors.onSurfaceVariant),
-                                              ),
-                                            ),
-                                          ),
-                                        ),
-                                    ],
-                                  )
-                                : EchoPress(
-                                    scale: 0.996,
-                                    child: AmplitudeStrip(
-                                      key: ValueKey<String?>(state.sessionId),
-                                      amplitudes: state.amplitudes,
-                                      frozen: state.waveformFrozen,
-                                      height: 48,
-                                    ),
-                                  ),
+                            // 识别器固定在稳定父级：AmplitudeStrip 与
+                            // PlaybackWaveform 互换时同一 pointer stream 不被拆掉。
+                            child: GestureDetector(
+                              behavior: HitTestBehavior.opaque,
+                              dragStartBehavior: DragStartBehavior.down,
+                              onHorizontalDragStart: _onWaveformDragStart,
+                              onHorizontalDragUpdate: (DragUpdateDetails details) =>
+                                  _onWaveformDragUpdate(details, waveformWidth),
+                              onHorizontalDragEnd: (_) => _endWaveformPointer(),
+                              onHorizontalDragCancel: _endWaveformPointer,
+                              child: playbackMode
+                                  ? _PlaybackWaveformLeaf(playback: playbackController!)
+                                  // 不加 EchoPress：切换时卸载 RenderPointerListener 会中断同一手势。
+                                  : _RecordingAmplitudeLeaf(recording: _recordingSource),
+                            ),
                           ),
                           Positioned(
                             right: playbackMode ? 0.0 : _dragOffset.clamp(0, _trackWidth),
@@ -737,9 +802,8 @@ class _RecordingPageState extends State<RecordingPage>
                               key: const Key('recording-drag-button'),
                               dragStartBehavior: DragStartBehavior.down,
                               behavior: HitTestBehavior.opaque,
-                              onHorizontalDragStart: (DragStartDetails details) =>
-                                  _dragStartGesture(details,
-                                      !_exiting && !playbackMode && canStop),
+                              onHorizontalDragStart: (DragStartDetails details) => _dragStartGesture(
+                                  details, !_exiting && !playbackMode && canStop),
                               onHorizontalDragUpdate: _dragUpdate,
                               onHorizontalDragCancel: () {
                                 _dragEnabled = false;
@@ -747,8 +811,7 @@ class _RecordingPageState extends State<RecordingPage>
                                 _animateBack(0);
                               },
                               onHorizontalDragEnd: (DragEndDetails details) =>
-                                  _dragEnd(details,
-                                      !_exiting && !playbackMode && canStop),
+                                  _dragEnd(details, !_exiting && !playbackMode && canStop),
                               child: Semantics(
                                 key: const Key('recording-main-semantics'),
                                 excludeSemantics: true,
@@ -759,8 +822,7 @@ class _RecordingPageState extends State<RecordingPage>
                                 label: actionLabel,
                                 customSemanticsActions: canEnd
                                     ? <CustomSemanticsAction, VoidCallback>{
-                                        _endAndSaveAction: () =>
-                                            unawaited(_beginExit()),
+                                        _endAndSaveAction: () => unawaited(_beginExit()),
                                       }
                                     : null,
                                 child: EchoPress(
@@ -815,15 +877,20 @@ class _RecordingPageState extends State<RecordingPage>
                   Semantics(
                     liveRegion: true,
                     child: _changingText(
-                        playbackMode
-                            ? (playback.playing ? '正在回放' : '已暂停回放')
-                            : _statusLabel(state.state),
-                        key: const Key('recording-status'), style: text.bodyMedium),
+                      playbackMode
+                          ? (playback.playing ? '正在回放' : '已暂停回放')
+                          : _statusLabel(state.state),
+                      key: const Key('recording-status'),
+                      style: text.bodyMedium,
+                    ),
                   ),
-                  Text(_duration(playbackMode ? playback.positionMs : state.elapsedMs),
-                      key: const Key('recording-duration'),
-                      style: text.bodyMedium?.copyWith(
-                          fontFeatures: const <FontFeature>[FontFeature.tabularFigures()])),
+                  _HeaderDurationText(
+                    recording: _recordingSource,
+                    playback: playbackController,
+                    playbackMode: playbackMode,
+                    style: text.bodyMedium?.copyWith(
+                        fontFeatures: const <FontFeature>[FontFeature.tabularFigures()]),
+                  ),
                 ],
               ),
             ),
@@ -832,23 +899,48 @@ class _RecordingPageState extends State<RecordingPage>
                 padding: const EdgeInsets.fromLTRB(28, 8, 28, 0),
                 child: Align(
                   alignment: Alignment.centerLeft,
-                  child: _changingText(hint,
-                      style: text.bodySmall?.copyWith(color: colors.onSurfaceVariant)),
+                  child: _changingText(
+                    hint,
+                    style: text.bodySmall?.copyWith(color: colors.onSurfaceVariant),
+                  ),
                 ),
               ),
             if (!playbackMode && _hasSessionActions(state))
               ConstrainedBox(
-                constraints:
-                    BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * 0.32),
+                constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * 0.32),
                 child: SingleChildScrollView(
                   padding: const EdgeInsets.fromLTRB(24, 8, 24, 0),
                   child: _sessionActions(state),
                 ),
               ),
-                    ],
-                  );
-                },
-              ),
+          ],
+        );
+      },
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    _maybeShowNotice();
+    final ColorScheme colors = Theme.of(context).colorScheme;
+    final EchoMotion motion = EchoMotion.of(context);
+    final PlaybackController? playback = _admin.playback;
+
+    final Widget reading = TranscriptExitMask(
+      progress: _exitFade.value,
+      child: _buildTranscriptSurface(),
+    );
+    final List<Widget> pages = <Widget>[
+      _listPage(),
+      reading,
+      _settingsPage(),
+    ];
+
+    return Scaffold(
+      body: SafeArea(
+        child: Column(
+          children: <Widget>[
+            if (_destination == 1) _buildHeader(colors, motion),
             Expanded(
               child: Stack(
                 fit: StackFit.expand,
@@ -884,54 +976,14 @@ class _RecordingPageState extends State<RecordingPage>
                         ),
                       ),
                     ),
-                  if (_admin?.playback != null)
-                    ValueListenableBuilder<PlaybackUi>(
-                      valueListenable: _admin!.playback!,
-                      builder: (BuildContext context, PlaybackUi playback, Widget? _) {
-                        // 离开录音页或退出回放时保留挂载，让浮层滑出/淡出而不瞬移；
-                        // 常用胶囊可见时整体抬到其上方，隐藏时缓动沉回同一底线。
-                        final bool show = _destination == 1 && playback.active;
-                        final double bottom =
-                            FloatingCapsuleMetrics.speedCapsuleBottom(
-                          commonCapsuleVisible: _commonCapsuleVisible,
-                        );
-                        return AnimatedPositioned(
-                          left: 0,
-                          right: 0,
-                          bottom: bottom,
-                          duration: motion.reduceMotion
-                              ? Duration.zero
-                              : motion.base,
-                          curve: motion.geometryCurve,
-                          child: SafeArea(
-                            top: false,
-                            child: Center(
-                              child: IgnorePointer(
-                                ignoring: !show,
-                                child: ExcludeSemantics(
-                                  excluding: !show,
-                                  child: AnimatedSlide(
-                                    offset: show || motion.reduceMotion
-                                        ? Offset.zero
-                                        : const Offset(0, 0.18),
-                                    duration: motion.base,
-                                    curve: motion.geometryCurve,
-                                    child: AnimatedOpacity(
-                                      opacity: show ? 1 : 0,
-                                      duration: motion.fade,
-                                      curve: motion.fadeCurve,
-                                      child: _playbackSpeedCapsule(
-                                        _admin!.playback!,
-                                        playback.speed,
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                        );
-                      },
+                  if (playback != null)
+                    _PlaybackSpeedOverlay(
+                      playback: playback,
+                      showOnPage: _destination == 1,
+                      bottom: FloatingCapsuleMetrics.speedCapsuleBottom(
+                        commonCapsuleVisible: _commonCapsuleVisible,
+                      ),
+                      motion: motion,
                     ),
                   PerformanceChartOverlay(settings: _appSettings),
                 ],
@@ -978,11 +1030,380 @@ class _RecordingPageState extends State<RecordingPage>
   }
 }
 
+String _formatDuration(int milliseconds) {
+  final int seconds = milliseconds ~/ 1000;
+  final String hours = (seconds ~/ 3600).toString().padLeft(2, '0');
+  final String minutes = (seconds ~/ 60 % 60).toString().padLeft(2, '0');
+  final String remainder = (seconds % 60).toString().padLeft(2, '0');
+  return '$hours:$minutes:$remainder';
+}
+
+/// header 结构只关心参与布局/文案结构的低频字段；高频位置与振幅被排除。
+typedef _HeaderStructureKey = ({
+  SessionState state,
+  String? sessionId,
+  String? storageWarning,
+  bool isDispatching,
+  String? failureCode,
+  String? failureMessage,
+  bool playbackActive,
+  String? playbackSessionId,
+  bool playbackPlaying,
+  bool playbackBusy,
+  bool playbackCanPlay,
+  bool scratchAvailable,
+  bool waveformLoading,
+  String? waveformMessage,
+  String? playbackFailureCode,
+  String? playbackFailureMessage,
+});
+
+_HeaderStructureKey _headerStructureKey(RecordingUiState state, PlaybackUi playback) => (
+      state: state.state,
+      sessionId: state.sessionId,
+      storageWarning: state.storageWarning,
+      isDispatching: state.isDispatching,
+      failureCode: state.failure?.code,
+      failureMessage: state.failure?.message,
+      playbackActive: playback.active,
+      playbackSessionId: playback.sessionId,
+      playbackPlaying: playback.playing,
+      playbackBusy: playback.busy,
+      playbackCanPlay: playback.canPlay,
+      scratchAvailable: playback.scratchAvailable,
+      waveformLoading: playback.waveformLoading,
+      waveformMessage: playback.waveformMessage,
+      playbackFailureCode: playback.failure?.code,
+      playbackFailureMessage: playback.failure?.message,
+    );
+
+/// 只在低频结构字段变化时重建 header；位置/振幅/时长推进不触发整块重建。
+final class _HeaderStructureBuilder extends StatefulWidget {
+  const _HeaderStructureBuilder({
+    required this.recording,
+    required this.playback,
+    required this.builder,
+  });
+
+  final ValueListenable<RecordingUiState> recording;
+  final ValueListenable<PlaybackUi>? playback;
+  final Widget Function(BuildContext context, RecordingUiState state, PlaybackUi playback)
+      builder;
+
+  @override
+  State<_HeaderStructureBuilder> createState() => _HeaderStructureBuilderState();
+}
+
+final class _HeaderStructureBuilderState extends State<_HeaderStructureBuilder> {
+  late _HeaderStructureKey _key;
+
+  @override
+  void initState() {
+    super.initState();
+    _key = _currentKey();
+    widget.recording.addListener(_onSourceChanged);
+    widget.playback?.addListener(_onSourceChanged);
+  }
+
+  _HeaderStructureKey _currentKey() => _headerStructureKey(
+        widget.recording.value,
+        widget.playback?.value ?? const PlaybackUi.idle(),
+      );
+
+  void _onSourceChanged() {
+    final _HeaderStructureKey next = _currentKey();
+    if (next != _key && mounted) setState(() => _key = next);
+  }
+
+  @override
+  void didUpdateWidget(covariant _HeaderStructureBuilder oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.recording != widget.recording) {
+      oldWidget.recording.removeListener(_onSourceChanged);
+      widget.recording.addListener(_onSourceChanged);
+    }
+    if (oldWidget.playback != widget.playback) {
+      oldWidget.playback?.removeListener(_onSourceChanged);
+      widget.playback?.addListener(_onSourceChanged);
+    }
+    _key = _currentKey();
+  }
+
+  @override
+  void dispose() {
+    widget.recording.removeListener(_onSourceChanged);
+    widget.playback?.removeListener(_onSourceChanged);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.builder(
+        context,
+        widget.recording.value,
+        widget.playback?.value ?? const PlaybackUi.idle(),
+      );
+}
+
+/// 时长文本独立监听；只有格式化后的字符串变化才重建 Text。
+final class _HeaderDurationText extends StatefulWidget {
+  const _HeaderDurationText({
+    required this.recording,
+    required this.playback,
+    required this.playbackMode,
+    required this.style,
+  });
+
+  final ValueListenable<RecordingUiState> recording;
+  final ValueListenable<PlaybackUi>? playback;
+  final bool playbackMode;
+  final TextStyle? style;
+
+  @override
+  State<_HeaderDurationText> createState() => _HeaderDurationTextState();
+}
+
+final class _HeaderDurationTextState extends State<_HeaderDurationText> {
+  late String _text;
+  ValueListenable<RecordingUiState>? _recording;
+  ValueListenable<PlaybackUi>? _playback;
+
+  @override
+  void initState() {
+    super.initState();
+    _text = _currentText();
+    _attach();
+  }
+
+  String _currentText() {
+    final int ms = widget.playbackMode
+        ? (widget.playback?.value.positionMs ?? 0)
+        : widget.recording.value.elapsedMs;
+    return _formatDuration(ms);
+  }
+
+  void _attach() {
+    if (widget.playbackMode) {
+      _playback = widget.playback;
+      _playback?.addListener(_onSourceChanged);
+    } else {
+      _recording = widget.recording;
+      _recording!.addListener(_onSourceChanged);
+    }
+  }
+
+  void _detach() {
+    _recording?.removeListener(_onSourceChanged);
+    _recording = null;
+    _playback?.removeListener(_onSourceChanged);
+    _playback = null;
+  }
+
+  void _onSourceChanged() {
+    final String next = _currentText();
+    if (next != _text && mounted) setState(() => _text = next);
+  }
+
+  @override
+  void didUpdateWidget(covariant _HeaderDurationText oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.playbackMode != widget.playbackMode ||
+        oldWidget.recording != widget.recording ||
+        oldWidget.playback != widget.playback) {
+      _detach();
+      _attach();
+    }
+    _text = _currentText();
+  }
+
+  @override
+  void dispose() {
+    _detach();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => Text(
+        _text,
+        key: const Key('recording-duration'),
+        style: widget.style,
+      );
+}
+
+/// 实时振幅条独立监听；header 结构不跟随振幅/时钟重建。
+final class _RecordingAmplitudeLeaf extends StatelessWidget {
+  const _RecordingAmplitudeLeaf({required this.recording});
+
+  final ValueListenable<RecordingUiState> recording;
+
+  @override
+  Widget build(BuildContext context) => ValueListenableBuilder<RecordingUiState>(
+        valueListenable: recording,
+        builder: (BuildContext context, RecordingUiState state, Widget? _) => AmplitudeStrip(
+          key: ValueKey<String?>(state.sessionId),
+          amplitudes: state.amplitudes,
+          frozen: state.waveformFrozen,
+          height: 48,
+        ),
+      );
+}
+
+/// 回放波形与空视口提示独立监听；位置/振幅推进只重建这一叶子。
+final class _PlaybackWaveformLeaf extends StatelessWidget {
+  const _PlaybackWaveformLeaf({required this.playback});
+
+  final ValueListenable<PlaybackUi> playback;
+
+  @override
+  Widget build(BuildContext context) => ValueListenableBuilder<PlaybackUi>(
+        valueListenable: playback,
+        builder: (BuildContext context, PlaybackUi ui, Widget? _) {
+          final ColorScheme colors = Theme.of(context).colorScheme;
+          final TextTheme text = Theme.of(context).textTheme;
+          return Stack(
+            fit: StackFit.passthrough,
+            children: <Widget>[
+              PlaybackWaveform(
+                key: ValueKey<String>('playback-waveform-${ui.sessionId}'),
+                amplitudes: ui.amplitudes,
+                positionMs: ui.positionMs,
+                active: ui.active,
+                playing: ui.playing,
+                height: 48,
+                scratchAvailable: ui.scratchAvailable,
+              ),
+              // 只有当前视口没有任何真实包络时才提示。
+              if (!ui.hasWaveformNear(
+                ui.positionMs,
+                PlaybackWaveform.defaultWindowMs ~/ 2 + 200,
+              ))
+                Positioned.fill(
+                  child: IgnorePointer(
+                    child: Center(
+                      child: Text(
+                        ui.waveformMessage ??
+                            (ui.waveformLoading ? '正在加载波形…' : '此处暂无波形'),
+                        key: const Key('playback-waveform-status'),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: text.bodySmall?.copyWith(color: colors.onSurfaceVariant),
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          );
+        },
+      );
+}
+
+/// 速度胶囊只在显示状态或 speed 变化时重建，位置事件不再重建整条定位链。
+final class _PlaybackSpeedOverlay extends StatefulWidget {
+  const _PlaybackSpeedOverlay({
+    required this.playback,
+    required this.showOnPage,
+    required this.bottom,
+    required this.motion,
+  });
+
+  final PlaybackController playback;
+  final bool showOnPage;
+  final double bottom;
+  final EchoMotion motion;
+
+  @override
+  State<_PlaybackSpeedOverlay> createState() => _PlaybackSpeedOverlayState();
+}
+
+final class _PlaybackSpeedOverlayState extends State<_PlaybackSpeedOverlay> {
+  bool _shown = false;
+  double _speed = 1;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.playback.addListener(_onPlaybackChanged);
+    _capture();
+  }
+
+  void _capture() {
+    final PlaybackUi ui = widget.playback.value;
+    _shown = widget.showOnPage && ui.active;
+    _speed = ui.speed;
+  }
+
+  void _onPlaybackChanged() {
+    final PlaybackUi ui = widget.playback.value;
+    final bool shown = widget.showOnPage && ui.active;
+    if (shown != _shown || ui.speed != _speed) {
+      setState(() {
+        _shown = shown;
+        _speed = ui.speed;
+      });
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant _PlaybackSpeedOverlay oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.playback != widget.playback) {
+      oldWidget.playback.removeListener(_onPlaybackChanged);
+      widget.playback.addListener(_onPlaybackChanged);
+    }
+    _capture();
+  }
+
+  @override
+  void dispose() {
+    widget.playback.removeListener(_onPlaybackChanged);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final PlaybackUi ui = widget.playback.value;
+    final EchoMotion motion = widget.motion;
+    // 离开录音页或退出回放时保留挂载，让浮层滑出/淡出而不瞬移。
+    final bool show = widget.showOnPage && ui.active;
+    return AnimatedPositioned(
+      left: 0,
+      right: 0,
+      bottom: widget.bottom,
+      duration: motion.reduceMotion ? Duration.zero : motion.base,
+      curve: motion.geometryCurve,
+      child: SafeArea(
+        top: false,
+        child: Center(
+          child: IgnorePointer(
+            ignoring: !show,
+            child: ExcludeSemantics(
+              excluding: !show,
+              child: AnimatedSlide(
+                offset: show || motion.reduceMotion
+                    ? Offset.zero
+                    : const Offset(0, 0.18),
+                duration: motion.base,
+                curve: motion.geometryCurve,
+                child: AnimatedOpacity(
+                  opacity: show ? 1 : 0,
+                  duration: motion.fade,
+                  curve: motion.fadeCurve,
+                  child: PlaybackSpeedCapsule(
+                    speed: ui.speed,
+                    onSpeedSelected: (double value) =>
+                        unawaited(widget.playback.setSpeed(value)),
+                    onExit: () => unawaited(widget.playback.exit()),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 /// 左滑结束保存时的展示区退出遮罩。
-///
-/// [progress] 为手势/提交动画归一化的进度：0 完全可见，1 完全隐藏。遮罩用
-/// [BlendMode.dstIn] 的 alpha 渐变从顶部向下推移，使上方文字、段背景与播放光标
-/// 先消失、下方仍可见；始终保留子组件挂载，避免取消或失败恢复时重建阅读区。
 class TranscriptExitMask extends StatelessWidget {
   const TranscriptExitMask({
     super.key,
