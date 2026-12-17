@@ -41,7 +41,6 @@ class SessionAsrEventDelivery(private val buffer: AsrEventBuffer) {
         return false
     }
 
-    /** 仅在消费者从共享队列腾出位置后调用；旧 FINAL 入队前不接受后续事件。 */
     @Synchronized
     fun retryPending() {
         val event = pendingFinal ?: return
@@ -51,16 +50,12 @@ class SessionAsrEventDelivery(private val buffer: AsrEventBuffer) {
     @Synchronized
     fun takeFailure(): AsrEngineException? = failure.also { failure = null }
 
-    /**
-     * 指定会话尚未交给 Flutter 的事件数，包含共享缓冲与后备 FINAL 槽。
-     *
-     * 锁顺序固定为 events → buffer，与生产/消费路径一致，避免反向加锁。
-     */
+    /** 指定会话尚未交给 Flutter 的事件数；锁顺序固定为 events → buffer。 */
     @Synchronized
     fun pendingFor(sessionId: String): Int =
         buffer.pendingFor(sessionId) + (if (pendingFinal?.sessionId == sessionId) 1 else 0)
 
-    /** 上一会话的证据必须先进入共享缓冲，才能启动新的识别生产者。 */
+    /** 上一会话证据必须先进入共享缓冲，才能启动新的识别生产者。 */
     @Synchronized
     fun requireReadyForSession() {
         retryPending()

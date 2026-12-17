@@ -28,27 +28,20 @@ class RecordingChunkSink(
     private var sampleRate = 0
     private var encoder: CaptureChunkEncoder? = null
     private var sealing: SealingPipeline? = null
+    private var handle: ChunkEncoderHandle? = null
     private var firstMonoNs: Long? = null
     private var endMonoNs = 0L
     private var startMs = 0L
     private var chunkFrames = 0L
     private var totalFrames = 0L
     private var failure: Exception? = null
+
     override val capturedMs: Long
         get() = baseCapturedMs + if (sampleRate == 0) 0 else totalFrames * 1000L / sampleRate
     override val framesUntilBoundary: Long get() = sampleRate * 60L - chunkFrames
     override fun prepareNextChunk() { if (sealing == null) openChunk() }
-
-    override fun start(sampleRate: Int) {
-        this.sampleRate = sampleRate
-        openChunk()
-    }
-
-    override fun resume() {
-        failure?.let { throw terminalFailure(it) }
-        openChunk()
-    }
-
+    override fun start(sampleRate: Int) { this.sampleRate = sampleRate; openChunk() }
+    override fun resume() { failure?.let { throw terminalFailure(it) }; openChunk() }
     override fun pause() = seal()
     override fun stop() = seal()
 
@@ -64,11 +57,11 @@ class RecordingChunkSink(
                 val active = checkNotNull(encoder)
                 if (firstMonoNs == null) {
                     firstMonoNs = frame.monoNs + (offset - frame.offset) * 1_000_000_000L / sampleRate
-                    startMs = capturedMs
                 }
                 when (val result = active.write(frame.samples, offset, take)) {
                     EncoderWriteResult.Written -> Unit
-                    is EncoderWriteResult.Failed -> throw RecordingStorageException("ENCODE_FAILED", result.failure.message, result.failure.cause)
+                    is EncoderWriteResult.Failed ->
+                        throw RecordingStorageException("ENCODE_FAILED", result.failure.message, result.failure.cause)
                 }
                 totalFrames += take
                 chunkFrames += take
@@ -96,15 +89,15 @@ class RecordingChunkSink(
                 capturedEndMs = capturedMs,
             )
             repository.update(timed)
-            val outcome = SealingPipeline(timed, repository, files, checkNotNull(handle)).seal()
-            when (outcome) {
+            when (val outcome = SealingPipeline(timed, repository, files, checkNotNull(handle)).seal()) {
                 is SealOutcome.Sealed -> {
                     sealing = null
                     encoder = null
                     handle = null
                     onChunk(outcome.chunk)
                 }
-                is SealOutcome.Failed -> throw RecordingStorageException("SEAL_FAILED", "音频封存失败（${outcome.stage}），已保留原文件", outcome.cause)
+                is SealOutcome.Failed -> throw RecordingStorageException(
+                    "SEAL_FAILED", "音频封存失败（${outcome.stage}），已保留原文件", outcome.cause)
             }
         } catch (error: Exception) {
             failure = error
@@ -113,12 +106,14 @@ class RecordingChunkSink(
         }
     }
 
-    private var handle: ChunkEncoderHandle? = null
-
     private fun openChunk() {
         check(sealing == null) { "已有活动音频块" }
-        if (availableBytes() < MIN_FREE_BYTES) throw RecordingStorageException("STORAGE_LOW", "存储空间不足，请释放空间后重试")
-        if (!budget.reserve(SEAL_RESERVE_BYTES)) throw RecordingStorageException("STORAGE_LOW", "无法预留音频封存空间，请释放存储后重试")
+        if (availableBytes() < MIN_FREE_BYTES) {
+            throw RecordingStorageException("STORAGE_LOW", "存储空间不足，请释放空间后重试")
+        }
+        if (!budget.reserve(SEAL_RESERVE_BYTES)) {
+            throw RecordingStorageException("STORAGE_LOW", "无法预留音频封存空间，请释放存储后重试")
+        }
         reserved = true
         val seq = sequence++
         chunkFrames = 0
@@ -131,24 +126,22 @@ class RecordingChunkSink(
             object : ChunkEncoderHandle {
                 override fun initialize() {
                     when (val result = created.open(EncoderTarget(sampleRate), files.resolve(chunk.tempPath).absolutePath)) {
-                        is EncoderOpenResult.Failed -> throw RecordingStorageException("PLACEHOLDER_FAILED", result.failure.message, result.failure.cause)
+                        is EncoderOpenResult.Failed ->
+                            throw RecordingStorageException("PLACEHOLDER_FAILED", result.failure.message, result.failure.cause)
                         is EncoderOpenResult.Opened -> if (result.capability.sampleRate != sampleRate || result.capability.channelCount != 1) {
                             created.abort()
                             throw RecordingStorageException("PIPELINE_UNAVAILABLE", "编码器不支持实际麦克风采样率或单声道")
                         }
                     }
                 }
-                override fun write(bytes: ByteArray, frameIndex: Long) {
-                    error("录音管线仅接受 PCM16 样本视图")
-                }
-                override fun finishAndSeal(): SealResult {
-                    return when (val result = created.closeAndSeal()) {
-                        is EncoderSealResult.Failed -> throw RecordingStorageException("SEAL_FAILED", result.failure.message, result.failure.cause)
-                        is EncoderSealResult.Sealed -> {
-                            RandomAccessFile(files.resolve(chunk.tempPath), "rw").use { it.fd.sync() }
-                            SealResult(result.sizeBytes, result.sha256, result.durationMs,
-                                "AAC-LC/${result.capability.codecName}", result.capability.sampleRate, result.capability.bitRate)
-                        }
+                override fun write(bytes: ByteArray, frameIndex: Long) { error("录音管线仅接受 PCM16 样本视图") }
+                override fun finishAndSeal(): SealResult = when (val result = created.closeAndSeal()) {
+                    is EncoderSealResult.Failed ->
+                        throw RecordingStorageException("SEAL_FAILED", result.failure.message, result.failure.cause)
+                    is EncoderSealResult.Sealed -> {
+                        RandomAccessFile(files.resolve(chunk.tempPath), "rw").use { it.fd.sync() }
+                        SealResult(result.sizeBytes, result.sha256, result.durationMs,
+                            "AAC-LC/${result.capability.codecName}", result.capability.sampleRate, result.capability.bitRate)
                     }
                 }
             }.also { handle = it }
@@ -167,7 +160,10 @@ class RecordingChunkSink(
     }
 
     private fun terminalFailure(error: Exception) = RecordingStorageException(
-        "RECORDING_RECOVERY_REQUIRED", "该音频块已发生不可重放的编码或封存失败，不能重新结束编码；原文件已保留，需要恢复检查：${error.message}", error)
+        "RECORDING_RECOVERY_REQUIRED",
+        "该音频块已发生不可重放的编码或封存失败，不能重新结束编码；原文件已保留，需要恢复检查：${error.message}",
+        error,
+    )
 
     companion object {
         const val MIN_FREE_BYTES = 16L * 1024 * 1024

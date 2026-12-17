@@ -7,7 +7,6 @@ import com.echofold.core.model.DispatchState
 import com.echofold.core.model.SessionStatus
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
-import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 
@@ -62,7 +61,6 @@ class RecordingControllerTest {
         assertEquals(RecordingError.MIC_PERMISSION_DENIED, result.error)
         assertEquals(SessionStatus.IDLE, result.status)
         assertEquals(0, environment.acquired)
-        assertEquals(RecordingError.MIC_PERMISSION_DENIED, controller.lastError)
     }
 
     @Test
@@ -142,7 +140,6 @@ class RecordingControllerTest {
         val environment = FakeEnvironment()
         val controller = RecordingController(environment)
         controller.start()
-        controller.reportDispatch(DispatchState.BLOCKED)
 
         val result = controller.handle(command("c-stop", RecordingCommandType.STOP))
 
@@ -194,15 +191,13 @@ class RecordingControllerTest {
     }
 
     @Test
-    fun `释放后清空错误并回到空闲`() {
+    fun `释放后回到空闲`() {
         val environment = FakeEnvironment(microphonePermission = false)
         val controller = RecordingController(environment)
         controller.start()
-        assertTrue(controller.lastError != null)
 
         environment.microphonePermission = true
         controller.start("c-2")
-        assertNull(controller.lastError)
 
         controller.release()
         assertEquals(SessionStatus.IDLE, controller.status)

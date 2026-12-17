@@ -3,14 +3,9 @@ package com.echofold.capture.encoder
 import kotlin.math.abs
 
 /** AAC 编码档次；本阶段只使用 AAC-LC。 */
-enum class AacProfile { LC, HE, HE_V2 }
+enum class AacProfile { LC }
 
-/**
- * 编码目标参数。
- *
- * 默认目标为契约规定的 192000 bit/s 单声道；实际能否达到由设备编码器决定，
- * 不得把文件虚标成目标码率。
- */
+/** 编码目标参数；实际能否达到由设备编码器决定，不虚标。 */
 data class EncoderTarget(
     val sampleRate: Int,
     val channelCount: Int = 1,
@@ -26,12 +21,7 @@ data class EncoderTarget(
     }
 }
 
-/**
- * 编码器**实际**上报的参数。
- *
- * [codecName] 来自平台编码器（`MediaCodec.name`），`sampleRate/bitRate/channelCount`
- * 优先取编码器输出格式；取不到时才回落到请求值，并在诊断中如实标记差异。
- */
+/** 编码器实际上报参数；取不到输出格式时才回落到请求值。 */
 data class EncoderCapability(
     val codecName: String,
     val mimeType: String,
@@ -47,10 +37,7 @@ data class EncoderCapability(
     }
 }
 
-/**
- * 探测到的编码器能力范围，用于在配置前把目标参数夹到设备可接受区间，
- * 避免“配置失败”与“静默降级”两种坏结果。
- */
+/** 探测到的编码器能力范围，用于配置前夹取目标参数。 */
 data class EncoderCaps(
     val codecName: String,
     val mimeType: String,
@@ -69,21 +56,9 @@ data class EncoderCaps(
     }
 }
 
-/** 与目标不一致的参数维度。 */
-enum class DeviationField {
-    SAMPLE_RATE,
-    BIT_RATE,
-    CHANNEL_COUNT,
-    CODEC_PROFILE,
-}
+enum class DeviationField { SAMPLE_RATE, BIT_RATE, CHANNEL_COUNT, CODEC_PROFILE }
 
-/** 一处参数偏差；[target] 是请求值，[actual] 是设备实际值。 */
-data class EncoderDeviation(
-    val dimension: DeviationField,
-    val target: Int,
-    val actual: Int,
-) {
-    /** 可直接展示给用户/写入诊断的中文说明。 */
+data class EncoderDeviation(val dimension: DeviationField, val target: Int, val actual: Int) {
     val message: String
         get() = when (dimension) {
             DeviationField.SAMPLE_RATE -> "采样率目标 $target Hz，实际 $actual Hz"
@@ -93,44 +68,21 @@ data class EncoderDeviation(
         }
 }
 
-/** 目标参数与设备实际参数的对照结果。 */
 data class EncoderDiagnostics(
     val target: EncoderTarget,
     val actual: EncoderCapability,
     val deviations: List<EncoderDeviation>,
 ) {
-    /** 实际参数是否完全达到目标。 */
     val matchesTarget: Boolean get() = deviations.isEmpty()
-
-    /** 一行式诊断文本，可直接写入块元数据/健康上报。 */
     val summary: String
-        get() = if (deviations.isEmpty()) {
-            "编码参数与目标一致"
-        } else {
-            deviations.joinToString("；") { it.message }
-        }
+        get() = if (deviations.isEmpty()) "编码参数与目标一致"
+        else deviations.joinToString("；") { it.message }
 }
 
-/** 夹取后的配置与相对原始目标的偏差。 */
-data class EncoderResolution(
-    val target: EncoderTarget,
-    val deviations: List<EncoderDeviation>,
-)
+data class EncoderResolution(val target: EncoderTarget, val deviations: List<EncoderDeviation>)
 
-/**
- * 编码能力诊断纯函数。
- *
- * 分两步使用：
- * 1. [resolve] 在配置前把目标参数夹到探测到的能力范围内（避免配置必然失败）；
- * 2. [evaluate] 在编码器打开后用**实际**参数与目标比较，生成偏差诊断（不虚标）。
- */
+/** 配置前夹取与打开后按实际参数诊断的纯函数。 */
 object EncoderCapabilityDiagnostics {
-
-    /**
-     * 把 [target] 夹到 [caps] 允许的范围。
-     *
-     * @return 夹取后的目标与偏差；设备没有任何候选采样率时返回 null（调用方必须失败，不得猜测）。
-     */
     fun resolve(target: EncoderTarget, caps: EncoderCaps): EncoderResolution? {
         if (caps.supportedSampleRates.isEmpty()) return null
         val sampleRate = if (target.sampleRate in caps.supportedSampleRates) {
@@ -143,42 +95,25 @@ object EncoderCapabilityDiagnostics {
         val bitRate = target.bitRate.coerceIn(caps.bitRateRange.first, caps.bitRateRange.last)
         val channelCount = target.channelCount.coerceIn(1, caps.maxChannelCount)
         val deviations = buildList {
-            if (sampleRate != target.sampleRate) {
-                add(EncoderDeviation(DeviationField.SAMPLE_RATE, target.sampleRate, sampleRate))
-            }
-            if (bitRate != target.bitRate) {
-                add(EncoderDeviation(DeviationField.BIT_RATE, target.bitRate, bitRate))
-            }
-            if (channelCount != target.channelCount) {
-                add(EncoderDeviation(DeviationField.CHANNEL_COUNT, target.channelCount, channelCount))
-            }
+            if (sampleRate != target.sampleRate) add(EncoderDeviation(DeviationField.SAMPLE_RATE, target.sampleRate, sampleRate))
+            if (bitRate != target.bitRate) add(EncoderDeviation(DeviationField.BIT_RATE, target.bitRate, bitRate))
+            if (channelCount != target.channelCount) add(EncoderDeviation(DeviationField.CHANNEL_COUNT, target.channelCount, channelCount))
+            // 不支持 AAC-LC 时不能换成 HE（会改变证据音频特征），只记录偏差。
             if (!caps.supportsAacLc && target.aacProfile == AacProfile.LC) {
-                // 编码器不支持 AAC-LC 时本阶段不能换成 HE 系列（会改变证据音频特征），只记录偏差。
                 add(EncoderDeviation(DeviationField.CODEC_PROFILE, 2, 0))
             }
         }
         return EncoderResolution(
-            target = target.copy(
-                sampleRate = sampleRate,
-                bitRate = bitRate,
-                channelCount = channelCount,
-            ),
+            target = target.copy(sampleRate = sampleRate, bitRate = bitRate, channelCount = channelCount),
             deviations = deviations,
         )
     }
 
-    /** 用编码器实际参数与目标比较，返回完整诊断。 */
     fun evaluate(target: EncoderTarget, actual: EncoderCapability): EncoderDiagnostics {
         val deviations = buildList {
-            if (actual.sampleRate != target.sampleRate) {
-                add(EncoderDeviation(DeviationField.SAMPLE_RATE, target.sampleRate, actual.sampleRate))
-            }
-            if (actual.bitRate != target.bitRate) {
-                add(EncoderDeviation(DeviationField.BIT_RATE, target.bitRate, actual.bitRate))
-            }
-            if (actual.channelCount != target.channelCount) {
-                add(EncoderDeviation(DeviationField.CHANNEL_COUNT, target.channelCount, actual.channelCount))
-            }
+            if (actual.sampleRate != target.sampleRate) add(EncoderDeviation(DeviationField.SAMPLE_RATE, target.sampleRate, actual.sampleRate))
+            if (actual.bitRate != target.bitRate) add(EncoderDeviation(DeviationField.BIT_RATE, target.bitRate, actual.bitRate))
+            if (actual.channelCount != target.channelCount) add(EncoderDeviation(DeviationField.CHANNEL_COUNT, target.channelCount, actual.channelCount))
         }
         return EncoderDiagnostics(target = target, actual = actual, deviations = deviations)
     }

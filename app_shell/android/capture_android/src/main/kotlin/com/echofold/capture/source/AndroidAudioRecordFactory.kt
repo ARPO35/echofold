@@ -5,15 +5,8 @@ import android.media.AudioRecord
 import android.media.AudioTimestamp
 import android.media.MediaRecorder
 
-/**
- * 生产环境的 AudioRecord 工厂。
- *
- * 按 [AudioRecordConfig.preferredSampleRates] 的顺序（默认 48kHz → 44.1kHz → 16kHz）探测：
- * `getMinBufferSize` 必须为正、`AudioRecord` 必须初始化成功；全部失败时抛出最后一次的平台异常，
- * 由 [AudioRecordSource] 统一分类。本类不吞异常、不擅自换用未登记的配置。
- */
+/** 按候选采样率顺序探测；全部失败时抛出最后一次平台异常，由 [AudioRecordSource] 分类。 */
 class AndroidAudioRecordFactory : AudioRecordFactory {
-
     override fun create(config: AudioRecordConfig): AudioRecordHandle {
         var lastError: Throwable? = null
         for (sampleRate in config.preferredSampleRates) {
@@ -23,14 +16,11 @@ class AndroidAudioRecordFactory : AudioRecordFactory {
                 AudioFormat.ENCODING_PCM_16BIT,
             )
             if (minBufferBytes <= 0) {
-                lastError = UnsupportedOperationException(
-                    "采样率 $sampleRate 不可用（minBufferSize=$minBufferBytes）",
-                )
+                lastError = UnsupportedOperationException("采样率 $sampleRate 不可用（minBufferSize=$minBufferBytes）")
                 continue
             }
-            val requestedBytes = config.readBufferFrames?.let {
-                it * BYTES_PER_SAMPLE * config.channelCount
-            } ?: minBufferBytes
+            val requestedBytes = config.readBufferFrames?.let { it * BYTES_PER_SAMPLE * config.channelCount }
+                ?: minBufferBytes
             try {
                 val record = AudioRecord.Builder()
                     .setAudioSource(config.source.toPlatformSource())
@@ -50,7 +40,7 @@ class AndroidAudioRecordFactory : AudioRecordFactory {
                 }
                 return AndroidAudioRecordHandle(record, sampleRate, config.channelCount)
             } catch (error: SecurityException) {
-                // 权限问题与配置无关，直接上抛交给分类，不再尝试其它采样率。
+                // 权限问题与采样率无关，直接交给上层分类。
                 throw error
             } catch (error: IllegalArgumentException) {
                 lastError = error
@@ -77,34 +67,26 @@ class AndroidAudioRecordFactory : AudioRecordFactory {
     }
 }
 
-/** [AudioRecord] 的平台句柄包装；异常语义与 [AudioRecordHandle] 一致。 */
 private class AndroidAudioRecordHandle(
     private val record: AudioRecord,
     override val sampleRate: Int,
     override val channelCount: Int,
 ) : AudioRecordHandle {
-
     private val timestamp = AudioTimestamp()
 
     override fun start() {
         record.startRecording()
-        check(record.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
-            "AudioRecord 未进入录音状态"
-        }
+        check(record.recordingState == AudioRecord.RECORDSTATE_RECORDING) { "AudioRecord 未进入录音状态" }
     }
 
     override fun read(destination: ShortArray, offset: Int, length: Int): Int =
         record.read(destination, offset, length, AudioRecord.READ_NON_BLOCKING)
 
     override fun stop() {
-        if (record.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
-            record.stop()
-        }
+        if (record.recordingState == AudioRecord.RECORDSTATE_RECORDING) record.stop()
     }
 
-    override fun release() {
-        record.release()
-    }
+    override fun release() = record.release()
 
     override fun latestTimestampMonoNs(): Long? =
         if (record.getTimestamp(timestamp, AudioTimestamp.TIMEBASE_MONOTONIC) == AudioRecord.SUCCESS) {

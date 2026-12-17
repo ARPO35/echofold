@@ -3,41 +3,24 @@ package com.echofold.capture.encoder
 import java.io.File
 import java.io.FileInputStream
 import java.security.MessageDigest
+import java.util.concurrent.locks.LockSupport
 
 /**
- * AAC-LC + M4A 分块编码器。
- *
- * 只负责“把一段 PCM 编成可独立播放的 M4A 并如实上报参数”，块占位与状态机属于上层协议。
- *
- * 时序：`open(target, tempPath)` → `write(samples)*` → `closeAndSeal()`。
- * - `open`：先按探测到的 [EncoderCaps] 夹取目标参数（避免必然失败），再依次
- *   `configure → start → 创建封装器`；失败返回 [EncoderFailure] 并注明阶段，绝不标成功；
- * - `write`：送入 PCM 后立即排空所有可用编码输出；封装器在首个样本时用编码器实际格式建轨；
- * - `closeAndSeal`：通知 EOS、排空尾部、收尾容器、计算文件 SHA-256；
- * - 任何阶段失败都保留临时文件（[EncoderSealResult.Failed.tempPath]），不删除、不重命名；
- * - 实际参数与目标不一致时通过 [EncoderDiagnostics] 上报偏差，不虚标为 192kbps。
- *
- * 本类不引用 `android.*`：`MediaCodec`/`MediaMuxer` 由 [AudioEncoderCodec]/[AudioContainerWriter]
- * 的实现包装，因此全部流程可在 JVM 单测中用 fake 验证。
+ * AAC-LC + M4A 分块编码器：`open → write* → closeAndSeal`。
+ * 任何阶段失败都保留临时文件并上报阶段；实际参数与目标不一致时通过诊断上报，不虚标。
  */
 class AacChunkEncoder(
     private val codec: AudioEncoderCodec,
     private val writer: AudioContainerWriter,
     private val capabilitySource: EncoderCapabilitySource? = null,
 ) : CaptureChunkEncoder {
-
     override var state: EncoderState = EncoderState.CREATED
         private set
 
-    /** 目标参数（原始请求）。 */
     var target: EncoderTarget? = null
         private set
-
-    /** 设备实际参数；打开后先由探测结果初始化，取到输出格式后刷新为真实值。 */
     var capability: EncoderCapability? = null
         private set
-
-    /** 目标与实际的偏差诊断。 */
     var diagnostics: EncoderDiagnostics? = null
         private set
 
@@ -49,9 +32,7 @@ class AacChunkEncoder(
 
     override fun open(target: EncoderTarget, tempPath: String): EncoderOpenResult {
         if (state != EncoderState.CREATED) {
-            return EncoderOpenResult.Failed(
-                EncoderFailure(EncoderStage.OPEN, "编码器当前状态 $state 不允许再次打开"),
-            )
+            return EncoderOpenResult.Failed(EncoderFailure(EncoderStage.OPEN, "编码器当前状态 $state 不允许再次打开"))
         }
         if (tempPath.isBlank()) {
             return EncoderOpenResult.Failed(EncoderFailure(EncoderStage.OPEN, "临时路径不能为空"))
@@ -61,19 +42,14 @@ class AacChunkEncoder(
         val resolution = when {
             caps == null && capabilitySource != null -> {
                 state = EncoderState.FAILED
-                return EncoderOpenResult.Failed(
-                    EncoderFailure(EncoderStage.OPEN, "设备没有支持 ${target.mimeType} 的编码器"),
-                )
+                return EncoderOpenResult.Failed(EncoderFailure(EncoderStage.OPEN, "设备没有支持 ${target.mimeType} 的编码器"))
             }
 
             caps == null -> EncoderResolution(target = target, deviations = emptyList())
-            else -> EncoderCapabilityDiagnostics.resolve(target, caps)
-                ?: run {
-                    state = EncoderState.FAILED
-                    return EncoderOpenResult.Failed(
-                        EncoderFailure(EncoderStage.OPEN, "编码器没有可用的采样率候选"),
-                    )
-                }
+            else -> EncoderCapabilityDiagnostics.resolve(target, caps) ?: run {
+                state = EncoderState.FAILED
+                return EncoderOpenResult.Failed(EncoderFailure(EncoderStage.OPEN, "编码器没有可用的采样率候选"))
+            }
         }
 
         val planned = resolution.target
@@ -84,7 +60,6 @@ class AacChunkEncoder(
             bitRate = planned.bitRate,
             aacProfile = planned.aacProfile,
         )
-
         try {
             codec.configure(format)
         } catch (error: Exception) {
@@ -114,21 +89,14 @@ class AacChunkEncoder(
 
     override fun write(samples: ShortArray, offset: Int, length: Int): EncoderWriteResult {
         if (state != EncoderState.OPEN) {
-            return EncoderWriteResult.Failed(
-                EncoderFailure(EncoderStage.WRITE, "编码器未打开（state=$state）"),
-            )
+            return EncoderWriteResult.Failed(EncoderFailure(EncoderStage.WRITE, "编码器未打开（state=$state）"))
         }
-        val format = activeFormat ?: return failWrite(
-            EncoderStage.WRITE,
-            "编码格式缺失",
-            null,
-        )
+        val format = activeFormat ?: return failWrite(EncoderStage.WRITE, "编码格式缺失", null)
         if (length <= 0 || offset < 0 || offset + length > samples.size) {
             return EncoderWriteResult.Failed(
                 EncoderFailure(EncoderStage.WRITE, "非法的 PCM 视图：offset=$offset length=$length"),
             )
         }
-
         val presentationTimeUs = inputFrames * MICROS_PER_SECOND / format.sampleRate
         try {
             codec.queueInput(samples, offset, length, presentationTimeUs)
@@ -146,7 +114,6 @@ class AacChunkEncoder(
                 tempPath,
             )
         }
-
         try {
             codec.signalEndOfStream()
         } catch (error: Exception) {
@@ -161,10 +128,16 @@ class AacChunkEncoder(
             } catch (error: Exception) {
                 return failSeal(EncoderStage.DRAIN, "尾部排空失败", error)
             }
-            if (buffer == null) { java.util.concurrent.locks.LockSupport.parkNanos(1_000_000L); continue }
+            if (buffer == null) {
+                LockSupport.parkNanos(1_000_000L)
+                continue
+            }
             val writeFailure = handleOutput(buffer)
             if (writeFailure != null) return failSeal(writeFailure.stage, writeFailure.message, writeFailure.cause)
-            if (buffer.isEndOfStream) { sawEos = true; break }
+            if (buffer.isEndOfStream) {
+                sawEos = true
+                break
+            }
         }
         if (!sawEos) return failSeal(EncoderStage.DRAIN, "编码器未确认 EOS，禁止报告封存成功", null)
 
@@ -173,7 +146,7 @@ class AacChunkEncoder(
         } catch (error: Exception) {
             return failSeal(EncoderStage.FINALIZE, "M4A 容器收尾失败", error)
         }
-        // 尾部输出全部排空且容器已收尾；释放编码器失败不影响已封存文件的完整性。
+        // 尾部已排空且容器已收尾；释放编码器失败不影响已封存文件。
         runCatching { codec.release() }
         resourcesReleased = true
 
@@ -201,18 +174,14 @@ class AacChunkEncoder(
     override fun abort() {
         if (state == EncoderState.SEALED) return
         releaseResources()
-        if (state == EncoderState.OPEN) {
-            state = EncoderState.FAILED
-        }
+        if (state == EncoderState.OPEN) state = EncoderState.FAILED
     }
 
-    /** 已送入编码器的有效音频时长（向下取整毫秒）。 */
     private fun durationMs(): Long {
         val format = activeFormat ?: return 0L
         return inputFrames * 1_000L / format.sampleRate
     }
 
-    /** 排空编码输出；返回写入结果（`Written` 或阶段化失败）。 */
     private fun drainOutputs(): EncoderWriteResult {
         while (true) {
             val buffer = try {
@@ -220,20 +189,15 @@ class AacChunkEncoder(
             } catch (error: Exception) {
                 return failWrite(EncoderStage.DRAIN, "取编码输出失败", error)
             } ?: return EncoderWriteResult.Written
-            val failure = handleOutput(buffer)
-            if (failure != null) {
-                return failWrite(failure.stage, failure.message, failure.cause)
-            }
+            val failure = handleOutput(buffer) ?: continue
+            return failWrite(failure.stage, failure.message, failure.cause)
         }
     }
 
-    /** 处理一段编码输出；返回失败描述或 null（成功）。 */
     private fun handleOutput(buffer: EncodedBuffer): EncoderFailure? {
         refreshCapability(fallback = activeFormat ?: return EncoderFailure(EncoderStage.DRAIN, "编码格式缺失"))
-        if (buffer.isCodecConfig || buffer.size == 0) {
-            // EOS 可能携带最后一段音频，只有零长 EOS 才跳过。
-            return null
-        }
+        // EOS 可能携带最后一段音频，只有零长 EOS 才跳过。
+        if (buffer.isCodecConfig || buffer.size == 0) return null
         val format = writeFormat ?: activeFormat
             ?: return EncoderFailure(EncoderStage.DRAIN, "编码格式缺失")
         return try {
@@ -244,11 +208,6 @@ class AacChunkEncoder(
         }
     }
 
-    /**
-     * 用编码器输出格式刷新实际参数；尚未产生输出格式时用 [fallback] 记录。
-     *
-     * 编码器名称始终来自平台编码器本身，不写死、不猜测。
-     */
     private fun refreshCapability(fallback: AudioEncoderFormat) {
         val actual = codec.actualFormat() ?: fallback
         writeFormat = actual
@@ -272,7 +231,6 @@ class AacChunkEncoder(
     private fun failSeal(stage: EncoderStage, message: String, cause: Throwable?): EncoderSealResult {
         releaseResources()
         state = EncoderState.FAILED
-        // 临时文件必须保留：调用方据此把块标为 SEAL_FAILED 并做恢复扫描。
         return EncoderSealResult.Failed(EncoderFailure(stage, message, cause), tempPath)
     }
 
@@ -285,11 +243,8 @@ class AacChunkEncoder(
 
     private companion object {
         const val MICROS_PER_SECOND: Long = 1_000_000L
-
-
         const val UNKNOWN_CODEC: String = "未上报"
 
-        /** 计算文件 SHA-256（小写十六进制）。 */
         fun sha256Of(file: File): String {
             val digest = MessageDigest.getInstance("SHA-256")
             FileInputStream(file).use { input ->
@@ -300,9 +255,7 @@ class AacChunkEncoder(
                     digest.update(buffer, 0, read)
                 }
             }
-            return digest.digest().joinToString("") { byte ->
-                "%02x".format(byte.toInt() and 0xff)
-            }
+            return digest.digest().joinToString("") { byte -> "%02x".format(byte.toInt() and 0xff) }
         }
     }
 }

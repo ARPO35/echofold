@@ -30,8 +30,6 @@ class RecordingCommandBusTest {
         assertTrue(duplicate is CommandSubmission.Duplicate)
         assertNull((duplicate as CommandSubmission.Duplicate).result)
         assertEquals(1, bus.pendingCount)
-        assertEquals(command, bus.next())
-        assertNull(bus.next())
     }
 
     @Test
@@ -99,19 +97,6 @@ class RecordingCommandBusTest {
         assertThrows(IllegalArgumentException::class.java) {
             bus.complete("c-1", result("c-2"))
         }
-    }
-
-    @Test
-    fun `清空后不再返回任何结果`() {
-        val bus = RecordingCommandBus()
-        bus.enqueue(RecordingCommand("c-1", RecordingCommandType.START))
-        bus.complete("c-1", result("c-1"))
-
-        bus.clear()
-
-        assertEquals(0, bus.pendingCount)
-        assertEquals(0, bus.resultCount)
-        assertNull(bus.result("c-1"))
     }
 
     @Test

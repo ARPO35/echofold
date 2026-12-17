@@ -8,15 +8,8 @@ import android.media.MediaMuxer
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
-/**
- * `MediaCodecList` 能力探测。
- *
- * 只返回真实支持 AAC-LC 编码的编码器：`supportedTypes` 命中 MIME，且
- * `profileLevels` 里包含 `AACObjectLC`。找不到返回 null，由 [AacChunkEncoder] 失败，
- * 不静默换用其它编码器或远端服务。
- */
+/** 只返回真实支持 AAC-LC 的编码器；找不到返回 null，不静默换用其它编码器。 */
 class MediaCodecCapabilitySource : EncoderCapabilitySource {
-
     override fun probe(mimeType: String): EncoderCaps? {
         val codecList = MediaCodecList(MediaCodecList.ALL_CODECS)
         for (info in codecList.codecInfos) {
@@ -30,31 +23,23 @@ class MediaCodecCapabilitySource : EncoderCapabilitySource {
             val audio = caps.audioCapabilities ?: continue
             val sampleRates = audio.supportedSampleRates.toSet()
             if (sampleRates.isEmpty()) continue
-            val supportsAacLc = caps.profileLevels.any {
-                it.profile == MediaCodecInfo.CodecProfileLevel.AACObjectLC
-            }
-            val platformRange = audio.bitrateRange
             return EncoderCaps(
                 codecName = info.name,
                 mimeType = mimeType,
                 supportedSampleRates = sampleRates,
-                bitRateRange = platformRange.lower..platformRange.upper,
+                bitRateRange = audio.bitrateRange.lower..audio.bitrateRange.upper,
                 maxChannelCount = audio.maxInputChannelCount,
-                supportsAacLc = supportsAacLc,
+                supportsAacLc = caps.profileLevels.any {
+                    it.profile == MediaCodecInfo.CodecProfileLevel.AACObjectLC
+                },
             )
         }
         return null
     }
 }
 
-/**
- * `MediaCodec` AAC 编码器包装。
- *
- * 关键点：输入缓冲按小端 PCM16 直接写入；输出格式变更时保存实际
- * `sampleRate/bitRate/channelCount/csd-0`，用于建轨与“不虚标”诊断。
- */
+/** `MediaCodec` AAC 编码器包装：小端 PCM16 输入，输出格式变更时保存实际参数与 csd-0。 */
 class MediaCodecAacEncoder : AudioEncoderCodec {
-
     private var codec: MediaCodec? = null
     private var requestedFormat: AudioEncoderFormat? = null
     private var outputFormat: AudioEncoderFormat? = null
@@ -64,44 +49,23 @@ class MediaCodecAacEncoder : AudioEncoderCodec {
     override val codecName: String get() = codec?.name ?: ""
 
     override fun configure(format: AudioEncoderFormat) {
-        val mediaFormat = MediaFormat.createAudioFormat(
-            format.mimeType,
-            format.sampleRate,
-            format.channelCount,
-        ).apply {
-            setInteger(MediaFormat.KEY_BIT_RATE, format.bitRate)
-            if (format.aacProfile == AacProfile.LC) {
-                setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
-            }
-            // 250ms 的单声道 PCM16 输入容量，足以吸收读取抖动。
-            setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, format.sampleRate / 4 * 2)
-        }
+        val mediaFormat = format.toMediaFormat(maxInputSize = format.sampleRate / 4 * 2)
         val created = MediaCodec.createEncoderByType(format.mimeType)
         codec = created
         created.configure(mediaFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         requestedFormat = format
     }
 
-    override fun start() {
-        requireCodec().start()
-    }
+    override fun start() = requireCodec().start()
 
     override fun queueInput(samples: ShortArray, offset: Int, length: Int, presentationTimeUs: Long) {
         val active = requireCodec()
-        var index = -1
-        for (attempt in 0 until INPUT_RETRY_COUNT) {
-            index = active.dequeueInputBuffer(INPUT_TIMEOUT_US)
-            if (index >= 0) break
-        }
-        if (index < 0) {
-            throw EncoderCodecException("编码器输入缓冲区持续不可用")
-        }
-        val buffer = active.getInputBuffer(index)
-            ?: throw EncoderCodecException("编码器输入缓冲区为空")
+        val index = dequeueInput(active)
+        if (index < 0) throw EncoderCodecException("编码器输入缓冲区持续不可用")
+        val buffer = active.getInputBuffer(index) ?: throw EncoderCodecException("编码器输入缓冲区为空")
         buffer.clear()
         buffer.order(ByteOrder.LITTLE_ENDIAN)
-        val shorts = buffer.asShortBuffer()
-        shorts.put(samples, offset, length)
+        buffer.asShortBuffer().put(samples, offset, length)
         active.queueInputBuffer(index, 0, length * BYTES_PER_SAMPLE, presentationTimeUs, 0)
         lastPresentationTimeUs = presentationTimeUs
     }
@@ -144,14 +108,8 @@ class MediaCodecAacEncoder : AudioEncoderCodec {
 
     override fun signalEndOfStream() {
         val active = requireCodec()
-        var index = -1
-        for (attempt in 0 until INPUT_RETRY_COUNT) {
-            index = active.dequeueInputBuffer(INPUT_TIMEOUT_US)
-            if (index >= 0) break
-        }
-        if (index < 0) {
-            throw EncoderCodecException("无可用输入缓冲区以发送 EOS")
-        }
+        val index = dequeueInput(active)
+        if (index < 0) throw EncoderCodecException("无可用输入缓冲区以发送 EOS")
         active.queueInputBuffer(
             index,
             0,
@@ -170,11 +128,16 @@ class MediaCodecAacEncoder : AudioEncoderCodec {
         active.release()
     }
 
+    private fun dequeueInput(active: MediaCodec): Int {
+        repeat(INPUT_RETRY_COUNT) {
+            val index = active.dequeueInputBuffer(INPUT_TIMEOUT_US)
+            if (index >= 0) return index
+        }
+        return -1
+    }
+
     private fun readFormat(mediaFormat: MediaFormat): AudioEncoderFormat {
-        val requested = requestedFormat
-            ?: throw EncoderCodecException("未配置编码格式就收到输出格式")
-        val sampleRate = mediaFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-        val channelCount = mediaFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+        val requested = requestedFormat ?: throw EncoderCodecException("未配置编码格式就收到输出格式")
         val bitRate = if (mediaFormat.containsKey(MediaFormat.KEY_BIT_RATE)) {
             mediaFormat.getInteger(MediaFormat.KEY_BIT_RATE)
         } else {
@@ -189,8 +152,8 @@ class MediaCodecAacEncoder : AudioEncoderCodec {
         }
         return AudioEncoderFormat(
             mimeType = mediaFormat.getString(MediaFormat.KEY_MIME) ?: requested.mimeType,
-            sampleRate = sampleRate,
-            channelCount = channelCount,
+            sampleRate = mediaFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE),
+            channelCount = mediaFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT),
             bitRate = bitRate,
             aacProfile = requested.aacProfile,
             codecSpecificData = csd,
@@ -208,14 +171,8 @@ class MediaCodecAacEncoder : AudioEncoderCodec {
     }
 }
 
-/**
- * `MediaMuxer` M4A 封装器。
- *
- * 首个样本到达时用编码器实际格式建轨并启动封装器；[finalizeAndClose] 先 stop 再 release，
- * 保证 moov 索引落盘。异常上抛由 [AacChunkEncoder] 转成 `FINALIZE` 阶段失败。
- */
+/** `MediaMuxer` M4A 封装器：首个样本到达时用实际格式建轨并启动，收尾先 stop 再 release。 */
 class MediaMuxerContainerWriter : AudioContainerWriter {
-
     private var muxer: MediaMuxer? = null
     private var trackIndex: Int = -1
     private var started: Boolean = false
@@ -238,9 +195,7 @@ class MediaMuxerContainerWriter : AudioContainerWriter {
 
     override fun finalizeAndClose() {
         val active = muxer ?: throw EncoderCodecException("封装器尚未创建")
-        if (!started) {
-            throw EncoderCodecException("没有任何编码样本，无法收尾 M4A")
-        }
+        if (!started) throw EncoderCodecException("没有任何编码样本，无法收尾 M4A")
         active.stop()
         active.release()
         muxer = null
@@ -258,31 +213,25 @@ class MediaMuxerContainerWriter : AudioContainerWriter {
     }
 }
 
-/** 把采集侧格式转成 `MediaFormat`（AAC 需要把 csd-0 作为 ByteBuffer 写入）。 */
-internal fun AudioEncoderFormat.toMediaFormat(): MediaFormat {
+/** 把采集侧格式转成 `MediaFormat`；AAC 需要把 csd-0 作为 ByteBuffer 写入。 */
+internal fun AudioEncoderFormat.toMediaFormat(maxInputSize: Int? = null): MediaFormat {
     val mediaFormat = MediaFormat.createAudioFormat(mimeType, sampleRate, channelCount)
     mediaFormat.setInteger(MediaFormat.KEY_BIT_RATE, bitRate)
     if (aacProfile == AacProfile.LC) {
         mediaFormat.setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
     }
-    codecSpecificData?.let { csd ->
-        mediaFormat.setByteBuffer("csd-0", ByteBuffer.wrap(csd))
-    }
+    maxInputSize?.let { mediaFormat.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, it) }
+    codecSpecificData?.let { csd -> mediaFormat.setByteBuffer("csd-0", ByteBuffer.wrap(csd)) }
     return mediaFormat
 }
 
 /** 平台编码/封装调用失败的内部异常；由 [AacChunkEncoder] 归类到具体阶段。 */
 class EncoderCodecException(message: String, cause: Throwable? = null) : Exception(message, cause)
 
-/**
- * 生产用的块编码器工厂：每次 `create()` 都构造一套全新的 `MediaCodec` + `MediaMuxer`。
- *
- * 路径由块占位协议提供，工厂不生成、不复用临时路径。
- */
+/** 每次 `create()` 构造全新的 `MediaCodec` + `MediaMuxer`，禁止复用已封存实例。 */
 class AndroidAacChunkEncoderFactory(
     private val capabilitySource: EncoderCapabilitySource = MediaCodecCapabilitySource(),
 ) : CaptureChunkEncoderFactory {
-
     override fun create(): CaptureChunkEncoder = AacChunkEncoder(
         codec = MediaCodecAacEncoder(),
         writer = MediaMuxerContainerWriter(),
@@ -290,7 +239,6 @@ class AndroidAacChunkEncoderFactory(
     )
 }
 
-/** 块编码器工厂：每次新块都要全新编码器，禁止复用已封存的实例。 */
 fun interface CaptureChunkEncoderFactory {
     fun create(): CaptureChunkEncoder
 }

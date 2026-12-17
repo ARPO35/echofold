@@ -6,7 +6,7 @@ import com.echofold.core.asr.engine.PcmFrame
 import com.echofold.core.model.AudioChunk
 import com.echofold.core.model.ChunkState
 
-/** 将识别器的真实文字回调编码为有序、带音频来源的会话事件。 */
+/** 将识别器真实文字回调编码为有序、带音频来源的会话事件。 */
 class SessionAsrEventPublisher(
     private val sessionId: String,
     private val model: ModelRef,
@@ -15,7 +15,7 @@ class SessionAsrEventPublisher(
     private val wallClockMs: () -> Long = System::currentTimeMillis,
     startSeq: Long = 0L,
 ) {
-    // 续录旧会话必须从已有事件尾部继续，避免 finalId/seq 与旧证据重复。
+    // 续录从已有事件尾部继续，避免 finalId/seq 与旧证据重复。
     private var nextSeq = startSeq
     private var latestFrame: PcmFrame? = null
     private var segmentStart: PcmFrame? = null
@@ -32,8 +32,8 @@ class SessionAsrEventPublisher(
     fun partial(text: String) {
         if (text.isBlank() || text == lastPartial) return
         val frame = latestFrame ?: return
-        val startMs = segmentStart!!.capturedStartMs
-        val endMs = maxOf(startMs, frameEndMs(frame))
+        val startFrame = segmentStart ?: frame
+        val (startMs, endMs) = segmentRange(startFrame, frame)
         val event = AsrEvent.Partial(
             sessionId = sessionId,
             generation = 0,
@@ -58,8 +58,7 @@ class SessionAsrEventPublisher(
             return
         }
         val startFrame = segmentStart ?: frame
-        val startMs = startFrame.capturedStartMs
-        val endMs = maxOf(startMs, frameEndMs(frame))
+        val (startMs, endMs) = segmentRange(startFrame, frame)
         val referencedChunks = chunksFor(startMs, endMs)
             .filter { chunk ->
                 val chunkStart = chunk.capturedStartMs
@@ -94,6 +93,11 @@ class SessionAsrEventPublisher(
         nextSeq++
         resetSegment()
         check(accepted) { "ASR 事件队列已满，FINAL 已暂存并停止会话" }
+    }
+
+    private fun segmentRange(startFrame: PcmFrame, endFrame: PcmFrame): Pair<Long, Long> {
+        val startMs = startFrame.capturedStartMs
+        return startMs to maxOf(startMs, frameEndMs(endFrame))
     }
 
     private fun resetSegment() {
