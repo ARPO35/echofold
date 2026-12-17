@@ -196,26 +196,6 @@ class FakeEncoder(
     }
 }
 
-/** 固定容量预算：`reserve` 可失败，`release` 归还额度，并记录调用顺序。 */
-class FixedSpaceBudget(private val capacity: Long) : SpaceBudget {
-    var used: Long = 0L
-        private set
-
-    val calls = mutableListOf<String>()
-
-    override fun reserve(bytes: Long): Boolean {
-        calls += "reserve($bytes)"
-        if (used + bytes > capacity) return false
-        used += bytes
-        return true
-    }
-
-    override fun release(bytes: Long) {
-        calls += "release($bytes)"
-        used = (used - bytes).coerceAtLeast(0L)
-    }
-}
-
 /** 伪容器探测器：按路径返回预置报告，未登记路径视为不可解析。 */
 class FakeProbe(private val reports: Map<String, ProbeReport> = emptyMap()) : ChunkContainerProbe {
     override fun probe(path: String): ProbeReport =

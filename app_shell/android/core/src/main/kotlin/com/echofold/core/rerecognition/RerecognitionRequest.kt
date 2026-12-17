@@ -12,11 +12,11 @@ import com.echofold.core.model.requireRange
  * 按采集顺序排列的音频块引用、会话固定模型与配置哈希、跳读世代。构造后不得重排、合并或裁剪：
  * [sourceFinalIds] 的顺序就是证据顺序，[chunkIds] 的顺序就是音频采集顺序。
  *
- * [sourceFinalIds] 允许为空：GAP 段不引用 FINAL（见 `TranscriptSegment` 不变量），
- * 它的重识别输入是 [capturedStartMs]/[capturedEndMs] 与 [chunkIds] 描述的跳过区间，
+ * [sourceFinalIds] 允许为空：GAP 段不引用 FINAL，它的重识别输入是
+ * [capturedStartMs]/[capturedEndMs] 与 [chunkIds] 描述的跳过区间，
  * 此时来源集合是该 GAP 自身的不可变 L0 证据版本。
  *
- * 幂等键由 [RerecognitionKey.of] 派生；[generation] 不参与键，
+ * [generation] 不参与幂等键派生，
  * 只用于完成时判断结果是否已落后于该段当前世代。
  */
 data class RerecognitionRequest(

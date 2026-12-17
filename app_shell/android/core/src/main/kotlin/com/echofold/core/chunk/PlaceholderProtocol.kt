@@ -50,7 +50,7 @@ sealed interface PlaceholderOutcome {
  * - 任一阶段失败都**保持 `BLOCKED`**（本类从不调用 [ChunkDispatchGate.resume]）；
  * - 占位提交之前失败：不写仓储、不创建编码器；
  * - 占位提交之后失败：把块落为 `SEAL_FAILED` 并保留临时文件与失败阶段，不标 `OPEN`/`SEALED`；
- * - 序号与临时路径一经尝试即作废，重试必须使用下一个序号（由 [ChunkSwitcher] 保证单调）。
+ * - 序号与临时路径一经尝试即作废，重试必须使用下一个序号（由调用方保证单调）。
  */
 class PlaceholderProtocol(
     private val repository: ChunkRepository,

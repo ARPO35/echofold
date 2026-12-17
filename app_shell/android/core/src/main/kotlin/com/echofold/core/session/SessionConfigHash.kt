@@ -8,7 +8,7 @@ import java.security.MessageDigest
  * 会话固定识别配置的稳定哈希。
  *
  * 会话开始时把 `ModelRef + AsrConfig` 序列化为规范字符串并取 SHA-256；实时识别与所有重识别任务
- * 都用同一哈希对账。字段顺序固定，版本号风格与 [com.echofold.core.model.SourceSet] 一致。
+ * 都用同一哈希对账。字段顺序固定。
  */
 object SessionConfigHash {
     /** 计算配置哈希；无模型时返回 `null`（仅录音会话）。 */

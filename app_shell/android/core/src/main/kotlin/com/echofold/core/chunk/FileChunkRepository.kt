@@ -2,21 +2,23 @@ package com.echofold.core.chunk
 
 import com.echofold.core.model.AudioChunk
 import com.echofold.core.model.ChunkState
+import com.echofold.core.model.storeInt
+import com.echofold.core.model.storeLong
+import com.echofold.core.model.storeOptionalInt
+import com.echofold.core.model.storeOptionalLong
+import com.echofold.core.model.storeOptionalString
+import com.echofold.core.model.storePutNullable
+import com.echofold.core.model.storeString
+import com.echofold.core.model.writeJsonAtomically
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.longOrNull
 import java.io.File
-import java.io.FileOutputStream
 import java.io.IOException
-import java.nio.file.AtomicMoveNotSupportedException
-import java.nio.file.Files
-import java.nio.file.StandardCopyOption
 
 /**
  * 文件版块仓储：单文件 JSON + 临时文件改名，满足 [ChunkRepository] 的原子占位约束。
@@ -141,22 +143,7 @@ class FileChunkRepository(
                 put("schema", JsonPrimitive(SCHEMA))
                 put("chunks", JsonArray(next.map { encodeChunk(it) }))
             }.toString()
-        val parent = file.absoluteFile.parentFile
-            ?: throw IOException("无法确定块仓储父目录：$file")
-        if (!parent.isDirectory && !parent.mkdirs() && !parent.isDirectory) {
-            throw IOException("无法创建块仓储目录：$parent")
-        }
-        val temp = File(parent, "${file.name}.tmp-${System.nanoTime()}")
-        try {
-            FileOutputStream(temp).use { stream ->
-                stream.write(payload.toByteArray(Charsets.UTF_8))
-                stream.flush()
-                stream.fd.sync()
-            }
-            moveAtomically(temp, file)
-        } finally {
-            if (temp.exists()) temp.delete()
-        }
+        writeJsonAtomically(file, payload, LABEL)
         rows = next
     }
 
@@ -174,19 +161,19 @@ class FileChunkRepository(
             put("chunkSeq", JsonPrimitive(chunk.chunkSeq))
             put("state", JsonPrimitive(chunk.state.name))
             put("tempPath", JsonPrimitive(chunk.tempPath))
-            putNullable("finalPath", chunk.finalPath)
+            this.putNullable("finalPath", chunk.finalPath)
             put("createdAtUtcMs", JsonPrimitive(chunk.createdAtUtcMs))
-            putNullable("sealedAtUtcMs", chunk.sealedAtUtcMs)
-            putNullable("captureStartedMonoNs", chunk.captureStartedMonoNs)
-            putNullable("captureEndedMonoNs", chunk.captureEndedMonoNs)
-            putNullable("capturedStartMs", chunk.capturedStartMs)
-            putNullable("capturedEndMs", chunk.capturedEndMs)
-            putNullable("codec", chunk.codec)
-            putNullable("sampleRate", chunk.sampleRate)
-            putNullable("bitRate", chunk.bitRate)
-            putNullable("durationMs", chunk.durationMs)
-            putNullable("checksum", chunk.checksum)
-            putNullable("failureStage", chunk.failureStage)
+            this.putNullable("sealedAtUtcMs", chunk.sealedAtUtcMs)
+            this.putNullable("captureStartedMonoNs", chunk.captureStartedMonoNs)
+            this.putNullable("captureEndedMonoNs", chunk.captureEndedMonoNs)
+            this.putNullable("capturedStartMs", chunk.capturedStartMs)
+            this.putNullable("capturedEndMs", chunk.capturedEndMs)
+            this.putNullable("codec", chunk.codec)
+            this.putNullable("sampleRate", chunk.sampleRate)
+            this.putNullable("bitRate", chunk.bitRate)
+            this.putNullable("durationMs", chunk.durationMs)
+            this.putNullable("checksum", chunk.checksum)
+            this.putNullable("failureStage", chunk.failureStage)
             put("resourceEpoch", JsonPrimitive(chunk.resourceEpoch))
         }
 
@@ -215,71 +202,23 @@ class FileChunkRepository(
             resourceEpoch = obj.requireLong("resourceEpoch"),
         )
 
-    private fun JsonObject.requireString(key: String): String {
-        val primitive = this[key] as? JsonPrimitive ?: throw IllegalStateException("块仓储缺少 $key")
-        if (!primitive.isString) throw IllegalStateException("块仓储 $key 必须是字符串")
-        return primitive.content
-    }
+    private fun JsonObject.requireString(key: String): String = this.storeString(key, LABEL)
 
-    private fun JsonObject.optionalString(key: String): String? {
-        val element = this[key] ?: return null
-        if (element is JsonNull) return null
-        val primitive = element as? JsonPrimitive ?: throw IllegalStateException("块仓储 $key 必须是字符串")
-        if (!primitive.isString) throw IllegalStateException("块仓储 $key 必须是字符串")
-        return primitive.content
-    }
+    private fun JsonObject.optionalString(key: String): String? = this.storeOptionalString(key, LABEL)
 
-    private fun JsonObject.requireLong(key: String): Long =
-        optionalLong(key) ?: throw IllegalStateException("块仓储缺少 $key")
+    private fun JsonObject.requireLong(key: String): Long = this.storeLong(key, LABEL)
 
-    private fun JsonObject.requireInt(key: String): Int {
-        val value = requireLong(key)
-        if (value < Int.MIN_VALUE || value > Int.MAX_VALUE) throw IllegalStateException("块仓储 $key 超出 Int 范围：$value")
-        return value.toInt()
-    }
+    private fun JsonObject.requireInt(key: String): Int = this.storeInt(key, LABEL)
 
-    private fun JsonObject.optionalInt(key: String): Int? {
-        val value = optionalLong(key) ?: return null
-        if (value < Int.MIN_VALUE || value > Int.MAX_VALUE) throw IllegalStateException("块仓储 $key 超出 Int 范围：$value")
-        return value.toInt()
-    }
+    private fun JsonObject.optionalInt(key: String): Int? = this.storeOptionalInt(key, LABEL)
 
-    private fun JsonObject.optionalLong(key: String): Long? {
-        val element = this[key] ?: return null
-        if (element is JsonNull) return null
-        val primitive = element as? JsonPrimitive ?: throw IllegalStateException("块仓储 $key 必须是数字")
-        if (!primitive.isString) {
-            return primitive.longOrNull ?: throw IllegalStateException("块仓储 $key 必须是整数")
-        }
-        return primitive.content.toLongOrNull() ?: throw IllegalStateException("块仓储 $key 必须是整数")
-    }
+    private fun JsonObject.optionalLong(key: String): Long? = this.storeOptionalLong(key, LABEL)
 
-    private fun kotlinx.serialization.json.JsonObjectBuilder.putNullable(key: String, value: Any?) {
-        if (value == null) {
-            put(key, JsonNull)
-        } else if (value is Long) {
-            put(key, JsonPrimitive(value))
-        } else if (value is Int) {
-            put(key, JsonPrimitive(value))
-        } else {
-            put(key, JsonPrimitive(value.toString()))
-        }
-    }
-
-    private fun moveAtomically(source: File, target: File) {
-        try {
-            Files.move(
-                source.toPath(),
-                target.toPath(),
-                StandardCopyOption.ATOMIC_MOVE,
-                StandardCopyOption.REPLACE_EXISTING,
-            )
-        } catch (_: AtomicMoveNotSupportedException) {
-            Files.move(source.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
-        }
-    }
+    private fun kotlinx.serialization.json.JsonObjectBuilder.putNullable(key: String, value: Any?) =
+        this.storePutNullable(key, value)
 
     private companion object {
+        const val LABEL = "块仓储"
         const val SCHEMA = "echofold.audio-chunks.v1"
     }
 }

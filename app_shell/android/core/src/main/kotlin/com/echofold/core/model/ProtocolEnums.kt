@@ -44,18 +44,6 @@ enum class SessionStatus {
 /** 采集分发状态；`BLOCKED` 表示停止向 ASR/AAC 分发新 PCM。 */
 enum class DispatchState { RUNNING, BLOCKED }
 
-/** 转写段类型：普通文字段或显式转写缺口。 */
-enum class SegmentKind { TEXT, GAP }
-
-/** 转写版本类型；L0 证据与各类生成物共用同一版本表。 */
-enum class VersionKind { ASR, GAP, AI, USER }
-
-/** 来源版本类型，参与 `sourceSetHash` 的规范 JSON。 */
-enum class SourceKind { FINAL, AI, USER, GAP }
-
-/** 转写缺口的唯一原因：ASR 排队时延超过跳读阈值。 */
-enum class GapReason { ASR_OVERLOAD }
-
 /**
  * 时钟锚点质量。
  *

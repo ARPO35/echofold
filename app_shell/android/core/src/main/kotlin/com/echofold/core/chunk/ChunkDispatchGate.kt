@@ -14,8 +14,6 @@ class ChunkDispatchGate(initial: DispatchState = DispatchState.BLOCKED) {
     var state: DispatchState = initial
         private set
 
-    val isBlocked: Boolean get() = state == DispatchState.BLOCKED
-
     /** 冻结切点；重复调用幂等。 */
     fun block() {
         state = DispatchState.BLOCKED

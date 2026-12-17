@@ -7,9 +7,9 @@ import java.security.MessageDigest
  *
  * 共享契约要求 `sourceSetHash` 由“键固定顺序、无空白、UTF-8、数组顺序保留”的规范 JSON
  * 计算 SHA-256，并输出小写十六进制。这里手写编码而不是复用通用 JSON 库，是为了让
- * 键顺序、数字格式与转义规则完全确定，任何实现漂移都会让同一来源集合得到不同哈希。
+ * 键顺序、数字格式与转义规则完全确定，任何实现漂移都会让同一输入得到不同哈希/签名字节。
  */
-internal object CanonicalJson {
+object CanonicalJson {
     private const val HEX_DIGITS = "0123456789abcdef"
 
     /** 以 JSON 字符串字面量转义；控制字符使用 `\u00XX`，非 ASCII 字符按 UTF-8 原样保留。 */
@@ -25,16 +25,30 @@ internal object CanonicalJson {
                 ch == '\t' -> builder.append("\\t")
                 ch == '\b' -> builder.append("\\b")
                 ch == '\u000C' -> builder.append("\\f")
-                ch < ' ' -> builder
-                    .append("\\u00")
-                    .append(HEX_DIGITS[(ch.code shr 4) and 0xF])
-                    .append(HEX_DIGITS[ch.code and 0xF])
+                ch.code < 0x20 ->
+                    builder
+                        .append("\\u00")
+                        .append(HEX_DIGITS[(ch.code shr 4) and 0xF])
+                        .append(HEX_DIGITS[ch.code and 0xF])
                 else -> builder.append(ch)
             }
         }
         builder.append('"')
         return builder.toString()
     }
+
+    /** 编码字符串数组，顺序保持不变。 */
+    fun stringArray(values: List<String>): String =
+        values.joinToString(separator = ",", prefix = "[", postfix = "]") { quote(it) }
+
+    /** 编码 64 位整数（十进制、无前导零）。 */
+    fun number(value: Long): String = value.toString()
+
+    /** 编码规范对象；调用方按字典序提供键值对，保证跨平台字节一致。 */
+    fun jsonObject(entries: List<Pair<String, String>>): String =
+        entries.joinToString(separator = ",", prefix = "{", postfix = "}") { (key, encodedValue) ->
+            quote(key) + ":" + encodedValue
+        }
 
     /** 对 UTF-8 字节计算 SHA-256，返回 64 位小写十六进制。 */
     fun sha256Hex(utf8: String): String {

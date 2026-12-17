@@ -5,22 +5,20 @@ import com.echofold.core.model.ClockQuality
 import com.echofold.core.model.DispatchState
 import com.echofold.core.model.RecordingSession
 import com.echofold.core.model.SessionStatus
+import com.echofold.core.model.storeOptionalLong
+import com.echofold.core.model.storeOptionalString
+import com.echofold.core.model.storePutNullable
+import com.echofold.core.model.storeString
+import com.echofold.core.model.writeJsonAtomically
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.longOrNull
 import java.io.File
-import java.io.FileOutputStream
 import java.io.IOException
-import java.nio.file.AtomicMoveNotSupportedException
-import java.nio.file.Files
-import java.nio.file.StandardCopyOption
 
 /**
  * 文件版会话仓储：`session.create` 持久化会话身份与固定模型，重启后可继续对账。
@@ -89,14 +87,6 @@ class FileSessionStore(
         updated
     }
 
-    /** 仍未结束的会话（录音/暂停/停止中），用于租约恢复。 */
-    fun activeSessionIds(): Set<String> = synchronized(lock) {
-        sessions
-            .filter { it.status == SessionStatus.RECORDING || it.status == SessionStatus.PAUSED || it.status == SessionStatus.STOPPING }
-            .map { it.id }
-            .toSet()
-    }
-
     private fun RecordingSession.sameIdentity(other: RecordingSession): Boolean =
         modelId == other.modelId &&
             modelVersion == other.modelVersion &&
@@ -133,21 +123,7 @@ class FileSessionStore(
                 put("schema", JsonPrimitive(SCHEMA))
                 put("sessions", JsonArray(next.map { encodeSession(it) }))
             }.toString()
-        val parent = file.absoluteFile.parentFile ?: throw IOException("无法确定会话仓储父目录：$file")
-        if (!parent.isDirectory && !parent.mkdirs() && !parent.isDirectory) {
-            throw IOException("无法创建会话仓储目录：$parent")
-        }
-        val temp = File(parent, "${file.name}.tmp-${System.nanoTime()}")
-        try {
-            FileOutputStream(temp).use { stream ->
-                stream.write(payload.toByteArray(Charsets.UTF_8))
-                stream.flush()
-                stream.fd.sync()
-            }
-            moveAtomically(temp, file)
-        } finally {
-            if (temp.exists()) temp.delete()
-        }
+        writeJsonAtomically(file, payload, LABEL)
         sessions = next
     }
 
@@ -157,10 +133,10 @@ class FileSessionStore(
             put("status", JsonPrimitive(session.status.name))
             put("dispatchState", JsonPrimitive(session.dispatchState.name))
             put("createdAtUtcMs", JsonPrimitive(session.createdAtUtcMs))
-            putNullable("modelId", session.modelId)
-            putNullable("modelVersion", session.modelVersion)
-            putNullable("installationId", session.installationId)
-            putNullable("asrConfigHash", session.asrConfigHash)
+            this.storePutNullable("modelId", session.modelId)
+            this.storePutNullable("modelVersion", session.modelVersion)
+            this.storePutNullable("installationId", session.installationId)
+            this.storePutNullable("asrConfigHash", session.asrConfigHash)
             put("activeChunkSeq", JsonPrimitive(session.activeChunkSeq))
             put(
                 "clockAnchor",
@@ -197,56 +173,22 @@ class FileSessionStore(
     private fun <T : Enum<T>> enumValue(raw: String, values: List<T>, field: String): T =
         values.firstOrNull { it.name == raw } ?: throw IllegalStateException("会话仓储 $field 非法：$raw")
 
-    private fun JsonObject.requireString(key: String): String {
-        val primitive = this[key] as? JsonPrimitive ?: throw IllegalStateException("会话仓储缺少 $key")
-        if (!primitive.isString) throw IllegalStateException("会话仓储 $key 必须是字符串")
-        return primitive.content
-    }
+    private fun JsonObject.requireString(key: String): String = this.storeString(key, LABEL)
 
-    private fun JsonObject.optionalString(key: String): String? {
-        val element = this[key] ?: return null
-        if (element is JsonNull) return null
-        val primitive = element as? JsonPrimitive ?: throw IllegalStateException("会话仓储 $key 必须是字符串")
-        if (!primitive.isString) throw IllegalStateException("会话仓储 $key 必须是字符串")
-        return primitive.content
-    }
+    private fun JsonObject.optionalString(key: String): String? = this.storeOptionalString(key, LABEL)
 
     private fun JsonObject.requireLong(key: String): Long =
-        optionalLong(key) ?: throw IllegalStateException("会话仓储缺少 $key")
+        this.storeOptionalLong(key, LABEL, nullAsMissing = false)
+            ?: throw IllegalStateException("${LABEL}缺少 $key")
 
     private fun JsonObject.requireInt(key: String): Int {
         val value = requireLong(key)
-        if (value < Int.MIN_VALUE || value > Int.MAX_VALUE) throw IllegalStateException("会话仓储 $key 超出 Int 范围：$value")
+        if (value < Int.MIN_VALUE || value > Int.MAX_VALUE) throw IllegalStateException("$LABEL $key 超出 Int 范围：$value")
         return value.toInt()
     }
 
-    private fun JsonObject.optionalLong(key: String): Long? {
-        val element = this[key] ?: return null
-        val primitive = element as? JsonPrimitive ?: throw IllegalStateException("会话仓储 $key 必须是数字")
-        if (!primitive.isString) {
-            return primitive.longOrNull ?: throw IllegalStateException("会话仓储 $key 必须是整数")
-        }
-        return primitive.content.toLongOrNull() ?: throw IllegalStateException("会话仓储 $key 必须是整数")
-    }
-
-    private fun JsonObjectBuilder.putNullable(key: String, value: String?) {
-        put(key, value?.let { JsonPrimitive(it) } ?: JsonNull)
-    }
-
-    private fun moveAtomically(source: File, target: File) {
-        try {
-            Files.move(
-                source.toPath(),
-                target.toPath(),
-                StandardCopyOption.ATOMIC_MOVE,
-                StandardCopyOption.REPLACE_EXISTING,
-            )
-        } catch (_: AtomicMoveNotSupportedException) {
-            Files.move(source.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
-        }
-    }
-
     private companion object {
+        const val LABEL = "会话仓储"
         const val SCHEMA = "echofold.sessions.v1"
     }
 }

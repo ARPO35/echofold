@@ -1,6 +1,5 @@
 package com.echofold.core.model
 
-import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertDoesNotThrow
@@ -58,35 +57,6 @@ class ModelInvariantTest {
         resourceEpoch = 1L,
     )
 
-    private fun textSegment(sourceFinalIds: List<String> = listOf("final-1")) = TranscriptSegment(
-        id = "segment-1",
-        sessionId = "session-1",
-        kind = SegmentKind.TEXT,
-        sourceFinalIds = sourceFinalIds,
-        finalizedAtUtcMs = 1_700_000_001_000L,
-        captureStartedMonoNs = 1_000_000_000L,
-        captureEndedMonoNs = 2_000_000_000L,
-        capturedStartMs = 0L,
-        capturedEndMs = 1_000L,
-        gapReason = null,
-    )
-
-    private fun gapSegment(
-        sourceFinalIds: List<String> = emptyList(),
-        reason: GapReason? = GapReason.ASR_OVERLOAD,
-    ) = TranscriptSegment(
-        id = "segment-gap",
-        sessionId = "session-1",
-        kind = SegmentKind.GAP,
-        sourceFinalIds = sourceFinalIds,
-        finalizedAtUtcMs = 1_700_000_001_000L,
-        captureStartedMonoNs = 1_000_000_000L,
-        captureEndedMonoNs = 2_000_000_000L,
-        capturedStartMs = 0L,
-        capturedEndMs = 15_001L,
-        gapReason = reason,
-    )
-
     @Test
     fun `合法模型可以构造`() {
         assertDoesNotThrow { anchor() }
@@ -99,23 +69,6 @@ class ModelInvariantTest {
                 finalPath = "audio/chunk-0.m4a",
                 sealedAtUtcMs = 1_700_000_060_000L,
                 checksum = "abc123",
-            )
-        }
-        assertDoesNotThrow { textSegment() }
-        assertDoesNotThrow { gapSegment() }
-        assertDoesNotThrow {
-            TranscriptVersion(
-                id = "version-1",
-                segmentId = "segment-1",
-                kind = VersionKind.ASR,
-                text = "你好",
-                parentVersionId = null,
-                modelId = "x-asr-480ms-int8",
-                modelVersion = "1.2.0",
-                finalizedAtUtcMs = 1_700_000_001_000L,
-                createdAtUtcMs = 1_700_000_002_000L,
-                captureStartMs = 0L,
-                captureEndMs = 1_000L,
             )
         }
     }
@@ -188,75 +141,5 @@ class ModelInvariantTest {
         assertThrows(IllegalArgumentException::class.java) {
             openChunk().copy(capturedStartMs = 2_000L, capturedEndMs = 1_000L)
         }
-    }
-
-    @Test
-    fun `TEXT 段必须有有序且不重复的来源`() {
-        assertThrows(IllegalArgumentException::class.java) { textSegment(sourceFinalIds = emptyList()) }
-        assertThrows(IllegalArgumentException::class.java) {
-            textSegment(sourceFinalIds = listOf("final-1", "final-1"))
-        }
-        assertThrows(IllegalArgumentException::class.java) {
-            textSegment(sourceFinalIds = listOf("final-1", " "))
-        }
-    }
-
-    @Test
-    fun `TEXT 段不得携带缺口原因`() {
-        assertThrows(IllegalArgumentException::class.java) {
-            textSegment().copy(gapReason = GapReason.ASR_OVERLOAD)
-        }
-    }
-
-    @Test
-    fun `GAP 段不引用 FINAL 且必须有缺口原因`() {
-        assertThrows(IllegalArgumentException::class.java) {
-            gapSegment(sourceFinalIds = listOf("final-1"))
-        }
-        assertThrows(IllegalArgumentException::class.java) { gapSegment(reason = null) }
-    }
-
-    @Test
-    fun `GAP 展示文本恒为字面量省略号`() {
-        assertEquals("...", TranscriptSegment.GAP_DISPLAY_TEXT)
-    }
-
-    @Test
-    fun `来源集合去重禁止且必须非空`() {
-        val ref = SourceVersionRef("segment-1", "version-1", SourceKind.FINAL)
-        assertThrows(IllegalArgumentException::class.java) { SourceSet(emptyList()) }
-        assertThrows(IllegalArgumentException::class.java) { SourceSet(listOf(ref, ref)) }
-        // 同一来源的不同版本同样非法：sourceId 是来源身份。
-        assertThrows(IllegalArgumentException::class.java) {
-            SourceSet(listOf(ref, SourceVersionRef("segment-1", "version-2", SourceKind.FINAL)))
-        }
-    }
-
-    @Test
-    fun `来源引用字段不能为空白`() {
-        assertThrows(IllegalArgumentException::class.java) {
-            SourceVersionRef(" ", "version-1", SourceKind.AI)
-        }
-        assertThrows(IllegalArgumentException::class.java) {
-            SourceVersionRef("segment-1", "", SourceKind.AI)
-        }
-    }
-
-    @Test
-    fun `版本父指针不能指向自身`() {
-        val version = TranscriptVersion(
-            id = "version-1",
-            segmentId = "segment-1",
-            kind = VersionKind.USER,
-            text = "校订后文字",
-            parentVersionId = null,
-            modelId = null,
-            modelVersion = null,
-            finalizedAtUtcMs = 0L,
-            createdAtUtcMs = 1L,
-            captureStartMs = 0L,
-            captureEndMs = 1L,
-        )
-        assertThrows(IllegalArgumentException::class.java) { version.copy(parentVersionId = "version-1") }
     }
 }
