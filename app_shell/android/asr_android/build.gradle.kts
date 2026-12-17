@@ -1,6 +1,5 @@
 plugins {
     id("com.android.library")
-    id("org.jetbrains.kotlin.android")
 }
 
 // ASR 侧 Android 绑定：模型清单信任、下载安装、租约管理与 sherpa-onnx 引擎适配。

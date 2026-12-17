@@ -35,7 +35,9 @@ make lint
 
 `FLUTTER`、`JAVA_HOME`、`ANDROID_HOME` 可覆盖工具位置；`-k` 会继续尝试其余目标，任一失败仍使总命令失败。
 
-项目工具版本：Flutter 3.47.9、Dart 3.13.7、JDK 21、Gradle wrapper 9.3.1、AGP 9.1.0、Kotlin 插件 2.4.0，源码 JVM 目标 17。`android/local.properties` 的 `sdk.dir` 与 `flutter.sdk` 须指向有效安装，此文件已被 `android/.gitignore` 忽略、不入库。更换 `FLUTTER` 时应同步核对 `flutter.sdk`，它决定 Gradle 加载的 Flutter 插件。
+项目工具版本：Flutter 3.47.9、Dart 3.13.7、JDK 21、Gradle wrapper 9.3.1、AGP 9.1.0、Kotlin 插件 2.4.0，源码 JVM 目标 17。`android/capture_android` 与 `android/asr_android` 使用 AGP 内置 Kotlin（`android.builtInKotlin=true`），`android/core` 继续使用 Kotlin JVM 插件 2.4.0；`android.newDsl=false` 是 Flutter 3.47.9 Gradle 插件的必需兼容项。`android/local.properties` 的 `sdk.dir` 与 `flutter.sdk` 须指向有效安装，此文件已被 `android/.gitignore` 忽略、不入库。更换 `FLUTTER` 时应同步核对 `flutter.sdk`，它决定 Gradle 加载的 Flutter 插件。
+
+当前 AGP 9.1.x 内置的 SDK 解析库只识别到 SDK package.xml v3，而本地 platform 36 使用 v4，构建会输出一条 SDK XML 版本警告（不影响产物）；消除它需要升级到 AGP 9.2.x，而后者要求 Gradle 9.4.1，超出 Flutter 3.47.9 支持的 Gradle 9.3.1 上限，因此暂保留该警告，待升级 Flutter 后随工具链一并处理。
 
 修改 `lib/data/echo_database.dart` 中的 drift schema 后，重新生成代码并执行静态检查和测试：
 

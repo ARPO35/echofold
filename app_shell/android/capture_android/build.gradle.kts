@@ -1,6 +1,5 @@
 plugins {
     id("com.android.library")
-    id("org.jetbrains.kotlin.android")
 }
 
 // 采集侧 Android 绑定的宿主模块：单路 PCM 分发、AudioRecord 封装、振幅采样、
