@@ -1,7 +1,7 @@
 /// 真实诊断汇总。
 ///
-/// 只填入 Drift 实际持久化的指标、原生 `diagnostics.summary` 实际返回的字段，以及调用方注入的
-/// 真实队列/LLM 状态；缺失一律省略，不用界面推断、常量或占位冒充实测。不读取正文、路径或密钥。
+/// 只填入 Drift 实际持久化的指标、原生 `diagnostics.summary` 实际返回的字段，以及调用方
+/// 注入的真实队列/LLM 状态；缺失一律省略，不用界面推断、常量或占位冒充实测。不读取正文、路径或密钥。
 library;
 
 import 'dart:io';
@@ -51,12 +51,9 @@ final class DiagnosticsService {
       // [PlatformInvoker] 只返回对象；字符串用于传递不可用原因，避免伪造空摘要。
       errors.add(nativeRaw);
     }
-
     final _DatabaseMetrics metrics = await database.transaction(() => _readDatabase());
-    final String? encoding = _nativeString(native, 'encoding') ?? metrics.encoding;
     final List<DiagnosticQueue> queues = await _readQueues(native);
     final String? llmStatus = _llmStatus == null ? null : await _safeString(_llmStatus);
-
     return DiagnosticSnapshot(
       appVersion: _appVersion(),
       deviceLabel: _deviceLabel(),
@@ -65,17 +62,14 @@ final class DiagnosticsService {
       chunks: metrics.chunks,
       queues: queues,
       gapRanges: metrics.gapRanges,
-      lossRanges: <String>[
-        ...metrics.lossRanges,
-        ..._nativeStringList(native, 'lossRanges'),
-      ],
+      lossRanges: <String>[...metrics.lossRanges, ..._nativeStringList(native, 'lossRanges')],
       errors: <String>[
         ...errors,
         ..._nativeStringList(native, 'errors'),
         ...metrics.errors,
       ],
       modelStatus: _nativeString(native, 'modelStatus'),
-      encoding: encoding,
+      encoding: _nativeString(native, 'encoding') ?? metrics.encoding,
       storageFreeBytes: _nativeInt(native, 'storageFreeBytes'),
       llmStatus: llmStatus,
     );
@@ -118,24 +112,21 @@ final class DiagnosticsService {
       final Object? highWatermark = item['highWatermark'];
       final Object? oldestAgeMs = item['oldestAgeMs'];
       final Object? rejected = item['rejected'];
-      if (name is! String ||
-          capacity is! int ||
-          depth is! int ||
-          highWatermark is! int ||
-          oldestAgeMs is! int ||
-          rejected is! int) {
-        continue;
-      }
-      queues.add(
-        DiagnosticQueue(
+      if (name is String &&
+          capacity is int &&
+          depth is int &&
+          highWatermark is int &&
+          oldestAgeMs is int &&
+          rejected is int) {
+        queues.add(DiagnosticQueue(
           name: name,
           capacity: capacity,
           depth: depth,
           highWatermark: highWatermark,
           oldestAgeMs: oldestAgeMs,
           rejected: rejected,
-        ),
-      );
+        ));
+      }
     }
     return queues;
   }
@@ -169,7 +160,7 @@ final class DiagnosticsService {
 
     final List<QueryRow> chunkRows = await database.customSelect(
       'SELECT id, session_id, chunk_seq, state, duration_ms, bit_rate, sample_rate, '
-      'failure_stage, captured_start_ms, captured_end_ms FROM audio_chunks '
+      'codec, failure_stage, captured_start_ms, captured_end_ms FROM audio_chunks '
       'ORDER BY session_id, chunk_seq',
     ).get();
     final List<AudioChunkRecord> chunks = <AudioChunkRecord>[
@@ -247,16 +238,8 @@ final class DiagnosticsService {
       state == ChunkState.corrupt.wireName ||
       state == ChunkState.sealFailed.wireName;
 
-  String _lossRange(
-    String sessionId,
-    int chunkSeq,
-    String state,
-    int? startMs,
-    int? endMs,
-  ) {
-    if (startMs == null || endMs == null) {
-      return '$sessionId #$chunkSeq $state';
-    }
+  String _lossRange(String sessionId, int chunkSeq, String state, int? startMs, int? endMs) {
+    if (startMs == null || endMs == null) return '$sessionId #$chunkSeq $state';
     return '$sessionId #$chunkSeq ${formatDuration(startMs)}–${formatDuration(endMs)} $state';
   }
 
@@ -303,5 +286,4 @@ final class _DatabaseMetrics {
   final String? encoding;
 }
 
-String _defaultDeviceLabel() =>
-    '${Platform.operatingSystem} ${Platform.operatingSystemVersion}';
+String _defaultDeviceLabel() => '${Platform.operatingSystem} ${Platform.operatingSystemVersion}';

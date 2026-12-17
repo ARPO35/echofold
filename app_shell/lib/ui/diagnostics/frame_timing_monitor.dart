@@ -1,12 +1,7 @@
 /// Flutter 性能采样与叠图：只用本地帧回调、`/proc` 与设备开放 sysfs。
 ///
-/// 设计约束：
-/// - 总开关默认关；开启才注册所需的帧时间/帧生产回调与采样计时器，关闭立即解绑。
-/// - 构建/光栅耗时来自 `SchedulerBinding.addTimingsCallback`；应用帧率来自真实帧生产
-///   （persistent frame callback 计数），不是把光栅耗时冒充帧率。
-/// - CPU 是进程自身 CPU 时间增量 / 墙钟增量（100% = 单核）；GPU 只读设备真实
-///   busy/load 节点，读不到返回 `null`（界面显示“—”），绝不报假 0。
-/// - 固定环形缓冲；收到样本只安排一次“搭下一次自然帧”的刷新，不自激造帧。
+/// 总开关默认关；开启才注册回调与采样计时器，关闭立即解绑。CPU 为进程自身 CPU 时间
+/// 增量 / 墙钟增量（100% = 单核）；GPU 只读真实 busy/load 节点，读不到为 `null`（显示“—”）。
 library;
 
 import 'dart:async';
@@ -38,24 +33,52 @@ const Set<PerformanceMetric> defaultPerformanceMetrics = <PerformanceMetric>{
   PerformanceMetric.raster,
 };
 
-/// 一条帧耗时样本；单位毫秒。
-@immutable
-final class FrameTimingSample {
-  const FrameTimingSample({required this.buildMs, required this.rasterMs});
+/// 性能折线图默认时间窗口。
+const Duration defaultPerformanceWindow = Duration(seconds: 3);
+const Duration minPerformanceWindow = Duration(seconds: 1);
+const Duration maxPerformanceWindow = Duration(seconds: 10);
 
-  final double buildMs;
-  final double rasterMs;
+/// 60Hz 连续刷新周期（约 16 ms）。
+const Duration performanceRefreshInterval = Duration(milliseconds: 16);
+
+/// 文字摘要更新节流间隔；画布绘制不受此限制。
+const Duration performanceSummaryUpdateInterval = Duration(milliseconds: 100);
+
+/// 一条带采样时刻的指标样本；时刻来自 [PerformanceClock.elapsed]。
+@immutable
+final class MetricSample {
+  const MetricSample({required this.at, required this.value});
+
+  final Duration at;
+  final double value;
+}
+
+/// 指标文字摘要：当前值与窗口内最高的两个真实样本（无数据为 `null`）。
+@immutable
+final class MetricDisplay {
+  const MetricDisplay({this.current, this.topFirst, this.topSecond});
+
+  final double? current;
+  final double? topFirst;
+  final double? topSecond;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is MetricDisplay &&
+          other.current == current &&
+          other.topFirst == topFirst &&
+          other.topSecond == topSecond;
+
+  @override
+  int get hashCode => Object.hash(current, topFirst, topSecond);
 }
 
 /// 帧回调所需的绑定能力；测试注入假实现即可断言注册/解绑与去重。
 abstract interface class FrameTimingsSource {
   void addTimingsCallback(TimingsCallback callback);
-
   void removeTimingsCallback(TimingsCallback callback);
-
-  /// 返回回调 id，便于在关闭时取消尚未执行的等待回调。
   int scheduleFrameCallback(FrameCallback callback, {bool scheduleNewFrame = true});
-
   void cancelFrameCallbackWithId(int id);
 }
 
@@ -64,8 +87,7 @@ final class SchedulerFrameTimingsSource implements FrameTimingsSource {
   const SchedulerFrameTimingsSource();
 
   @override
-  void addTimingsCallback(TimingsCallback callback) =>
-      SchedulerBinding.instance.addTimingsCallback(callback);
+  void addTimingsCallback(TimingsCallback callback) => SchedulerBinding.instance.addTimingsCallback(callback);
 
   @override
   void removeTimingsCallback(TimingsCallback callback) =>
@@ -73,20 +95,15 @@ final class SchedulerFrameTimingsSource implements FrameTimingsSource {
 
   @override
   int scheduleFrameCallback(FrameCallback callback, {bool scheduleNewFrame = true}) =>
-      SchedulerBinding.instance.scheduleFrameCallback(
-        callback,
-        scheduleNewFrame: scheduleNewFrame,
-      );
+      SchedulerBinding.instance.scheduleFrameCallback(callback, scheduleNewFrame: scheduleNewFrame);
 
   @override
-  void cancelFrameCallbackWithId(int id) =>
-      SchedulerBinding.instance.cancelFrameCallbackWithId(id);
+  void cancelFrameCallbackWithId(int id) => SchedulerBinding.instance.cancelFrameCallbackWithId(id);
 }
 
 /// 采样时钟；测试可注入假时间。
 abstract interface class PerformanceClock {
   Duration get elapsed;
-
   void reset();
 }
 
@@ -104,20 +121,40 @@ final class StopwatchPerformanceClock implements PerformanceClock {
   }
 }
 
+/// 60Hz 图表重绘定时器抽象；测试注入假实现即可控制刷新与断言取消。
+abstract interface class PerformanceRefreshTicker {
+  void start(Duration interval, VoidCallback onTick);
+  void stop();
+}
+
+/// 生产实现：以 [Timer.periodic] 驱动画布重绘。
+final class TimerPerformanceRefreshTicker implements PerformanceRefreshTicker {
+  Timer? _timer;
+
+  @override
+  void start(Duration interval, VoidCallback onTick) {
+    stop();
+    _timer = Timer.periodic(interval, (Timer _) => onTick());
+  }
+
+  @override
+  void stop() {
+    final Timer? timer = _timer;
+    _timer = null;
+    timer?.cancel();
+  }
+}
+
 /// 进程 CPU 与 GPU 指标来源；`null` 表示设备当前不可读，不是 0。
 abstract interface class PerformanceProbe {
   void reset();
-
   double? cpuPercent();
-
   double? gpuPercent();
 }
 
 /// 生产实现：CPU 读 `/proc/self/stat`，GPU 读设备开放的 sysfs 节点。
 ///
-/// CPU 口径：进程 utime+stime 增量（USER_HZ=100）除以墙钟增量，100% 为单核满载，
-/// 多核可超过 100%；不按核数归一。GPU 只接受 busy/load 语义节点，不把光栅耗时
-/// 或帧耗时当 GPU 占用。
+/// CPU 口径：进程 utime+stime 增量（USER_HZ=100）除以墙钟增量，多核可超过 100%。
 final class SystemPerformanceProbe implements PerformanceProbe {
   final Stopwatch _clock = Stopwatch();
   int? _lastCpuTicks;
@@ -185,15 +222,13 @@ final class SystemPerformanceProbe implements PerformanceProbe {
     if (fields.length <= 12) return null;
     final int? utime = int.tryParse(fields[11]);
     final int? stime = int.tryParse(fields[12]);
-    if (utime == null || stime == null) return null;
-    return utime + stime;
+    return utime == null || stime == null ? null : utime + stime;
   }
 
   String? _readText(String path) {
     try {
       final File file = File(path);
-      if (!file.existsSync()) return null;
-      return file.readAsStringSync().trim();
+      return file.existsSync() ? file.readAsStringSync().trim() : null;
     } on FileSystemException {
       return null;
     }
@@ -207,9 +242,7 @@ final class SystemPerformanceProbe implements PerformanceProbe {
     if (parts.length >= 2) {
       final double? busy = double.tryParse(parts[0]);
       final double? total = double.tryParse(parts[1]);
-      if (busy != null && total != null && total > 0) {
-        return (busy / total * 100).clamp(0.0, 100.0);
-      }
+      if (busy != null && total != null && total > 0) return (busy / total * 100).clamp(0.0, 100.0);
     }
     final double? value = double.tryParse(trimmed.replaceAll('%', '').trim());
     if (value == null || value < 0) return null;
@@ -217,100 +250,181 @@ final class SystemPerformanceProbe implements PerformanceProbe {
   }
 }
 
-/// 帧耗时/帧生产/系统指标环形缓冲 + 惰性重绘通知。
+/// 帧耗时/帧生产/系统指标按时间裁剪的缓冲 + 绘制/文字分离的重绘通知。
 final class FrameTimingMonitor extends ChangeNotifier {
   FrameTimingMonitor({
-    int capacity = 60,
     FrameTimingsSource? source,
     PerformanceProbe? probe,
     PerformanceClock? clock,
+    PerformanceRefreshTicker? refreshTicker,
     this.sampleInterval = const Duration(seconds: 1),
-  })  : assert(capacity > 0),
-        _capacity = capacity,
-        _source = source ?? const SchedulerFrameTimingsSource(),
+  })  : _source = source ?? const SchedulerFrameTimingsSource(),
         _probe = probe ?? SystemPerformanceProbe(),
-        _clock = clock ?? StopwatchPerformanceClock() {
+        _clock = clock ?? StopwatchPerformanceClock(),
+        _refreshTicker = refreshTicker ?? TimerPerformanceRefreshTicker() {
+    _enabledMetrics = ValueNotifier<List<PerformanceMetric>>(_orderedMetrics(_metrics));
     for (final PerformanceMetric metric in PerformanceMetric.values) {
-      _history[metric] = ListQueue<double>();
+      _history[metric] = ListQueue<MetricSample>();
+      _displays[metric] = ValueNotifier<MetricDisplay>(const MetricDisplay());
     }
   }
 
-  final int _capacity;
+  /// 同一时刻保留的样本上限，防止时钟不前进时无限增长。
+  static const int _maxRetainedSamples = 4096;
+  static final int _allMetricsMask = (1 << PerformanceMetric.values.length) - 1;
+
   final FrameTimingsSource _source;
   final PerformanceProbe _probe;
   final PerformanceClock _clock;
+  final PerformanceRefreshTicker _refreshTicker;
   final Duration sampleInterval;
 
-  final ListQueue<FrameTimingSample> _samples = ListQueue<FrameTimingSample>();
-  final Map<PerformanceMetric, ListQueue<double>> _history =
-      <PerformanceMetric, ListQueue<double>>{};
+  final Map<PerformanceMetric, ListQueue<MetricSample>> _history =
+      <PerformanceMetric, ListQueue<MetricSample>>{};
   final Map<PerformanceMetric, double?> _latest = <PerformanceMetric, double?>{};
-
+  final Map<PerformanceMetric, ValueNotifier<MetricDisplay>> _displays =
+      <PerformanceMetric, ValueNotifier<MetricDisplay>>{};
+  final Map<PerformanceMetric, Duration?> _displayValidUntil = <PerformanceMetric, Duration?>{};
+  final _RepaintSignal _repaint = _RepaintSignal();
+  late final ValueNotifier<List<PerformanceMetric>> _enabledMetrics;
   bool _enabled = false;
   bool _disposed = false;
   bool _timingsAttached = false;
-  bool _frameAttached = false;
   Set<PerformanceMetric> _metrics = <PerformanceMetric>{...defaultPerformanceMetrics};
   Timer? _sampleTimer;
   int? _pendingFrameCallbackId;
   int? _frameProbeCallbackId;
   int _revision = 0;
   int _framesSinceSample = 0;
+  int _dirtyMask = 0;
   Duration _lastFpsAt = Duration.zero;
+  Duration _lastSummaryAt = Duration.zero;
+  Duration _window = defaultPerformanceWindow;
+  bool _refresh60Hz = false;
 
   bool get enabled => _enabled;
 
-  int get capacity => _capacity;
+  /// 60Hz 连续重绘开关；默认关闭。
+  bool get refresh60Hz => _refresh60Hz;
+
+  /// 当前滑动时间窗口；所有指标共享同一 `[now - window, now]`。
+  Duration get window => _window;
+
+  /// 采样时钟当前时刻。
+  Duration get now => _clock.elapsed;
 
   /// 当前开启的指标集合；关闭总开关不丢失选择。
-  Set<PerformanceMetric> get enabledMetrics =>
-      Set<PerformanceMetric>.unmodifiable(_metrics);
+  Set<PerformanceMetric> get enabledMetrics => Set<PerformanceMetric>.unmodifiable(_metrics);
 
-  /// 绘制层用它判断是否需要重绘；只在真正刷新时递增。
+  /// 指标列表变更通知；图表仅在布局变化时重建，不跟随每帧数据通知。
+  ValueListenable<List<PerformanceMetric>> get metricsListenable => _enabledMetrics;
+
+  /// 绘制层专用重绘信号；数据更新与 60Hz 刷新只通知它，不重建 widget。
+  Listenable get repaintListenable => _repaint;
+
+  /// 某指标文字摘要的可监听状态；只在当前值/最高两值实际变化时通知。
+  ValueListenable<MetricDisplay> metricDisplay(PerformanceMetric metric) => _displays[metric]!;
+
+  /// 绘制层用于判断是否需要重绘；只在真正刷新时递增。
   int get revision => _revision;
 
-  List<FrameTimingSample> get samples =>
-      List<FrameTimingSample>.unmodifiable(_samples);
+  /// 某指标的最近样本快照（含时间戳）；仅用于外部读取与测试。
+  List<MetricSample> samplesFor(PerformanceMetric metric) =>
+      List<MetricSample>.unmodifiable(_history[metric]!);
 
-  /// 某指标的最近若干样本；停用该指标后为空。
-  List<double> history(PerformanceMetric metric) =>
-      List<double>.unmodifiable(_history[metric] ?? const <double>[]);
+  /// 某指标最近样本值；停用该指标后为空。
+  List<double> history(PerformanceMetric metric) => List<double>.unmodifiable(
+        <double>[for (final MetricSample sample in _history[metric]!) sample.value],
+      );
 
   /// 某指标最近一次采样值；从未采样或设备不可读时为 `null`。
   double? value(PerformanceMetric metric) => _latest[metric];
 
+  /// 当前滑动窗口内最高的两个真实样本值（降序；不足两个只返回现有值）。
+  List<double> topTwo(PerformanceMetric metric) {
+    final Duration current = _clock.elapsed;
+    final Duration lower = current - _window;
+    double? first;
+    double? second;
+    for (final MetricSample sample in _history[metric]!) {
+      if (sample.at < lower || sample.at > current) continue;
+      final double value = sample.value;
+      if (first == null || value > first) {
+        second = first;
+        first = value;
+      } else if (second == null || value > second) {
+        second = value;
+      }
+    }
+    return <double>[?first, ?second];
+  }
+
+  /// 设置滑动时间窗口，夹在 1–10 秒；配置变化立即刷新最高两值与画布。
+  void setWindow(Duration value) {
+    if (_disposed) return;
+    final Duration next = _clampDuration(value, minPerformanceWindow, maxPerformanceWindow);
+    if (next == _window) return;
+    _window = next;
+    _flushSummaries(current: _clock.elapsed, mask: _allMetricsMask, force: true);
+    _repaint.pulse();
+  }
+
+  /// 开关 60Hz 连续重绘；关闭/销毁/总开关关闭时立即取消定时器。
+  void setRefresh60Hz(bool value) {
+    if (_disposed || _refresh60Hz == value) return;
+    _refresh60Hz = value;
+    _syncRefreshTicker();
+  }
+
   /// 总开关；保留已经选择的指标，关闭时解绑所有采样并清空缓冲。
   void setEnabled(bool value) => configure(enabled: value, metrics: _metrics);
 
+  bool get _hasFps => _metrics.contains(PerformanceMetric.fps);
+
+  bool get _hasTimings =>
+      _metrics.contains(PerformanceMetric.build) || _metrics.contains(PerformanceMetric.raster);
+
+  bool get _hasTimerMetrics =>
+      _hasFps ||
+      _metrics.contains(PerformanceMetric.cpu) ||
+      _metrics.contains(PerformanceMetric.gpu);
+
   /// 设置总开关与指标集合；重复调用相同值无副作用。
-  void configure({
-    required bool enabled,
-    required Set<PerformanceMetric> metrics,
-  }) {
+  void configure({required bool enabled, required Set<PerformanceMetric> metrics}) {
     if (_disposed) return;
     final Set<PerformanceMetric> next = <PerformanceMetric>{...metrics};
     if (_enabled == enabled && setEquals(_metrics, next)) return;
     final bool masterChanged = _enabled != enabled;
-    final Set<PerformanceMetric> removed =
-        _metrics.difference(next);
+    final Set<PerformanceMetric> removed = _metrics.difference(next);
     final Set<PerformanceMetric> added = next.difference(_metrics);
     final bool notify = !enabled || (!masterChanged && removed.isNotEmpty);
     _detach();
     _enabled = enabled;
     _metrics = next;
+    _enabledMetrics.value = _orderedMetrics(next);
     if (masterChanged) {
       _clearBuffers();
-    } else if (removed.isNotEmpty) {
-      for (final PerformanceMetric metric in removed) {
-        _history[metric]!.clear();
-        _latest.remove(metric);
+    } else {
+      if (removed.isNotEmpty) {
+        for (final PerformanceMetric metric in removed) {
+          _history[metric]!.clear();
+          _latest.remove(metric);
+          _displayValidUntil[metric] = null;
+          _dirtyMask &= ~(1 << metric.index);
+        }
       }
+      _flushSummaries(current: _clock.elapsed, mask: _allMetricsMask, force: true);
       _revision++;
     }
     if (_enabled) {
-      if (masterChanged || added.contains(PerformanceMetric.fps)) {
+      if (masterChanged) {
         _clock.reset();
         _lastFpsAt = Duration.zero;
+        _lastSummaryAt = Duration.zero;
+        _framesSinceSample = 0;
+      } else if (added.contains(PerformanceMetric.fps)) {
+        // 时钟已被既有样本使用，不重置；只从当前时刻重新统计帧率。
+        _lastFpsAt = _clock.elapsed;
         _framesSinceSample = 0;
       }
       if (masterChanged ||
@@ -320,6 +434,7 @@ final class FrameTimingMonitor extends ChangeNotifier {
       }
       _attach();
     }
+    _repaint.pulse();
     if (notify) notifyListeners();
   }
 
@@ -337,95 +452,79 @@ final class FrameTimingMonitor extends ChangeNotifier {
       return;
     }
     _metrics = next;
+    _enabledMetrics.value = _orderedMetrics(next);
+    _flushSummaries(current: _clock.elapsed, mask: _allMetricsMask, force: true);
     notifyListeners();
   }
 
   /// 立即按当前时钟采一次计时器指标；生产由 1 秒定时器调用，测试可直接触发。
   void sampleNow() {
     if (_disposed || !_enabled) return;
+    final Duration current = _clock.elapsed;
     bool changed = false;
-
-    if (_metrics.contains(PerformanceMetric.fps)) {
-      final Duration now = _clock.elapsed;
-      final Duration delta = now - _lastFpsAt;
+    if (_hasFps) {
+      final Duration delta = current - _lastFpsAt;
       if (delta > Duration.zero) {
         final double seconds = delta.inMicroseconds / Duration.microsecondsPerSecond;
-        final double fps = seconds > 0 ? _framesSinceSample / seconds : 0;
-        _record(PerformanceMetric.fps, fps);
+        _record(PerformanceMetric.fps, _framesSinceSample / seconds, at: current);
         _framesSinceSample = 0;
-        _lastFpsAt = now;
+        _lastFpsAt = current;
         changed = true;
       }
     }
-
     if (_metrics.contains(PerformanceMetric.cpu)) {
-      changed = _recordOrClear(PerformanceMetric.cpu, _probe.cpuPercent()) || changed;
+      changed = _recordOrClear(PerformanceMetric.cpu, _probe.cpuPercent(), at: current) || changed;
     }
     if (_metrics.contains(PerformanceMetric.gpu)) {
-      changed = _recordOrClear(PerformanceMetric.gpu, _probe.gpuPercent()) || changed;
+      changed = _recordOrClear(PerformanceMetric.gpu, _probe.gpuPercent(), at: current) || changed;
     }
-
     if (changed) {
+      _flushSummaries(current: current, mask: _dirtyMask, force: true);
       _revision++;
+      _repaint.pulse();
       notifyListeners();
     }
   }
 
   void _onTimings(List<FrameTiming> timings) {
     if (!_enabled || _disposed || timings.isEmpty) return;
+    final Duration at = _clock.elapsed;
     for (final FrameTiming timing in timings) {
       final double buildMs = timing.buildDuration.inMicroseconds / 1000.0;
       final double rasterMs = timing.rasterDuration.inMicroseconds / 1000.0;
-      _samples.addLast(FrameTimingSample(buildMs: buildMs, rasterMs: rasterMs));
       if (_metrics.contains(PerformanceMetric.build)) {
-        _record(PerformanceMetric.build, buildMs);
+        _record(PerformanceMetric.build, buildMs, at: at);
       }
       if (_metrics.contains(PerformanceMetric.raster)) {
-        _record(PerformanceMetric.raster, rasterMs);
+        _record(PerformanceMetric.raster, rasterMs, at: at);
       }
-    }
-    while (_samples.length > _capacity) {
-      _samples.removeFirst();
     }
     _scheduleLazyRepaint();
   }
 
   void _onFrame(Duration _) {
     _frameProbeCallbackId = null;
-    if (!_enabled || _disposed || !_metrics.contains(PerformanceMetric.fps)) return;
+    if (!_enabled || _disposed || !_hasFps) return;
     _framesSinceSample++;
     _scheduleFrameProbe();
   }
 
   /// 帧生产计数：只搭下一次自然帧，回调里再搭下一次；不自造帧。
   void _scheduleFrameProbe() {
-    if (!_enabled ||
-        _disposed ||
-        !_metrics.contains(PerformanceMetric.fps) ||
-        _frameProbeCallbackId != null) {
-      return;
-    }
-    _frameProbeCallbackId = _source.scheduleFrameCallback(
-      _onFrame,
-      scheduleNewFrame: false,
-    );
+    if (!_enabled || _disposed || !_hasFps || _frameProbeCallbackId != null) return;
+    _frameProbeCallbackId = _source.scheduleFrameCallback(_onFrame, scheduleNewFrame: false);
   }
 
   void _attach() {
-    if (_metrics.contains(PerformanceMetric.build) ||
-        _metrics.contains(PerformanceMetric.raster)) {
+    if (_hasTimings) {
       _source.addTimingsCallback(_onTimings);
       _timingsAttached = true;
     }
-    if (_metrics.contains(PerformanceMetric.fps)) {
-      _frameAttached = true;
-      _scheduleFrameProbe();
-    }
-    if (_metrics.contains(PerformanceMetric.fps) ||
-        _metrics.contains(PerformanceMetric.cpu) ||
-        _metrics.contains(PerformanceMetric.gpu)) {
+    if (_hasFps) _scheduleFrameProbe();
+    if (_hasTimerMetrics) {
       _sampleTimer = Timer.periodic(sampleInterval, (Timer _) => sampleNow());
     }
+    _syncRefreshTicker();
   }
 
   void _detach() {
@@ -433,46 +532,133 @@ final class FrameTimingMonitor extends ChangeNotifier {
       _source.removeTimingsCallback(_onTimings);
       _timingsAttached = false;
     }
-    if (_frameAttached) {
-      final int? id = _frameProbeCallbackId;
-      _frameProbeCallbackId = null;
-      if (id != null) _source.cancelFrameCallbackWithId(id);
-      _frameAttached = false;
-    }
+    final int? frameId = _frameProbeCallbackId;
+    _frameProbeCallbackId = null;
+    if (frameId != null) _source.cancelFrameCallbackWithId(frameId);
     _sampleTimer?.cancel();
     _sampleTimer = null;
+    _refreshTicker.stop();
     _cancelPendingFrame();
   }
 
-  void _clearBuffers() {
-    _samples.clear();
-    for (final ListQueue<double> queue in _history.values) {
+  /// 60Hz 刷新只驱动画布重绘；关闭总开关、关闭开关或销毁时立即停止。
+  void _syncRefreshTicker() {
+    if (_enabled && _refresh60Hz && !_disposed) {
+      _refreshTicker.start(performanceRefreshInterval, _onRefreshTick);
+    } else {
+      _refreshTicker.stop();
+    }
+  }
+
+  void _onRefreshTick() {
+    if (_disposed || !_enabled || !_refresh60Hz) return;
+    final Duration current = _clock.elapsed;
+    for (final PerformanceMetric metric in _metrics) {
+      final Duration? until = _displayValidUntil[metric];
+      if (until != null && current > until) {
+        // 最高值样本滑出窗口：标记待刷新，由节流决定何时发布文字。
+        _dirtyMask |= 1 << metric.index;
+      }
+    }
+    _flushSummaries(current: current, mask: _dirtyMask);
+    _repaint.pulse();
+  }
+
+  void _clearHistory() {
+    for (final ListQueue<MetricSample> queue in _history.values) {
       queue.clear();
     }
     _latest.clear();
+    _displayValidUntil.clear();
+  }
+
+  void _clearBuffers() {
+    _clearHistory();
+    _dirtyMask = 0;
+    _flushSummaries(current: _clock.elapsed, mask: _allMetricsMask, force: true);
     _framesSinceSample = 0;
     _lastFpsAt = Duration.zero;
     _revision++;
   }
 
-  void _record(PerformanceMetric metric, double value) {
-    final ListQueue<double> queue = _history[metric]!;
-    queue.addLast(value);
-    while (queue.length > _capacity) {
+  void _record(PerformanceMetric metric, double value, {required Duration at}) {
+    final ListQueue<MetricSample> queue = _history[metric]!;
+    queue.addLast(MetricSample(at: at, value: value));
+    final Duration cutoff = at - maxPerformanceWindow;
+    while (queue.isNotEmpty && queue.first.at < cutoff) {
+      queue.removeFirst();
+    }
+    while (queue.length > _maxRetainedSamples) {
       queue.removeFirst();
     }
     _latest[metric] = value;
+    _dirtyMask |= 1 << metric.index;
   }
 
-  bool _recordOrClear(PerformanceMetric metric, double? value) {
-    final double? previous = _latest[metric];
+  bool _recordOrClear(PerformanceMetric metric, double? value, {required Duration at}) {
     if (value == null) {
-      if (previous == null) return false;
+      if (_latest[metric] == null) return false;
       _latest[metric] = null;
+      _dirtyMask |= 1 << metric.index;
       return true;
     }
-    _record(metric, value);
+    _record(metric, value, at: at);
     return true;
+  }
+
+  /// 重新计算某指标的文字摘要；按显示精度比较，微抖动不触发监听。
+  void _updateDisplay(PerformanceMetric metric, {Duration? current}) {
+    final Duration now = current ?? _clock.elapsed;
+    final Duration lower = now - _window;
+    double? topFirst;
+    double? topSecond;
+    Duration? topFirstAt;
+    Duration? topSecondAt;
+    for (final MetricSample sample in _history[metric]!) {
+      if (sample.at < lower || sample.at > now) continue;
+      final double value = sample.value;
+      if (topFirst == null || value > topFirst) {
+        topSecond = topFirst;
+        topSecondAt = topFirstAt;
+        topFirst = value;
+        topFirstAt = sample.at;
+      } else if (topSecond == null || value > topSecond) {
+        topSecond = value;
+        topSecondAt = sample.at;
+      }
+    }
+    final double? latest = _latest[metric];
+    final ValueNotifier<MetricDisplay> notifier = _displays[metric]!;
+    final MetricDisplay old = notifier.value;
+    if (_quantize(metric, old.current) != _quantize(metric, latest) ||
+        _quantize(metric, old.topFirst) != _quantize(metric, topFirst) ||
+        _quantize(metric, old.topSecond) != _quantize(metric, topSecond)) {
+      notifier.value = MetricDisplay(current: latest, topFirst: topFirst, topSecond: topSecond);
+    }
+    Duration? validUntil;
+    if (topFirstAt != null) validUntil = topFirstAt + _window;
+    if (topSecondAt != null) {
+      final Duration candidate = topSecondAt + _window;
+      if (validUntil == null || candidate < validUntil) validUntil = candidate;
+    }
+    _displayValidUntil[metric] = validUntil;
+  }
+
+  /// 显示精度量化：fps 取整数，其余保留 0.1，与 [formatMetricSummary] 一致。
+  static int? _quantize(PerformanceMetric metric, double? value) {
+    if (value == null) return null;
+    return metric == PerformanceMetric.fps ? value.round() : (value * 10).round();
+  }
+
+  /// 仅按节流间隔发布脏摘要；配置/清空/sampleNow 传 force 立即发布。
+  void _flushSummaries({required Duration current, required int mask, bool force = false}) {
+    if (mask == 0) return;
+    if (!force && current - _lastSummaryAt < performanceSummaryUpdateInterval) return;
+    for (final PerformanceMetric metric in PerformanceMetric.values) {
+      if (mask & (1 << metric.index) != 0) _updateDisplay(metric, current: current);
+    }
+    _dirtyMask &= ~mask;
+    _lastSummaryAt = current;
   }
 
   void _scheduleLazyRepaint() {
@@ -481,7 +667,9 @@ final class FrameTimingMonitor extends ChangeNotifier {
       (Duration _) {
         _pendingFrameCallbackId = null;
         if (_disposed || !_enabled) return;
+        _flushSummaries(current: _clock.elapsed, mask: _dirtyMask);
         _revision++;
+        _repaint.pulse();
         notifyListeners();
       },
       // 只搭下一次自然帧，绝不自己造帧，避免折线自激。
@@ -495,28 +683,43 @@ final class FrameTimingMonitor extends ChangeNotifier {
     if (id != null) _source.cancelFrameCallbackWithId(id);
   }
 
+  static List<PerformanceMetric> _orderedMetrics(Set<PerformanceMetric> metrics) =>
+      List<PerformanceMetric>.unmodifiable(<PerformanceMetric>[
+        for (final PerformanceMetric metric in PerformanceMetric.values)
+          if (metrics.contains(metric)) metric,
+      ]);
+
+  static Duration _clampDuration(Duration value, Duration min, Duration max) {
+    if (value < min) return min;
+    if (value > max) return max;
+    return value;
+  }
+
   @override
   void dispose() {
     if (_disposed) return;
     _disposed = true;
     _detach();
     _enabled = false;
-    _samples.clear();
-    for (final ListQueue<double> queue in _history.values) {
-      queue.clear();
+    _clearHistory();
+    _dirtyMask = 0;
+    for (final ValueNotifier<MetricDisplay> notifier in _displays.values) {
+      notifier.dispose();
     }
-    _latest.clear();
+    _enabledMetrics.dispose();
+    _repaint.dispose();
     super.dispose();
   }
 }
 
+/// 画布重绘信号：只通知 RenderCustomPaint，不触发 widget 重建。
+final class _RepaintSignal extends ChangeNotifier {
+  void pulse() => notifyListeners();
+}
+
 /// 紧凑、非交互的性能叠图；放在页面内容层之上但用 [IgnorePointer] 穿透输入。
 class FrameTimingChart extends StatelessWidget {
-  const FrameTimingChart({
-    super.key,
-    required this.monitor,
-    this.width = 224,
-  });
+  const FrameTimingChart({super.key, required this.monitor, this.width = 224});
 
   final FrameTimingMonitor monitor;
   final double width;
@@ -538,41 +741,44 @@ class FrameTimingChart extends StatelessWidget {
               decoration: BoxDecoration(
                 color: colors.surfaceContainerHighest.withValues(alpha: 0.58),
                 borderRadius: BorderRadius.circular(14),
-                border: Border.all(
-                  color: colors.outlineVariant.withValues(alpha: 0.55),
-                ),
+                border: Border.all(color: colors.outlineVariant.withValues(alpha: 0.55)),
               ),
-              child: ListenableBuilder(
-                listenable: monitor,
-                builder: (BuildContext context, Widget? _) {
-                  final List<PerformanceMetric> metrics =
-                      PerformanceMetric.values.where(monitor.enabledMetrics.contains).toList();
-                  return Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: <Widget>[
-                      Text(
-                        '性能折线图',
-                        style: text.labelSmall?.copyWith(
-                          color: colors.onSurface,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                      const SizedBox(height: 2),
-                      if (metrics.isEmpty)
-                        Text('未选择指标', style: text.labelSmall?.copyWith(color: colors.onSurfaceVariant))
-                      else
-                        for (final PerformanceMetric metric in metrics)
-                          _MetricRow(
-                            metric: metric,
-                            color: _metricColor(colors, metric),
-                            values: monitor.history(metric),
-                            value: monitor.value(metric),
-                            revision: monitor.revision,
-                          ),
-                    ],
-                  );
-                },
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  Text(
+                    '性能折线图',
+                    style: text.labelSmall?.copyWith(
+                      color: colors.onSurface,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  ValueListenableBuilder<List<PerformanceMetric>>(
+                    valueListenable: monitor.metricsListenable,
+                    builder: (BuildContext context, List<PerformanceMetric> metrics, Widget? _) {
+                      if (metrics.isEmpty) {
+                        return Text(
+                          '未选择指标',
+                          style: text.labelSmall?.copyWith(color: colors.onSurfaceVariant),
+                        );
+                      }
+                      return Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: <Widget>[
+                          for (final PerformanceMetric metric in metrics)
+                            _MetricRow(
+                              monitor: monitor,
+                              metric: metric,
+                              color: _metricColor(colors, metric),
+                            ),
+                        ],
+                      );
+                    },
+                  ),
+                ],
               ),
             ),
           ),
@@ -584,54 +790,73 @@ class FrameTimingChart extends StatelessWidget {
 
 class _MetricRow extends StatelessWidget {
   const _MetricRow({
+    required this.monitor,
     required this.metric,
     required this.color,
-    required this.values,
-    required this.value,
-    required this.revision,
   });
 
+  final FrameTimingMonitor monitor;
   final PerformanceMetric metric;
   final Color color;
-  final List<double> values;
-  final double? value;
-  final int revision;
 
   @override
   Widget build(BuildContext context) {
     final TextTheme text = Theme.of(context).textTheme;
     final ColorScheme colors = Theme.of(context).colorScheme;
-    final String valueText = formatMetricValue(metric, value);
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 1),
-      child: Semantics(
-        label: _semantics(metric, value, valueText),
-        excludeSemantics: true,
-        child: Row(
-          children: <Widget>[
-            _LegendDot(color: color),
-            const SizedBox(width: 4),
-            SizedBox(
-              width: 34,
-              child: Text(metric.label, style: text.labelSmall?.copyWith(color: colors.onSurface)),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          ValueListenableBuilder<MetricDisplay>(
+            valueListenable: monitor.metricDisplay(metric),
+            builder: (BuildContext context, MetricDisplay display, Widget? _) => Semantics(
+              label: _semantics(metric, display),
+              excludeSemantics: true,
+              child: Row(
+                children: <Widget>[
+                  Container(
+                    width: 6,
+                    height: 6,
+                    decoration: BoxDecoration(color: color, shape: BoxShape.circle),
+                  ),
+                  const SizedBox(width: 4),
+                  Text(metric.label, style: text.labelSmall?.copyWith(color: colors.onSurface)),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Align(
+                      alignment: Alignment.centerRight,
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        alignment: Alignment.centerRight,
+                        child: Text(
+                          formatMetricSummary(metric, display),
+                          key: Key('performance-summary-${metric.name}'),
+                          style: text.labelSmall?.copyWith(
+                            color: display.current == null
+                                ? colors.onSurfaceVariant
+                                : colors.onSurface,
+                            fontFeatures: const <FontFeature>[FontFeature.tabularFigures()],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
             ),
-            SizedBox(
-              width: 42,
-              height: 14,
+          ),
+          const SizedBox(height: 2),
+          RepaintBoundary(
+            child: SizedBox(
+              key: Key('performance-curve-${metric.name}'),
+              height: 28,
               child: CustomPaint(
-                painter: _SparklinePainter(values: values, color: color, revision: revision),
+                painter: _SparklinePainter(monitor: monitor, metric: metric, color: color),
               ),
             ),
-            const Spacer(),
-            Text(
-              valueText,
-              style: text.labelSmall?.copyWith(
-                color: value == null ? colors.onSurfaceVariant : colors.onSurface,
-                fontFeatures: const <FontFeature>[FontFeature.tabularFigures()],
-              ),
-            ),
-          ],
-        ),
+          ),
+        ],
       ),
     );
   }
@@ -640,23 +865,48 @@ class _MetricRow extends StatelessWidget {
 /// 指标展示值：带单位；无数据为“—”，不伪造 0。
 String formatMetricValue(PerformanceMetric metric, double? value) {
   if (value == null) return '—';
-  return switch (metric) {
-    PerformanceMetric.build || PerformanceMetric.raster =>
-      '${value.toStringAsFixed(1)} ${metric.unit}',
-    PerformanceMetric.fps => '${value.toStringAsFixed(0)} ${metric.unit}',
-    PerformanceMetric.cpu || PerformanceMetric.gpu =>
-      '${value.toStringAsFixed(1)}${metric.unit}',
+  final String suffix = switch (metric) {
+    PerformanceMetric.cpu || PerformanceMetric.gpu => metric.unit,
+    _ => ' ${metric.unit}',
   };
+  return '${_formatMagnitude(metric, value)}$suffix';
 }
 
-String _semantics(PerformanceMetric metric, double? value, String valueText) {
-  if (value == null) {
+/// 单行摘要：当前值与窗口内最高两值；无样本保持“—”，不伪造 0。
+String formatMetricSummary(PerformanceMetric metric, MetricDisplay display) {
+  final String current = formatMetricValue(metric, display.current);
+  final double? first = display.topFirst;
+  final String top;
+  if (first == null) {
+    top = '—';
+  } else {
+    final String suffix = switch (metric) {
+      PerformanceMetric.cpu || PerformanceMetric.gpu => metric.unit,
+      _ => ' ${metric.unit}',
+    };
+    final String firstText = _formatMagnitude(metric, first);
+    final double? second = display.topSecond;
+    top = second == null
+        ? '$firstText$suffix'
+        : '$firstText / ${_formatMagnitude(metric, second)}$suffix';
+  }
+  return '当前 $current · 最高 $top';
+}
+
+String _formatMagnitude(PerformanceMetric metric, double value) => switch (metric) {
+      PerformanceMetric.fps => value.toStringAsFixed(0),
+      _ => value.toStringAsFixed(1),
+    };
+
+String _semantics(PerformanceMetric metric, MetricDisplay display) {
+  if (display.current == null && display.topFirst == null) {
     return metric == PerformanceMetric.gpu ? 'GPU 占用不可用' : '${metric.label}暂无数据';
   }
+  final String summary = formatMetricSummary(metric, display);
   return switch (metric) {
-    PerformanceMetric.cpu => 'CPU 进程占用（单核满载为 100%） $valueText',
-    PerformanceMetric.gpu => 'GPU 占用 $valueText',
-    _ => '${metric.label} $valueText',
+    PerformanceMetric.cpu => 'CPU 进程占用（单核满载为 100%） $summary',
+    PerformanceMetric.gpu => 'GPU 占用 $summary',
+    _ => '${metric.label} $summary',
   };
 }
 
@@ -668,73 +918,84 @@ Color _metricColor(ColorScheme colors, PerformanceMetric metric) => switch (metr
       PerformanceMetric.gpu => colors.inversePrimary,
     };
 
-class _LegendDot extends StatelessWidget {
-  const _LegendDot({required this.color});
-
-  final Color color;
-
-  @override
-  Widget build(BuildContext context) => Container(
-        width: 6,
-        height: 6,
-        decoration: BoxDecoration(color: color, shape: BoxShape.circle),
-      );
+/// 时间戳映射到共享滑动窗口 `[now - window, now]` 的横向坐标。
+double performanceTimeToX(
+  Duration timestamp, {
+  required Duration now,
+  required Duration window,
+  required double width,
+}) {
+  final int windowMicros = window.inMicroseconds;
+  if (windowMicros <= 0) return width;
+  final int offset = timestamp.inMicroseconds - (now.inMicroseconds - windowMicros);
+  return offset / windowMicros * width;
 }
 
-/// 单指标迷你折线：各自独立归一化，避免毫秒/百分比/fps 共用纵轴。
+/// 单指标满宽折线：按真实时间映射 x 轴、各自独立归一化 y 轴。
+///
+/// 通过 [repaint] 直接驱动画布重绘，不持有样本副本，也不触发 widget 重建。
 class _SparklinePainter extends CustomPainter {
-  _SparklinePainter({
-    required this.values,
-    required this.color,
-    required this.revision,
-  });
+  _SparklinePainter({required this.monitor, required this.metric, required this.color})
+      : super(repaint: monitor.repaintListenable);
 
-  final List<double> values;
+  final FrameTimingMonitor monitor;
+  final PerformanceMetric metric;
   final Color color;
-  final int revision;
 
   @override
   void paint(Canvas canvas, Size size) {
     if (size.width <= 0 || size.height <= 0) return;
-    if (values.isEmpty) return;
-    double maxValue = values.reduce((double a, double b) => a > b ? a : b);
+    final Duration now = monitor.now;
+    final Duration window = monitor.window;
+    if (window <= Duration.zero) return;
+    final Duration lower = now - window;
+    final ListQueue<MetricSample> samples = monitor._history[metric]!;
+    double? maxValue;
+    for (final MetricSample sample in samples) {
+      if (sample.at < lower || sample.at > now) continue;
+      final double value = sample.value;
+      if (maxValue == null || value > maxValue) maxValue = value;
+    }
+    if (maxValue == null) return;
     if (maxValue <= 0) maxValue = 1;
     maxValue *= 1.15;
     const double pad = 1.5;
-    final double width = size.width - pad * 2;
     final double height = size.height - pad * 2;
-    final int count = values.length;
-    double dx(int index) =>
-        count <= 1 ? pad + width / 2 : pad + width * index / (count - 1);
-    double dy(double value) =>
-        pad + height - (value / maxValue).clamp(0.0, 1.0) * height;
-
-    final Paint paint = Paint()
-      ..color = color
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.2
-      ..strokeCap = StrokeCap.round
-      ..strokeJoin = StrokeJoin.round;
-    if (count == 1) {
-      canvas.drawCircle(Offset(dx(0), dy(values.first)), 1.2, Paint()..color = color);
-      return;
-    }
-    final Path path = Path();
-    for (int i = 0; i < count; i++) {
-      final double x = dx(i);
-      final double y = dy(values[i]);
-      if (i == 0) {
-        path.moveTo(x, y);
+    Offset? first;
+    Path? path;
+    int count = 0;
+    for (final MetricSample sample in samples) {
+      if (sample.at < lower || sample.at > now) continue;
+      final double x =
+          performanceTimeToX(sample.at, now: now, window: window, width: size.width);
+      final double y = pad + height - (sample.value / maxValue).clamp(0.0, 1.0) * height;
+      if (count == 0) {
+        first = Offset(x, y);
       } else {
+        path ??= Path()..moveTo(first!.dx, first.dy);
         path.lineTo(x, y);
       }
+      count++;
     }
-    canvas.drawPath(path, paint);
+    if (count == 0) return;
+    if (count == 1) {
+      canvas.drawCircle(first!, 1.2, Paint()..color = color);
+      return;
+    }
+    canvas.drawPath(
+      path!,
+      Paint()
+        ..color = color
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.2
+        ..strokeCap = StrokeCap.round
+        ..strokeJoin = StrokeJoin.round,
+    );
   }
 
   @override
   bool shouldRepaint(covariant _SparklinePainter oldDelegate) =>
-      oldDelegate.revision != revision ||
-      oldDelegate.color != color ||
-      oldDelegate.values.length != values.length;
+      oldDelegate.monitor != monitor ||
+      oldDelegate.metric != metric ||
+      oldDelegate.color != color;
 }

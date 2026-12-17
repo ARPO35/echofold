@@ -70,15 +70,9 @@ String diagnosticMarkdown(DiagnosticSnapshot snapshot) {
     ..writeln('- 版本：${snapshot.appVersion}')
     ..writeln('- 设备：${snapshot.deviceLabel}')
     ..writeln('- 生成：${formatSessionDate(snapshot.generatedAtUtcMs)}');
-  if (snapshot.modelStatus != null) {
-    out.writeln('- 模型：${snapshot.modelStatus}');
-  }
-  if (snapshot.encoding != null) {
-    out.writeln('- 编码：${snapshot.encoding}');
-  }
-  if (snapshot.llmStatus != null) {
-    out.writeln('- LLM：${snapshot.llmStatus}');
-  }
+  if (snapshot.modelStatus != null) out.writeln('- 模型：${snapshot.modelStatus}');
+  if (snapshot.encoding != null) out.writeln('- 编码：${snapshot.encoding}');
+  if (snapshot.llmStatus != null) out.writeln('- LLM：${snapshot.llmStatus}');
   if (snapshot.storageFreeBytes != null) {
     out.writeln('- 可用存储：${_bytes(snapshot.storageFreeBytes!)}');
   }
@@ -108,8 +102,7 @@ String diagnosticMarkdown(DiagnosticSnapshot snapshot) {
   for (final AudioChunkRecord chunk in snapshot.chunks) {
     out.writeln(
       '| ${chunk.sessionId} | ${chunk.chunkSeq} | ${chunk.state.wireName} | '
-      '${chunk.durationMs ?? '-'} | ${chunk.bitRate ?? '-'} | '
-      '${chunk.failureStage ?? '-'} |',
+      '${chunk.durationMs ?? '-'} | ${chunk.bitRate ?? '-'} | ${chunk.failureStage ?? '-'} |',
     );
   }
   out
@@ -142,42 +135,36 @@ String diagnosticJson(DiagnosticSnapshot snapshot) {
     'storageFreeBytes': snapshot.storageFreeBytes,
     'llmStatus': snapshot.llmStatus,
     'sessions': snapshot.sessions
-        .map(
-          (SessionRecord session) => <String, Object?>{
-            'id': session.id,
-            'state': session.state.wireName,
-            'createdAtUtcMs': session.createdAtUtcMs,
-            'durationMs': session.durationMs,
-            'gapCount': session.gapCount,
-            'failureLabel': session.failureLabel,
-          },
-        )
+        .map((SessionRecord session) => <String, Object?>{
+              'id': session.id,
+              'state': session.state.wireName,
+              'createdAtUtcMs': session.createdAtUtcMs,
+              'durationMs': session.durationMs,
+              'gapCount': session.gapCount,
+              'failureLabel': session.failureLabel,
+            })
         .toList(growable: false),
     'chunks': snapshot.chunks
-        .map(
-          (AudioChunkRecord chunk) => <String, Object?>{
-            'id': chunk.id,
-            'sessionId': chunk.sessionId,
-            'chunkSeq': chunk.chunkSeq,
-            'state': chunk.state.wireName,
-            'durationMs': chunk.durationMs,
-            'bitRate': chunk.bitRate,
-            'sampleRate': chunk.sampleRate,
-            'failureStage': chunk.failureStage,
-          },
-        )
+        .map((AudioChunkRecord chunk) => <String, Object?>{
+              'id': chunk.id,
+              'sessionId': chunk.sessionId,
+              'chunkSeq': chunk.chunkSeq,
+              'state': chunk.state.wireName,
+              'durationMs': chunk.durationMs,
+              'bitRate': chunk.bitRate,
+              'sampleRate': chunk.sampleRate,
+              'failureStage': chunk.failureStage,
+            })
         .toList(growable: false),
     'queues': snapshot.queues
-        .map(
-          (DiagnosticQueue queue) => <String, Object?>{
-            'name': queue.name,
-            'capacity': queue.capacity,
-            'depth': queue.depth,
-            'highWatermark': queue.highWatermark,
-            'oldestAgeMs': queue.oldestAgeMs,
-            'rejected': queue.rejected,
-          },
-        )
+        .map((DiagnosticQueue queue) => <String, Object?>{
+              'name': queue.name,
+              'capacity': queue.capacity,
+              'depth': queue.depth,
+              'highWatermark': queue.highWatermark,
+              'oldestAgeMs': queue.oldestAgeMs,
+              'rejected': queue.rejected,
+            })
         .toList(growable: false),
     'gapRanges': snapshot.gapRanges,
     'lossRanges': snapshot.lossRanges,
@@ -187,11 +174,7 @@ String diagnosticJson(DiagnosticSnapshot snapshot) {
 }
 
 String _bytes(int bytes) {
-  if (bytes >= 1 << 30) {
-    return '${(bytes / (1 << 30)).toStringAsFixed(1)} GiB';
-  }
-  if (bytes >= 1 << 20) {
-    return '${(bytes / (1 << 20)).toStringAsFixed(1)} MiB';
-  }
+  if (bytes >= 1 << 30) return '${(bytes / (1 << 30)).toStringAsFixed(1)} GiB';
+  if (bytes >= 1 << 20) return '${(bytes / (1 << 20)).toStringAsFixed(1)} MiB';
   return '$bytes B';
 }
