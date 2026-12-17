@@ -1,9 +1,4 @@
-"""命令行入口：只做参数解析、错误到退出码的映射与报告写出。
-
-评分、输入读取与报告文本沿用 ``evaluate.score``（内部使用 load_manifest、
-load_preregistration、load_runs）和 ``report.build_report``，本模块不复制规则。
-任何输入错误都转成非零退出码，且不会创建或覆盖 ``--output``。
-"""
+"""命令行入口：参数解析、错误到退出码映射与报告写出；输入错误不触碰输出文件。"""
 
 from __future__ import annotations
 
@@ -32,50 +27,21 @@ def _build_parser() -> argparse.ArgumentParser:
         "evaluate",
         help="对一份运行结果评分并写出 Markdown 报告",
         description="读取冻结 manifest、预注册和运行结果，逐设备评分后写报告。",
-        epilog=(
-            "退出码：0 表示报告已写出（门槛结论见报告）；2 表示输入缺失、哈希不一致"
-            "或结构非法，此时不创建也不覆盖报告。"
-        ),
+        epilog="退出码：0 表示报告已写出（门槛结论见报告）；2 表示输入缺失、哈希不一致"
+        "或结构非法，此时不创建也不覆盖报告。",
     )
-    evaluate.add_argument(
-        "--manifest",
-        required=True,
-        type=Path,
-        metavar="PATH",
-        help="冻结的 manifest JSON（自哈希与逐样本字段必须完整）",
-    )
-    evaluate.add_argument(
-        "--prereg",
-        required=True,
-        type=Path,
-        metavar="PATH",
-        help="预注册 JSON；必须引用同一 manifest 哈希，否则拒绝评分",
-    )
-    evaluate.add_argument(
-        "--results",
-        required=True,
-        type=Path,
-        metavar="PATH",
-        help="运行结果 JSON/JSONL（真机采集，或显式用 --fixture 标记的样例）",
-    )
-    evaluate.add_argument(
-        "--output",
-        required=True,
-        type=Path,
-        metavar="PATH",
-        help="报告输出路径；只在全部校验与评分成功后原子写入",
-    )
-    evaluate.add_argument(
-        "--fixture",
-        action="store_true",
-        help="声明输入是 fixture/sample：报告会标明其仅供工具验证，不代表设备实测",
-    )
-    evaluate.add_argument(
-        "--generated-at",
-        metavar="ISO8601",
-        default=None,
-        help="报告时间戳（默认当前 UTC），便于复现历史报告",
-    )
+    evaluate.add_argument("--manifest", required=True, type=Path, metavar="PATH",
+                          help="冻结的 manifest JSON（自哈希与逐样本字段必须完整）")
+    evaluate.add_argument("--prereg", required=True, type=Path, metavar="PATH",
+                          help="预注册 JSON；必须引用同一 manifest 哈希，否则拒绝评分")
+    evaluate.add_argument("--results", required=True, type=Path, metavar="PATH",
+                          help="运行结果 JSON/JSONL（真机采集，或显式用 --fixture 标记的样例）")
+    evaluate.add_argument("--output", required=True, type=Path, metavar="PATH",
+                          help="报告输出路径；只在全部校验与评分成功后原子写入")
+    evaluate.add_argument("--fixture", action="store_true",
+                          help="声明输入是 fixture/sample：报告会标明其仅供工具验证，不代表设备实测")
+    evaluate.add_argument("--generated-at", metavar="ISO8601", default=None,
+                          help="报告时间戳（默认当前 UTC），便于复现历史报告")
     return parser
 
 

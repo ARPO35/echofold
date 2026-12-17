@@ -1,11 +1,9 @@
-"""评测工具的统一异常类型。"""
+"""评测工具的统一异常类型；CLI 统一转成非零退出码。"""
 
 from __future__ import annotations
 
 
 class BenchmarkError(Exception):
-    """所有可预期错误的基类；CLI 统一转成非零退出码。"""
-
     exit_code = 2
 
 
