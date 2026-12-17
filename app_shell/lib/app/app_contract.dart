@@ -37,10 +37,7 @@ final class RecordingUiState {
     required this.state,
     required this.amplitudes,
     this.sessionId,
-    this.sessionTitle,
     this.elapsedMs = 0,
-    this.gapCount = 0,
-    this.transcriptAvailable = true,
     this.storageWarning,
     this.failure,
     this.isDispatching = false,
@@ -52,10 +49,7 @@ final class RecordingUiState {
   final SessionState state;
   final List<AmplitudePoint> amplitudes;
   final String? sessionId;
-  final String? sessionTitle;
   final int elapsedMs;
-  final int gapCount;
-  final bool transcriptAvailable;
   final String? storageWarning;
   final AppFailure? failure;
 
@@ -78,10 +72,7 @@ final class RecordingUiState {
 
 /// 录音列表条目。
 final class SessionCardView {
-  const SessionCardView({
-    required this.session,
-    required this.title,
-  });
+  const SessionCardView({required this.session, required this.title});
 
   final SessionRecord session;
   final TitlePresentation title;
@@ -99,13 +90,11 @@ final class SegmentView {
     this.l1Text,
     this.l2Text,
     this.l3Text,
+    this.effectiveL0Text,
     this.processingFailed = false,
     this.pendingProcessing = false,
     this.rerecognizing = false,
     this.rerecognitionFailure,
-    this.speakerLabels = const <String>['待确认'],
-    this.speakerIds = const <String>[],
-    this.speakerManual = false,
   });
 
   final TranscriptSegment segment;
@@ -114,6 +103,10 @@ final class SegmentView {
   final String? l2Text;
   final String? l3Text;
   final String visibleText;
+
+  /// 有效 L0 文字（含最新重识别版本），供显式 L0 锁与当前可见 L0 使用；
+  /// [l0Text] 仍保留不可变原始证据，不相互替代。
+  final String? effectiveL0Text;
 
   /// 当前可见文字所在层：逐层取最深有效产物，L0 是证据层。
   final SemanticLayer visibleLayer;
@@ -127,9 +120,6 @@ final class SegmentView {
   final bool pendingProcessing;
   final bool rerecognizing;
   final AppFailure? rerecognitionFailure;
-  final List<String> speakerLabels;
-  final List<String> speakerIds;
-  final bool speakerManual;
 
   bool get isGap => segment.isGap;
   bool get canExpand => !isGap && visibleLayer.level < SemanticLayer.l2.level;
@@ -137,10 +127,7 @@ final class SegmentView {
 }
 
 /// 阅读模式。
-enum ReadingMode {
-  followBottom,
-  freeReading,
-}
+enum ReadingMode { followBottom, freeReading }
 
 /// 阅读页状态。
 final class TranscriptUiState {
@@ -156,11 +143,7 @@ final class TranscriptUiState {
   });
 
   const TranscriptUiState.empty()
-      : this(
-          sessionId: '',
-          segments: const <SegmentView>[],
-          mode: ReadingMode.followBottom,
-        );
+      : this(sessionId: '', segments: const <SegmentView>[], mode: ReadingMode.followBottom);
 
   final String sessionId;
   final List<SegmentView> segments;
@@ -202,12 +185,7 @@ final class BatchThresholds {
 
   /// 六项必须为正整数；非法值不进入持久化。
   bool get isValid =>
-      l1Chars > 0 &&
-      l1Seconds > 0 &&
-      l2Chars > 0 &&
-      l2Seconds > 0 &&
-      l3Chars > 0 &&
-      l3Seconds > 0;
+      l1Chars > 0 && l1Seconds > 0 && l2Chars > 0 && l2Seconds > 0 && l3Chars > 0 && l3Seconds > 0;
 
   BatchThresholds copyWith({
     int? l1Chars,
@@ -291,14 +269,10 @@ final class SettingsUiState {
   const SettingsUiState({
     required this.thresholds,
     required this.byok,
-    required this.modelStatus,
-    required this.storageWarning,
   });
 
   final BatchThresholds thresholds;
   final ByokUiState byok;
-  final String modelStatus;
-  final String? storageWarning;
 }
 
 /// 诊断摘要；默认不含正文与秘密。
@@ -343,14 +317,6 @@ abstract class TranscriptReaderController extends ChangeNotifier {
   TranscriptUiState get transcript;
 
   Future<void> setFreeReading(bool free);
-}
-
-/// 实际本地阅读器支持的窄动作面；不暴露尚未装配的 LLM/播放动作。
-abstract class LocalTranscriptActions extends TranscriptReaderController {
-  Map<String, String> get speakers;
-  Future<void> renameSpeaker(String speakerId, String name);
-  Future<void> assignSpeaker(String segmentId, String? speakerId);
-  Future<void> rerecognizeSegment(String segmentId);
 }
 
 /// 应用动作与状态。实现必须是 [ChangeNotifier]：界面用 [ListenableBuilder] 重建。
@@ -439,8 +405,4 @@ abstract class EchoAppController extends TranscriptReaderController {
 }
 
 /// 导出格式。
-enum ExportFormat {
-  markdown,
-  json,
-  audio,
-}
+enum ExportFormat { markdown, json, audio }

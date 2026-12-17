@@ -16,27 +16,20 @@ abstract final class EchoTheme {
       scaffoldBackgroundColor: scheme.surface,
     );
     final TextTheme text = base.textTheme.copyWith(
-      displayLarge: base.textTheme.displayLarge?.copyWith(
-        fontWeight: FontWeight.w500,
-        height: 1.15,
-      ),
-      headlineLarge: base.textTheme.headlineLarge?.copyWith(
-        fontWeight: FontWeight.w500,
-        height: 1.25,
-      ),
-      titleLarge: base.textTheme.titleLarge?.copyWith(
-        fontWeight: FontWeight.w600,
-      ),
+      displayLarge: base.textTheme.displayLarge?.copyWith(fontWeight: FontWeight.w500, height: 1.15),
+      headlineLarge: base.textTheme.headlineLarge?.copyWith(fontWeight: FontWeight.w500, height: 1.25),
+      titleLarge: base.textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w600),
       bodyLarge: base.textTheme.bodyLarge?.copyWith(height: 1.6),
       bodyMedium: base.textTheme.bodyMedium?.copyWith(height: 1.5),
-      labelLarge: base.textTheme.labelLarge?.copyWith(
-        fontWeight: FontWeight.w600,
-      ),
+      labelLarge: base.textTheme.labelLarge?.copyWith(fontWeight: FontWeight.w600),
     );
     const StadiumBorder capsule = StadiumBorder();
-    const EdgeInsets buttonPadding = EdgeInsets.symmetric(
-      horizontal: 24,
-      vertical: 14,
+    const EdgeInsets buttonPadding = EdgeInsets.symmetric(horizontal: 24, vertical: 14);
+    final ButtonStyle buttonStyle = ButtonStyle(
+      shape: const WidgetStatePropertyAll<OutlinedBorder>(capsule),
+      padding: const WidgetStatePropertyAll<EdgeInsetsGeometry>(buttonPadding),
+      minimumSize: const WidgetStatePropertyAll<Size>(Size(48, 48)),
+      textStyle: WidgetStatePropertyAll<TextStyle?>(text.labelLarge),
     );
 
     // 统一布局、触控目标与形状；交互色、禁用态、焦点和 Ink 交给原生 MD3 组件。
@@ -50,43 +43,12 @@ abstract final class EchoTheme {
         scrolledUnderElevation: 0,
         titleTextStyle: text.titleLarge,
       ),
-      filledButtonTheme: FilledButtonThemeData(
-        style: FilledButton.styleFrom(
-          shape: capsule,
-          padding: buttonPadding,
-          minimumSize: const Size(48, 48),
-          textStyle: text.labelLarge,
-        ),
-      ),
-      elevatedButtonTheme: ElevatedButtonThemeData(
-        style: ElevatedButton.styleFrom(
-          shape: capsule,
-          padding: buttonPadding,
-          minimumSize: const Size(48, 48),
-          textStyle: text.labelLarge,
-        ),
-      ),
-      outlinedButtonTheme: OutlinedButtonThemeData(
-        style: OutlinedButton.styleFrom(
-          shape: capsule,
-          padding: buttonPadding,
-          minimumSize: const Size(48, 48),
-          textStyle: text.labelLarge,
-        ),
-      ),
-      textButtonTheme: TextButtonThemeData(
-        style: TextButton.styleFrom(
-          shape: capsule,
-          padding: buttonPadding,
-          minimumSize: const Size(48, 48),
-          textStyle: text.labelLarge,
-        ),
-      ),
+      filledButtonTheme: FilledButtonThemeData(style: buttonStyle),
+      elevatedButtonTheme: ElevatedButtonThemeData(style: buttonStyle),
+      outlinedButtonTheme: OutlinedButtonThemeData(style: buttonStyle),
+      textButtonTheme: TextButtonThemeData(style: buttonStyle),
       iconButtonTheme: IconButtonThemeData(
-        style: IconButton.styleFrom(
-          shape: const CircleBorder(),
-          minimumSize: const Size(48, 48),
-        ),
+        style: IconButton.styleFrom(shape: const CircleBorder(), minimumSize: const Size(48, 48)),
       ),
       dialogTheme: DialogThemeData(
         backgroundColor: scheme.surfaceContainerHigh,

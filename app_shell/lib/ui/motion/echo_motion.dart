@@ -15,7 +15,6 @@ final class EchoMotion {
     required this.fade,
     required this.quick,
     required this.base,
-    required this.slow,
     required this.fadeCurve,
     required this.geometryCurve,
     required this.spring,
@@ -29,7 +28,6 @@ final class EchoMotion {
     fade: Duration(milliseconds: 140),
     quick: Duration(milliseconds: 160),
     base: Duration(milliseconds: 240),
-    slow: Duration(milliseconds: 360),
     fadeCurve: Curves.easeOut,
     geometryCurve: Curves.easeOutCubic,
     // ζ = c / (2√(km)) ≈ 0.88，接近临界阻尼，允许极小过冲。
@@ -44,7 +42,6 @@ final class EchoMotion {
     fade: Duration.zero,
     quick: Duration.zero,
     base: Duration.zero,
-    slow: Duration.zero,
     fadeCurve: Curves.linear,
     geometryCurve: Curves.linear,
     spring: SpringDescription(mass: 1, stiffness: 400, damping: 40),
@@ -56,14 +53,12 @@ final class EchoMotion {
   final Duration fade;
   final Duration quick;
   final Duration base;
-  final Duration slow;
   final Curve fadeCurve;
   final Curve geometryCurve;
   final SpringDescription spring;
   final SpringDescription swipeSpring;
 
   /// 通用按压幅度；减少动态效果时不缩放，也不改变圆角。
-  double get pressScale => reduceMotion ? 1 : 0.96;
   double get pressCornerFactor => reduceMotion ? 1 : 0.9;
 
   /// 按压状态层仅表达触碰，不表示业务动作已执行。
@@ -94,15 +89,11 @@ Future<T?> showEchoDialog<T>({
     barrierLabel: '关闭',
     barrierColor: Colors.black54,
     transitionDuration: motion.quick,
-    pageBuilder: (BuildContext _, Animation<double> _, Animation<double> _) =>
-        builder(context),
+    pageBuilder: (BuildContext _, Animation<double> _, Animation<double> _) => builder(context),
     transitionBuilder:
         (BuildContext context, Animation<double> animation, Animation<double> _, Widget child) {
-      if (motion.reduceMotion) {
-        return child;
-      }
-      final Animation<double> curved =
-          CurvedAnimation(parent: animation, curve: motion.fadeCurve);
+      if (motion.reduceMotion) return child;
+      final Animation<double> curved = CurvedAnimation(parent: animation, curve: motion.fadeCurve);
       return FadeTransition(
         opacity: curved,
         child: ScaleTransition(

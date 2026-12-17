@@ -25,10 +25,8 @@ class EchoPress extends StatefulWidget {
   State<EchoPress> createState() => _EchoPressState();
 }
 
-class _EchoPressState extends State<EchoPress>
-    with SingleTickerProviderStateMixin {
-  late final AnimationController _controller =
-      AnimationController.unbounded(vsync: this);
+class _EchoPressState extends State<EchoPress> with SingleTickerProviderStateMixin {
+  late final AnimationController _controller = AnimationController.unbounded(vsync: this);
   final Set<int> _pointers = <int>{};
   final Set<int> _inside = <int>{};
   EchoMotion _motion = EchoMotion.standard;
@@ -58,16 +56,12 @@ class _EchoPressState extends State<EchoPress>
       _controller.value = target;
       return;
     }
-    _controller.animateWith(
-      SpringSimulation(_motion.spring, current, target, velocity),
-    );
+    _controller.animateWith(SpringSimulation(_motion.spring, current, target, velocity));
   }
 
   void _syncPressed() {
     final bool pressed = _inside.isNotEmpty;
-    if (_pressed == pressed) {
-      return;
-    }
+    if (_pressed == pressed) return;
     _pressed = pressed;
     _animateTo(pressed ? 1 : 0);
   }
@@ -79,9 +73,7 @@ class _EchoPressState extends State<EchoPress>
   }
 
   void _onMove(PointerMoveEvent event) {
-    if (!_pointers.contains(event.pointer)) {
-      return;
-    }
+    if (!_pointers.contains(event.pointer)) return;
     // Listener 位于缩放层之外，移出判定不随缩放改变，避免边缘反复跳变。
     final RenderBox box = context.findRenderObject()! as RenderBox;
     if ((Offset.zero & box.size).contains(event.localPosition)) {
@@ -112,11 +104,9 @@ class _EchoPressState extends State<EchoPress>
         child: widget.child,
         builder: (BuildContext context, Widget? child) {
           final double progress = _controller.value.clamp(0.0, 1.0);
-          final double scale = _motion.reduceMotion
-              ? 1
-              : 1 + (widget.scale - 1) * progress;
-          final BorderRadius radius =
-              (widget.borderRadius ?? BorderRadius.circular(999)) *
+          final double scale =
+              _motion.reduceMotion ? 1 : 1 + (widget.scale - 1) * progress;
+          final BorderRadius radius = (widget.borderRadius ?? BorderRadius.circular(999)) *
               (1 + (_motion.pressCornerFactor - 1) * progress);
           Widget feedback = Stack(
             fit: StackFit.passthrough,
@@ -126,9 +116,7 @@ class _EchoPressState extends State<EchoPress>
                 child: IgnorePointer(
                   child: DecoratedBox(
                     decoration: BoxDecoration(
-                      color: stateColor.withValues(
-                        alpha: _motion.pressStateOpacity * progress,
-                      ),
+                      color: stateColor.withValues(alpha: _motion.pressStateOpacity * progress),
                       borderRadius: radius,
                     ),
                   ),
@@ -139,11 +127,7 @@ class _EchoPressState extends State<EchoPress>
           if (widget.borderRadius != null) {
             feedback = ClipRRect(borderRadius: radius, child: feedback);
           }
-          return Transform.scale(
-            scale: scale,
-            transformHitTests: false,
-            child: feedback,
-          );
+          return Transform.scale(scale: scale, transformHitTests: false, child: feedback);
         },
       ),
     );
