@@ -1,7 +1,7 @@
 /// LLM 设置面板：BaseURL、Key、模型列表、分层角色与六项攒批阈值。
 ///
-/// 面板只通过 [LlmSettings] 读写；Key 输入框永远不回显已保存的密钥，
-/// 留空表示保留旧密钥。非法 URL、角色或阈值不提交，也不改动已保存值。
+/// 面板只通过 [LlmSettings] 读写；Key 输入框永远不回显已保存的密钥，留空表示保留旧密钥。
+/// 非法 URL、角色或阈值不提交，也不改动已保存值。
 library;
 
 import 'package:flutter/material.dart';
@@ -29,20 +29,20 @@ class LlmSettingsPanel extends StatefulWidget {
 }
 
 class _LlmSettingsPanelState extends State<LlmSettingsPanel> {
-  static const List<String> _thresholdKeys = <String>[
-    'l1Chars',
-    'l1Seconds',
-    'l2Chars',
-    'l2Seconds',
-    'l3Chars',
-    'l3Seconds',
+  static const List<({String key, String label, String fieldKey})> _thresholdFields =
+      <({String key, String label, String fieldKey})>[
+    (key: 'l1Chars', label: 'L1 字数', fieldKey: 'llm-threshold-l1-chars'),
+    (key: 'l1Seconds', label: 'L1 秒', fieldKey: 'llm-threshold-l1-seconds'),
+    (key: 'l2Chars', label: 'L2 字数', fieldKey: 'llm-threshold-l2-chars'),
+    (key: 'l2Seconds', label: 'L2 秒', fieldKey: 'llm-threshold-l2-seconds'),
+    (key: 'l3Chars', label: 'L3 字数', fieldKey: 'llm-threshold-l3-chars'),
+    (key: 'l3Seconds', label: 'L3 秒', fieldKey: 'llm-threshold-l3-seconds'),
   ];
 
   late final TextEditingController _baseUrl;
   late final TextEditingController _apiKey;
   late final TextEditingController _manualModel;
-  final Map<String, TextEditingController> _thresholds =
-      <String, TextEditingController>{};
+  final Map<String, TextEditingController> _thresholds = <String, TextEditingController>{};
 
   bool _enabled = false;
   bool _consent = false;
@@ -59,8 +59,8 @@ class _LlmSettingsPanelState extends State<LlmSettingsPanel> {
     _baseUrl = TextEditingController();
     _apiKey = TextEditingController();
     _manualModel = TextEditingController();
-    for (final String key in _thresholdKeys) {
-      _thresholds[key] = TextEditingController();
+    for (final ({String key, String label, String fieldKey}) field in _thresholdFields) {
+      _thresholds[field.key] = TextEditingController();
     }
     widget.settings.state.addListener(_onStateChanged);
     _syncFromState();
@@ -102,17 +102,20 @@ class _LlmSettingsPanelState extends State<LlmSettingsPanel> {
     _consent = state.hostConsentGranted;
     _correction = state.correctionModel;
     _folding = state.foldingModel;
-    _thresholds['l1Chars']!.text = '${thresholds.l1Chars}';
-    _thresholds['l1Seconds']!.text = '${thresholds.l1Seconds}';
-    _thresholds['l2Chars']!.text = '${thresholds.l2Chars}';
-    _thresholds['l2Seconds']!.text = '${thresholds.l2Seconds}';
-    _thresholds['l3Chars']!.text = '${thresholds.l3Chars}';
-    _thresholds['l3Seconds']!.text = '${thresholds.l3Seconds}';
+    final List<int> values = <int>[
+      thresholds.l1Chars,
+      thresholds.l1Seconds,
+      thresholds.l2Chars,
+      thresholds.l2Seconds,
+      thresholds.l3Chars,
+      thresholds.l3Seconds,
+    ];
+    for (int i = 0; i < _thresholdFields.length; i++) {
+      _thresholds[_thresholdFields[i].key]!.text = '${values[i]}';
+    }
   }
 
-  void _markDirty() {
-    _dirty = true;
-  }
+  void _markDirty() => _dirty = true;
 
   /// 主机或端口变化时撤销已有的文字离机同意，避免沿用旧授权。
   void _onBaseUrlChanged(String value) {
@@ -133,19 +136,19 @@ class _LlmSettingsPanelState extends State<LlmSettingsPanel> {
   }
 
   BatchThresholds? _readThresholds() {
-    final Map<String, int> values = <String, int>{};
-    for (final String key in _thresholdKeys) {
-      final int? value = int.tryParse(_thresholds[key]!.text.trim());
+    final List<int> values = <int>[];
+    for (final ({String key, String label, String fieldKey}) field in _thresholdFields) {
+      final int? value = int.tryParse(_thresholds[field.key]!.text.trim());
       if (value == null || value <= 0) return null;
-      values[key] = value;
+      values.add(value);
     }
     return BatchThresholds(
-      l1Chars: values['l1Chars']!,
-      l1Seconds: values['l1Seconds']!,
-      l2Chars: values['l2Chars']!,
-      l2Seconds: values['l2Seconds']!,
-      l3Chars: values['l3Chars']!,
-      l3Seconds: values['l3Seconds']!,
+      l1Chars: values[0],
+      l1Seconds: values[1],
+      l2Chars: values[2],
+      l2Seconds: values[3],
+      l3Chars: values[4],
+      l3Seconds: values[5],
     );
   }
 
@@ -175,9 +178,7 @@ class _LlmSettingsPanelState extends State<LlmSettingsPanel> {
         enabled: _enabled,
         hostConsent: _consent,
       );
-      if (thresholds != null) {
-        await widget.settings.setBatchThresholds(thresholds);
-      }
+      if (thresholds != null) await widget.settings.setBatchThresholds(thresholds);
       if (!mounted) return;
       _apiKey.clear();
       setState(() {
@@ -229,186 +230,196 @@ class _LlmSettingsPanelState extends State<LlmSettingsPanel> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: <Widget>[
-            if (widget.section == LlmSettingsSection.all) ...<Widget>[
-              Text('LLM', style: theme.textTheme.titleMedium),
-              const SizedBox(height: 8),
-            ],
-            if (showConnection) ...<Widget>[
-            SwitchListTile(
-              key: const Key('llm-enabled'),
-              contentPadding: EdgeInsets.zero,
-              title: const Text('启用分层 LLM 处理'),
-              subtitle: const Text('关闭后不发起任何模型请求，采集与本地转写继续工作'),
-              value: _enabled,
-              onChanged: (bool value) => setState(() {
-                _enabled = value;
-                _dirty = true;
-              }),
-            ),
-            TextField(
-              key: const Key('llm-base-url'),
-              controller: _baseUrl,
-              keyboardType: TextInputType.url,
-              decoration: const InputDecoration(
-                labelText: 'Base URL',
-                hintText: 'https://api.example.com/v1',
-                helperText: '只接受 HTTPS；路径即 API 根，不会额外补 /v1',
-              ),
-              onChanged: _onBaseUrlChanged,
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              key: const Key('llm-api-key'),
-              controller: _apiKey,
-              obscureText: true,
-              autocorrect: false,
-              enableSuggestions: false,
-              decoration: InputDecoration(
-                labelText: 'API Key',
-                hintText: state.hasKey ? '已保存，留空保持不变' : '未保存',
-                helperText: state.hasKey ? '密钥保存在系统安全存储中，不会回显' : null,
-              ),
-              onChanged: (String _) => _markDirty(),
-            ),
-            const SizedBox(height: 12),
-            CheckboxListTile(
-              key: const Key('llm-consent'),
-              contentPadding: EdgeInsets.zero,
-              title: const Text('允许把稳定文字和 Key 发送到上述主机'),
-              subtitle: const Text('更换主机或端口会清除该同意'),
-              value: _consent,
-              onChanged: (bool? value) => setState(() {
-                _consent = value ?? false;
-                _dirty = true;
-              }),
-            ),
-            const Divider(height: 32),
-            Row(
-              children: <Widget>[
-                Text('模型', style: theme.textTheme.titleSmall),
-                const Spacer(),
-                TextButton.icon(
-                  key: const Key('llm-fetch-models'),
-                  onPressed: state.checking ? null : _fetchModels,
-                  icon: state.checking
-                      ? const SizedBox(
-                          width: 16,
-                          height: 16,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      : const Icon(Icons.refresh),
-                  label: const Text('获取模型'),
-                ),
+              if (widget.section == LlmSettingsSection.all) ...<Widget>[
+                Text('LLM', style: theme.textTheme.titleMedium),
+                const SizedBox(height: 8),
               ],
-            ),
-            const SizedBox(height: 8),
-            if (state.models.isEmpty)
-              Text('尚无模型；可获取列表或手动添加', style: theme.textTheme.bodySmall)
-            else
-              Wrap(
-                spacing: 8,
-                runSpacing: 4,
-                children: <Widget>[
-                  for (final ByokModelOption model in state.models)
-                    Chip(
-                      label: Text(model.id),
-                      avatar: model.manual
-                          ? const Icon(Icons.edit_outlined, size: 16)
-                          : null,
-                      onDeleted: model.manual
-                          ? () => widget.settings.removeManualModel(model.id)
-                          : null,
-                      deleteIcon: const Icon(Icons.close, size: 16),
-                    ),
-                ],
-              ),
-            const SizedBox(height: 8),
-            Row(
-              children: <Widget>[
-                Expanded(
-                  child: TextField(
-                    key: const Key('llm-manual-model'),
-                    controller: _manualModel,
-                    decoration: const InputDecoration(
-                      labelText: '手动添加模型 ID',
-                      isDense: true,
-                    ),
-                    onSubmitted: (String _) => _addManualModel(),
-                  ),
+              if (showConnection) ..._connectionWidgets(theme, state),
+              if (showCorrection) ..._correctionWidgets(theme, roleItems),
+              const SizedBox(height: 16),
+              if (state.lastCheckFailure != null)
+                Text(
+                  state.lastCheckFailure!.message,
+                  style: TextStyle(color: theme.colorScheme.error),
                 ),
-                const SizedBox(width: 8),
-                FilledButton.tonalIcon(
-                  key: const Key('llm-add-model'),
-                  onPressed: _addManualModel,
-                  icon: const Icon(Icons.add),
-                  label: const Text('添加'),
-                ),
-              ],
-            ),
-            ],
-            if (showCorrection) ...<Widget>[
-            if (widget.section == LlmSettingsSection.all) const Divider(height: 32),
-            DropdownButtonFormField<String>(
-              key: const Key('llm-correction-model'),
-              initialValue: _dropdownValue(_correction),
-              decoration: const InputDecoration(labelText: '默认模型（L1 矫正）'),
-              items: roleItems,
-              onChanged: (String? value) => setState(() {
-                _correction = _normalize(value);
-                _dirty = true;
-              }),
-            ),
-            const SizedBox(height: 12),
-            DropdownButtonFormField<String>(
-              key: const Key('llm-folding-model'),
-              initialValue: _dropdownValue(_folding),
-              decoration: const InputDecoration(labelText: '任务模型（L2/L3/标题）'),
-              items: roleItems,
-              onChanged: (String? value) => setState(() {
-                _folding = _normalize(value);
-                _dirty = true;
-              }),
-            ),
-            const Divider(height: 32),
-            Text('攒批阈值（严格大于才触发）', style: theme.textTheme.titleSmall),
-            const SizedBox(height: 8),
-            Wrap(
-              spacing: 12,
-              runSpacing: 12,
-              children: <Widget>[
-                _thresholdField('l1Chars', 'L1 字数', 'llm-threshold-l1-chars'),
-                _thresholdField('l1Seconds', 'L1 秒', 'llm-threshold-l1-seconds'),
-                _thresholdField('l2Chars', 'L2 字数', 'llm-threshold-l2-chars'),
-                _thresholdField('l2Seconds', 'L2 秒', 'llm-threshold-l2-seconds'),
-                _thresholdField('l3Chars', 'L3 字数', 'llm-threshold-l3-chars'),
-                _thresholdField('l3Seconds', 'L3 秒', 'llm-threshold-l3-seconds'),
-              ],
-            ),
-            ],
-            const SizedBox(height: 16),
-            if (state.lastCheckFailure != null)
-              Text(
-                state.lastCheckFailure!.message,
-                style: TextStyle(color: theme.colorScheme.error),
+              if (_error != null) Text(_error!, style: TextStyle(color: theme.colorScheme.error)),
+              if (_status != null) Text(_status!, style: TextStyle(color: theme.colorScheme.primary)),
+              const SizedBox(height: 12),
+              FilledButton(
+                key: const Key('llm-save'),
+                onPressed: _saving ? null : _save,
+                child: Text(_saving ? '保存中…' : '保存'),
               ),
-            if (_error != null)
-              Text(_error!, style: TextStyle(color: theme.colorScheme.error)),
-            if (_status != null)
-              Text(_status!, style: TextStyle(color: theme.colorScheme.primary)),
-            const SizedBox(height: 12),
-            FilledButton(
-              key: const Key('llm-save'),
-              onPressed: _saving ? null : _save,
-              child: Text(_saving ? '保存中…' : '保存'),
-            ),
-            const SizedBox(height: 12),
-            _effectiveStatus(theme, state),
+              const SizedBox(height: 12),
+              _effectiveStatus(theme, state),
             ],
           ),
         );
       },
     );
   }
+
+  List<Widget> _connectionWidgets(ThemeData theme, ByokUiState state) => <Widget>[
+        SwitchListTile(
+          key: const Key('llm-enabled'),
+          contentPadding: EdgeInsets.zero,
+          title: const Text('启用分层 LLM 处理'),
+          subtitle: const Text('关闭后不发起任何模型请求，采集与本地转写继续工作'),
+          value: _enabled,
+          onChanged: (bool value) => setState(() {
+            _enabled = value;
+            _dirty = true;
+          }),
+        ),
+        TextField(
+          key: const Key('llm-base-url'),
+          controller: _baseUrl,
+          keyboardType: TextInputType.url,
+          decoration: const InputDecoration(
+            labelText: 'Base URL',
+            hintText: 'https://api.example.com/v1',
+            helperText: '只接受 HTTPS；路径即 API 根，不会额外补 /v1',
+          ),
+          onChanged: _onBaseUrlChanged,
+        ),
+        const SizedBox(height: 12),
+        TextField(
+          key: const Key('llm-api-key'),
+          controller: _apiKey,
+          obscureText: true,
+          autocorrect: false,
+          enableSuggestions: false,
+          decoration: InputDecoration(
+            labelText: 'API Key',
+            hintText: state.hasKey ? '已保存，留空保持不变' : '未保存',
+            helperText: state.hasKey ? '密钥保存在系统安全存储中，不会回显' : null,
+          ),
+          onChanged: (String _) => _markDirty(),
+        ),
+        const SizedBox(height: 12),
+        CheckboxListTile(
+          key: const Key('llm-consent'),
+          contentPadding: EdgeInsets.zero,
+          title: const Text('允许把稳定文字和 Key 发送到上述主机'),
+          subtitle: const Text('更换主机或端口会清除该同意'),
+          value: _consent,
+          onChanged: (bool? value) => setState(() {
+            _consent = value ?? false;
+            _dirty = true;
+          }),
+        ),
+        const Divider(height: 32),
+        Row(
+          children: <Widget>[
+            Text('模型', style: theme.textTheme.titleSmall),
+            const Spacer(),
+            TextButton.icon(
+              key: const Key('llm-fetch-models'),
+              onPressed: state.checking ? null : _fetchModels,
+              icon: state.checking
+                  ? const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.refresh),
+              label: const Text('获取模型'),
+            ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        if (state.models.isEmpty)
+          Text('尚无模型；可获取列表或手动添加', style: theme.textTheme.bodySmall)
+        else
+          Wrap(
+            spacing: 8,
+            runSpacing: 4,
+            children: <Widget>[
+              for (final ByokModelOption model in state.models)
+                Chip(
+                  label: Text(model.id),
+                  avatar: model.manual ? const Icon(Icons.edit_outlined, size: 16) : null,
+                  onDeleted: model.manual ? () => widget.settings.removeManualModel(model.id) : null,
+                  deleteIcon: const Icon(Icons.close, size: 16),
+                ),
+            ],
+          ),
+        const SizedBox(height: 8),
+        Row(
+          children: <Widget>[
+            Expanded(
+              child: TextField(
+                key: const Key('llm-manual-model'),
+                controller: _manualModel,
+                decoration: const InputDecoration(labelText: '手动添加模型 ID', isDense: true),
+                onSubmitted: (String _) => _addManualModel(),
+              ),
+            ),
+            const SizedBox(width: 8),
+            FilledButton.tonalIcon(
+              key: const Key('llm-add-model'),
+              onPressed: _addManualModel,
+              icon: const Icon(Icons.add),
+              label: const Text('添加'),
+            ),
+          ],
+        ),
+      ];
+
+  List<Widget> _correctionWidgets(
+    ThemeData theme,
+    List<DropdownMenuItem<String>> roleItems,
+  ) =>
+      <Widget>[
+        if (widget.section == LlmSettingsSection.all) const Divider(height: 32),
+        _roleDropdown(
+          key: const Key('llm-correction-model'),
+          label: '默认模型（L1 矫正）',
+          value: _correction,
+          items: roleItems,
+          onChanged: (String? value) => setState(() {
+            _correction = _normalize(value);
+            _dirty = true;
+          }),
+        ),
+        const SizedBox(height: 12),
+        _roleDropdown(
+          key: const Key('llm-folding-model'),
+          label: '任务模型（L2/L3/标题）',
+          value: _folding,
+          items: roleItems,
+          onChanged: (String? value) => setState(() {
+            _folding = _normalize(value);
+            _dirty = true;
+          }),
+        ),
+        const Divider(height: 32),
+        Text('攒批阈值（严格大于才触发）', style: theme.textTheme.titleSmall),
+        const SizedBox(height: 8),
+        Wrap(
+          spacing: 12,
+          runSpacing: 12,
+          children: <Widget>[
+            for (final ({String key, String label, String fieldKey}) field in _thresholdFields)
+              _thresholdField(field.key, field.label, field.fieldKey),
+          ],
+        ),
+      ];
+
+  Widget _roleDropdown({
+    required Key key,
+    required String label,
+    required String? value,
+    required List<DropdownMenuItem<String>> items,
+    required ValueChanged<String?> onChanged,
+  }) =>
+      DropdownButtonFormField<String>(
+        key: key,
+        initialValue: _dropdownValue(value),
+        decoration: InputDecoration(labelText: label),
+        items: items,
+        onChanged: onChanged,
+      );
 
   /// 生效状态与缺失项：配置不完整时调度器静默不发请求，这里把原因显式列出。
   Widget _effectiveStatus(ThemeData theme, ByokUiState state) {
@@ -417,8 +428,7 @@ class _LlmSettingsPanelState extends State<LlmSettingsPanel> {
       if (state.baseUrl.isEmpty) '未填写 Base URL',
       if (!state.hasKey) '未保存 API Key',
       if (!state.hostConsentGranted) '未勾选离机发送同意',
-      if ((state.correctionModel ?? '').isEmpty &&
-          (state.foldingModel ?? '').isEmpty)
+      if ((state.correctionModel ?? '').isEmpty && (state.foldingModel ?? '').isEmpty)
         '未选择矫正或折叠模型',
     ];
     final String text;
@@ -434,25 +444,21 @@ class _LlmSettingsPanelState extends State<LlmSettingsPanel> {
       text,
       key: const Key('llm-effective-status'),
       style: theme.textTheme.bodySmall?.copyWith(
-        color: missing.isEmpty
-            ? theme.colorScheme.primary
-            : theme.colorScheme.error,
+        color: missing.isEmpty ? theme.colorScheme.primary : theme.colorScheme.error,
       ),
     );
   }
 
-  Widget _thresholdField(String thresholdKey, String label, String widgetKey) {
-    return SizedBox(
-      width: 96,
-      child: TextField(
-        key: Key(widgetKey),
-        controller: _thresholds[thresholdKey],
-        keyboardType: TextInputType.number,
-        decoration: InputDecoration(labelText: label, isDense: true),
-        onChanged: (String _) => _markDirty(),
-      ),
-    );
-  }
+  Widget _thresholdField(String thresholdKey, String label, String widgetKey) => SizedBox(
+        width: 96,
+        child: TextField(
+          key: Key(widgetKey),
+          controller: _thresholds[thresholdKey],
+          keyboardType: TextInputType.number,
+          decoration: InputDecoration(labelText: label, isDense: true),
+          onChanged: (String _) => _markDirty(),
+        ),
+      );
 
   List<DropdownMenuItem<String>> _roleItems(ByokUiState state) {
     final List<String> ids = <String>{
@@ -463,8 +469,7 @@ class _LlmSettingsPanelState extends State<LlmSettingsPanel> {
       ..sort();
     return <DropdownMenuItem<String>>[
       const DropdownMenuItem<String>(value: '', child: Text('未配置')),
-      for (final String id in ids)
-        DropdownMenuItem<String>(value: id, child: Text(id)),
+      for (final String id in ids) DropdownMenuItem<String>(value: id, child: Text(id)),
     ];
   }
 

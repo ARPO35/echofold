@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:echofold_app/data/echo_database.dart';
 import 'package:echofold_app/native/asr_event_bridge.dart';
+import 'package:echofold_app/ui/diagnostics/debug_log.dart';
 import 'package:echofold_app/ui/diagnostics/frame_timing_monitor.dart';
 import 'package:echofold_app/ui/recording/recording_app_controller.dart';
 import 'package:echofold_app/ui/recording/recording_controller.dart';
@@ -30,8 +31,22 @@ final class _FakeSource implements FrameTimingsSource {
   void cancelFrameCallbackWithId(int id) {}
 }
 
+final class _FakeTicker implements PerformanceRefreshTicker {
+  bool active = false;
+  Duration? interval;
+
+  @override
+  void start(Duration interval, VoidCallback onTick) {
+    this.interval = interval;
+    active = true;
+  }
+
+  @override
+  void stop() => active = false;
+}
+
 void main() {
-  testWidgets('设置顶层五分类可进入，回放独立搓碟缓动，调试仅性能/诊断/导出', (WidgetTester tester) async {
+  testWidgets('设置顶层五分类可进入，回放含惯性/TapeStop，调试含日志/性能/诊断/导出', (WidgetTester tester) async {
     tester.view.physicalSize = const Size(1200, 2600);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
@@ -45,9 +60,10 @@ void main() {
       bridge: AsrEventBridge(eventStream: const Stream<Object?>.empty()),
     );
     final _FakeSource source = _FakeSource();
+    final _FakeTicker ticker = _FakeTicker();
     final AppSettings settings = AppSettings(
       database,
-      performance: FrameTimingMonitor(source: source),
+      performance: FrameTimingMonitor(source: source, refreshTicker: ticker),
     );
     await settings.load();
     addTearDown(() async {
@@ -90,28 +106,56 @@ void main() {
     expect(find.byKey(const Key('llm-threshold-l1-chars')), findsOneWidget);
     expect(find.byKey(const Key('llm-base-url')), findsNothing);
 
-    // 搓碟缓动归入独立「回放」页，默认开启，点击即持久化关闭。
+    // 拖动惯性/TapeStop 归入独立「回放」页，默认 100/180 ms，经 ValueListenable 即时刷新。
     await tester.tap(find.byKey(const Key('settings-back')));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('settings-category-playback')));
     await tester.pumpAndSettle();
-    final Finder scrub = find.byKey(const Key('scrub-easing-toggle'));
-    expect(scrub, findsOneWidget);
-    expect(tester.widget<SwitchListTile>(scrub).value, isTrue);
-    await tester.tap(scrub);
-    await tester.pumpAndSettle();
-    expect(settings.scrubEasing, isFalse);
-    expect(tester.widget<SwitchListTile>(scrub).value, isFalse);
+    final Finder dragSlider = find.byKey(const Key('scratch-drag-inertia-slider'));
+    final Finder tapeSlider = find.byKey(const Key('scratch-tape-stop-slider'));
+    expect(dragSlider, findsOneWidget);
+    expect(tapeSlider, findsOneWidget);
+    expect(tester.widget<Slider>(dragSlider).max, 300);
+    expect(tester.widget<Slider>(tapeSlider).max, 600);
+    expect(settings.scratchConfig.dragInertiaMs, 100);
+    expect(settings.scratchConfig.tapeStopMs, 180);
 
-    // 调试配置只保留性能、诊断与导出，不再含搓碟缓动。
+    await settings.setScratchDragInertiaMs(250);
+    await settings.setScratchTapeStopMs(500);
+    await tester.pumpAndSettle();
+    expect(tester.widget<Slider>(dragSlider).value, 250);
+    expect(tester.widget<Slider>(tapeSlider).value, 500);
+    expect(find.text('拖动惯性：250 ms'), findsOneWidget);
+    expect(find.text('TapeStop：500 ms'), findsOneWidget);
+
+    // 调试配置包含日志、性能、诊断与导出，不再含回放滑杆。
     await tester.tap(find.byKey(const Key('settings-back')));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('settings-category-debug')));
     await tester.pumpAndSettle();
-    expect(find.byKey(const Key('scrub-easing-toggle')), findsNothing);
+    expect(find.byKey(const Key('scratch-drag-inertia-slider')), findsNothing);
     expect(find.text('性能折线图'), findsOneWidget);
     expect(find.byKey(const Key('export-audio')), findsOneWidget);
     expect(find.byKey(const Key('refresh-diagnostics')), findsOneWidget);
+
+    final Finder logToggle = find.byKey(const Key('debug-log-toggle'));
+    await tester.ensureVisible(logToggle);
+    expect(tester.widget<SwitchListTile>(logToggle).value, isFalse);
+    expect(find.byKey(const Key('debug-log-category-asr')), findsOneWidget);
+    expect(find.byKey(const Key('debug-log-level-asr')), findsOneWidget);
+    await tester.tap(logToggle);
+    await tester.pump();
+    expect(settings.debugLogEnabled, isTrue);
+    expect(DebugLog.instance.enabled, isTrue);
+
+    await settings.setDebugLogLevel(DebugLogCategory.asr, DebugLogLevel.warning);
+    await tester.pump();
+    expect(
+      tester.widget<DropdownButton<DebugLogLevel>>(
+        find.byKey(const Key('debug-log-level-asr')),
+      ).value,
+      DebugLogLevel.warning,
+    );
 
     final Finder master = find.byKey(const Key('performance-monitoring-toggle'));
     await tester.ensureVisible(master);
@@ -120,6 +164,29 @@ void main() {
     await tester.pump();
     expect(settings.performanceEnabled, isTrue);
     expect(settings.performance.enabled, isTrue);
+
+    final Finder refresh = find.byKey(const Key('performance-refresh-60hz-toggle'));
+    await tester.ensureVisible(refresh);
+    expect(tester.widget<SwitchListTile>(refresh).value, isFalse);
+    await tester.tap(refresh);
+    await tester.pump();
+    expect(settings.performanceRefresh60Hz, isTrue);
+    expect(settings.performance.refresh60Hz, isTrue);
+    expect(ticker.active, isTrue);
+    expect(ticker.interval, const Duration(milliseconds: 16));
+
+    final Finder windowSlider = find.byKey(const Key('performance-window-slider'));
+    await tester.ensureVisible(windowSlider);
+    final Slider slider = tester.widget<Slider>(windowSlider);
+    expect(slider.min, 1);
+    expect(slider.max, 10);
+    expect(slider.value, 3);
+    expect(find.text('时间窗口：3 秒'), findsOneWidget);
+    slider.onChanged!(7);
+    await tester.pumpAndSettle();
+    expect(settings.performanceWindowMs, 7000);
+    expect(settings.performance.window, const Duration(seconds: 7));
+    expect(find.text('时间窗口：7 秒'), findsOneWidget);
 
     final Finder gpu = find.byKey(const Key('performance-metric-gpu'));
     await tester.ensureVisible(gpu);
@@ -131,10 +198,11 @@ void main() {
     await tester.tap(master);
     await tester.pumpAndSettle();
     expect(settings.performance.enabled, isFalse);
+    expect(ticker.active, isFalse, reason: '关闭总开关立即取消 60Hz 刷新定时器');
     expect(source.callbacks, isEmpty);
   });
 
-  testWidgets('搓碟缓动启动加载即取存储值，外部切换经 ValueListenable 即时刷新', (WidgetTester tester) async {
+  testWidgets('回放滑杆启动加载即取存储值，外部调节经 ValueListenable 即时刷新', (WidgetTester tester) async {
     tester.view.physicalSize = const Size(1200, 2600);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
@@ -143,7 +211,12 @@ void main() {
     await database.into(database.settings).insertOnConflictUpdate(
           SettingRow(
             settingKey: AppSettings.storageKey,
-            settingValue: jsonEncode(<String, Object?>{'scrubEasing': false}),
+            settingValue: jsonEncode(<String, Object?>{
+              'scratch': <String, Object?>{
+                'dragInertiaMs': 0,
+                'tapeStopMs': 420,
+              },
+            }),
           ),
         );
     final FakeRecordingPlatform platform = FakeRecordingPlatform();
@@ -153,7 +226,7 @@ void main() {
       recording: recording,
       bridge: AsrEventBridge(eventStream: const Stream<Object?>.empty()),
     );
-    // 不显式 await load：挂载后由启动加载把存储的 false 灌入界面。
+    // 不显式 await load：挂载后由启动加载把存储值灌入界面。
     final AppSettings settings = AppSettings(
       database,
       performance: FrameTimingMonitor(source: _FakeSource()),
@@ -175,17 +248,20 @@ void main() {
     await tester.tap(find.byKey(const Key('settings-category-playback')));
     await tester.pumpAndSettle();
 
-    final Finder scrub = find.byKey(const Key('scrub-easing-toggle'));
-    await tester.ensureVisible(scrub);
-    expect(tester.widget<SwitchListTile>(scrub).value, isFalse,
-        reason: '启动加载应即时反映持久化的 false');
-    expect(settings.scrubEasing, isFalse);
+    final Finder dragSlider = find.byKey(const Key('scratch-drag-inertia-slider'));
+    final Finder tapeSlider = find.byKey(const Key('scratch-tape-stop-slider'));
+    await tester.ensureVisible(dragSlider);
+    expect(tester.widget<Slider>(dragSlider).value, 0,
+        reason: '启动加载应即时反映持久化的惯性 0 ms');
+    expect(tester.widget<Slider>(tapeSlider).value, 420);
+    expect(settings.scratchConfig.dragInertiaMs, 0);
+    expect(settings.scratchConfig.tapeStopMs, 420);
 
-    // 外部（例如播放集成）切换运行时值也应立即反映到开关。
-    await settings.setScrubEasing(true);
+    // 外部（例如播放集成）调节运行时值也应立即反映到滑杆。
+    await settings.setScratchTapeStopMs(600);
     await tester.pumpAndSettle();
-    expect(tester.widget<SwitchListTile>(scrub).value, isTrue,
-        reason: 'ValueListenable 让外部切换即时刷新');
+    expect(tester.widget<Slider>(tapeSlider).value, 600,
+        reason: 'ValueListenable 让外部调节即时刷新');
   });
 
   testWidgets('叠图显示当前值与单位，GPU 无数据为破折号且关闭后不占位', (WidgetTester tester) async {
@@ -213,13 +289,19 @@ void main() {
     await tester.pump();
 
     expect(find.byKey(const Key('frame-timing-chart')), findsOneWidget);
-    expect(find.text('12.5%'), findsOneWidget);
-    expect(find.text('—'), findsWidgets, reason: 'GPU 不可读显示破折号，不假报 0');
+    expect(tester.widget<Text>(find.byKey(const Key('performance-summary-cpu'))).data,
+        '当前 12.5% · 最高 12.5%');
+    expect(tester.widget<Text>(find.byKey(const Key('performance-summary-gpu'))).data,
+        '当前 — · 最高 —',
+        reason: 'GPU 不可读显示破折号，不假报 0');
 
     probe.gpu = 42;
     settings.performance.sampleNow();
     await tester.pump();
-    expect(find.text('42.0%'), findsOneWidget);
+    expect(tester.widget<Text>(find.byKey(const Key('performance-summary-cpu'))).data,
+        '当前 12.5% · 最高 12.5 / 12.5%');
+    expect(tester.widget<Text>(find.byKey(const Key('performance-summary-gpu'))).data,
+        '当前 42.0% · 最高 42.0%');
 
     await settings.setPerformanceEnabled(false);
     await tester.pumpAndSettle();
