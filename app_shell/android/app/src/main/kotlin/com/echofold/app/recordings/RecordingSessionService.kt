@@ -5,10 +5,10 @@ import android.os.Looper
 import com.echofold.capture.encoder.RecordingChunkFiles
 import com.echofold.capture.service.SessionAccessException
 import com.echofold.core.chunk.ChunkContainerProbe
+import com.echofold.core.chunk.ChunkFileSystem
 import com.echofold.core.chunk.FileChunkRepository
 import com.echofold.core.chunk.RecoveryScanner
 import com.echofold.core.chunk.RecoveryVerdict
-import com.echofold.core.chunk.ChunkFileSystem
 import com.echofold.core.model.AudioChunk
 import com.echofold.core.model.ChunkState
 import com.echofold.core.model.DispatchState
@@ -20,11 +20,8 @@ import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 
 /**
- * 原生录音目录的唯一读取/删除入口。
- *
- * `FileSessionStore` / `FileChunkRepository` 仍是录音权威：本类只按它们的行生成 DTO、按可信索引
- * 解析路径，不接收 Flutter 传入的路径。删除先持久化墓碑再清理文件与索引；启动对账重放未完成
- * 墓碑，并用容器探测把可证明完整的块补交 `SEALED`、把部分可解码块标为 `RECOVERABLE`。
+ * 原生录音目录的唯一读取/删除入口：DTO 只按可信索引生成；删除先持久化墓碑再清理文件与索引；
+ * 启动对账重放墓碑并探测未封存块。
  */
 internal class RecordingSessionService(
     private val root: File,
@@ -42,32 +39,26 @@ internal class RecordingSessionService(
         Thread(runnable, "echofold-recordings").apply { isDaemon = true }
     }
 
-    /** 结构化会话列表 + 尚未被 Flutter 确认的墓碑会话。 */
     fun list(): Map<String, Any?> {
         val sessions = FileSessionStore(sessionsFile)
         val chunks = FileChunkRepository(chunksFile)
         val bySession = chunks.listAll().groupBy { it.sessionId }
         return mapOf(
-            "sessions" to
-                sessions.list().map { session ->
-                    val rows = bySession[session.id].orEmpty().sortedBy { it.chunkSeq }
-                    mapOf(
-                        "sessionId" to session.id,
-                        "status" to session.status.name,
-                        "createdAtUtcMs" to session.createdAtUtcMs,
-                        "capturedMs" to (rows.mapNotNull { it.capturedEndMs }.maxOrNull() ?: 0L),
-                        "chunks" to rows.map { chunkView(it) },
-                    )
-                },
+            "sessions" to sessions.list().map { session ->
+                val rows = bySession[session.id].orEmpty().sortedBy { it.chunkSeq }
+                mapOf(
+                    "sessionId" to session.id,
+                    "status" to session.status.name,
+                    "createdAtUtcMs" to session.createdAtUtcMs,
+                    "capturedMs" to (rows.mapNotNull { it.capturedEndMs }.maxOrNull() ?: 0L),
+                    "chunks" to rows.map { chunkView(it) },
+                )
+            },
             "deletedSessionIds" to tombstones.sessionIds(),
         )
     }
 
-    /**
-     * 删除会话：只接受可信索引中的 ID，且与录音/播放/导出互斥。
-     *
-     * 顺序固定为「墓碑落盘 → 清理音频文件 → 清理索引」，任一步崩溃都可按墓碑重做。
-     */
+    /** 顺序固定为「墓碑落盘 → 清理音频文件 → 清理索引」，任一步崩溃都可按墓碑重做。 */
     fun delete(sessionId: String): Map<String, Any?> {
         require(sessionId.isNotBlank()) { "sessionId 不能为空白字符串" }
         val session = FileSessionStore(sessionsFile).find(sessionId)
@@ -94,19 +85,12 @@ internal class RecordingSessionService(
         }
     }
 
-    /** Dart 在 Drift 删除事务成功后确认清墓碑；重复确认幂等。 */
     fun ackDeletion(sessionId: String): Map<String, Any?> {
         require(sessionId.isNotBlank()) { "sessionId 不能为空白字符串" }
         return mapOf("sessionId" to sessionId, "cleared" to tombstones.remove(sessionId))
     }
 
-    /**
-     * 启动对账：重放未完成删除意图，再扫描非 `SEALED` 块。
-     *
-     * 探测到完整容器才补交 `SEALED`；只有前缀可解码的标 `RECOVERABLE` 并保留量化损失；
-     * 不可证明的标 `CORRUPT`。崩溃遗留的录音/暂停/停止中会话标为 `FAILED`，保留已有音频证据，
-     * 不自动恢复麦克风。
-     */
+    /** 启动对账：重放未完成删除意图，再扫描非 SEALED/CORRUPT 块并收敛崩溃会话状态。 */
     fun reconcile(): Map<String, Any?> {
         access.activeRecordingSessionId?.let { active ->
             return mapOf("state" to "skipped", "reason" to "recording_active", "sessionId" to active)
@@ -135,15 +119,13 @@ internal class RecordingSessionService(
         val renameFailures = mutableListOf<Map<String, Any?>>()
         for (chunk in chunks.listAll()) {
             if (chunk.state == ChunkState.SEALED || chunk.state == ChunkState.CORRUPT) continue
-            val verdict = scanner.scan(chunk)
-            when (verdict) {
+            when (val verdict = scanner.scan(chunk)) {
                 is RecoveryVerdict.Sealed -> {
                     if (verdict.needsCommit) {
                         val sealedChunk = verdict.chunk
                         val target = sealedChunk.finalPath
                         try {
                             if (target != null && !fileSystem.exists(target) && fileSystem.exists(chunk.tempPath)) {
-                                // 探测通过后必须真的把临时文件原子改名，才能提交带最终路径的 SEALED。
                                 fileSystem.renameAtomically(chunk.tempPath, target)
                             }
                             chunks.update(sealedChunk)
@@ -159,12 +141,11 @@ internal class RecordingSessionService(
 
                 is RecoveryVerdict.Recoverable -> {
                     if (verdict.chunk != chunk) chunks.update(verdict.chunk)
-                    recoverable +=
-                        mapOf(
-                            "chunkId" to verdict.chunk.id,
-                            "decodableEndMs" to verdict.boundary.decodableEndMs,
-                            "lossMs" to verdict.boundary.lossMs,
-                        )
+                    recoverable += mapOf(
+                        "chunkId" to verdict.chunk.id,
+                        "decodableEndMs" to verdict.boundary.decodableEndMs,
+                        "lossMs" to verdict.boundary.lossMs,
+                    )
                 }
 
                 is RecoveryVerdict.Corrupt -> {
@@ -206,17 +187,15 @@ internal class RecordingSessionService(
         }
     }
 
-    /** Activity 销毁时停止后台线程；服务仍持有录音权威，不清理任何录音数据。 */
     fun dispose() {
         worker.shutdown()
     }
 
     private fun chunkView(chunk: AudioChunk): Map<String, Any?> {
-        // 只有已封存且文件仍存在的块才给出路径；其余状态不给可播放路径。
-        val sealedPath =
-            chunk.finalPath?.takeIf { chunk.state == ChunkState.SEALED }?.let { relative ->
-                runCatching { RecordingPaths.fileInfo(root, relative) }.getOrNull()
-            }
+        // 只有已封存且文件仍存在的块才给出路径。
+        val sealedPath = chunk.finalPath?.takeIf { chunk.state == ChunkState.SEALED }?.let { relative ->
+            runCatching { RecordingPaths.fileInfo(root, relative) }.getOrNull()
+        }
         return mapOf(
             "chunkId" to chunk.id,
             "path" to sealedPath?.first,

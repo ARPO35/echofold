@@ -22,11 +22,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Media3 Transformer 实现：同一容器序列转封装或按需 AAC 重编码。
- *
- * 输入是有序 `SEALED` 块，序列内不加 gap，因此产物不含暂停静音；格式一致时
- * `setTransmuxAudio(true)` 直接复用 AAC 采样，只有 `allowReencode` 才转码。
- * Transformer 必须在带 Looper 的线程上创建与访问，这里用独立 HandlerThread 串行执行。
+ * Media3 Transformer 实现：格式一致时直接转封装 AAC，只有 allowReencode 才重编码。
+ * Transformer 必须在带 Looper 的线程上创建与访问。
  */
 internal class Media3AudioExporter(private val context: Context) : AudioExportEngine, AutoCloseable {
     private val thread = HandlerThread("echofold-media3-export").apply { start() }
@@ -44,46 +41,43 @@ internal class Media3AudioExporter(private val context: Context) : AudioExportEn
         val transformerRef = AtomicReference<Transformer?>()
         handler.post {
             try {
-                val items =
-                    plan.inputs.map { input ->
-                        EditedMediaItem.Builder(MediaItem.fromUri(Uri.fromFile(input.file)))
-                            .setRemoveAudio(false)
-                            .setRemoveVideo(true)
-                            .build()
-                    }
-                val composition =
-                    Composition.Builder(listOf(EditedMediaItemSequence.withAudioFrom(items)))
-                        .setTransmuxAudio(!plan.reencode)
+                val items = plan.inputs.map { input ->
+                    EditedMediaItem.Builder(MediaItem.fromUri(Uri.fromFile(input.file)))
+                        .setRemoveAudio(false)
+                        .setRemoveVideo(true)
                         .build()
-                val transformer =
-                    Transformer.Builder(context.applicationContext)
-                        .setAudioMimeType(MimeTypes.AUDIO_AAC)
-                        .addListener(
-                            object : Transformer.Listener {
-                                override fun onCompleted(composition: Composition, exportResult: ExportResult) {
-                                    product.set(
-                                        ExportProduct(
-                                            path = target.absolutePath,
-                                            durationMs = exportResult.approximateDurationMs,
-                                            codec = "aac",
-                                            bitRate = exportResult.averageAudioBitrate,
-                                            sampleRate = exportResult.sampleRate,
-                                        ),
-                                    )
-                                    done.countDown()
-                                }
+                }
+                val composition = Composition.Builder(listOf(EditedMediaItemSequence.withAudioFrom(items)))
+                    .setTransmuxAudio(!plan.reencode)
+                    .build()
+                val transformer = Transformer.Builder(context.applicationContext)
+                    .setAudioMimeType(MimeTypes.AUDIO_AAC)
+                    .addListener(
+                        object : Transformer.Listener {
+                            override fun onCompleted(composition: Composition, exportResult: ExportResult) {
+                                product.set(
+                                    ExportProduct(
+                                        path = target.absolutePath,
+                                        durationMs = exportResult.approximateDurationMs,
+                                        codec = "aac",
+                                        bitRate = exportResult.averageAudioBitrate,
+                                        sampleRate = exportResult.sampleRate,
+                                    ),
+                                )
+                                done.countDown()
+                            }
 
-                                override fun onError(
-                                    composition: Composition,
-                                    exportResult: ExportResult,
-                                    exportException: androidx.media3.transformer.ExportException,
-                                ) {
-                                    failure.set(exportException)
-                                    done.countDown()
-                                }
-                            },
-                        )
-                        .build()
+                            override fun onError(
+                                composition: Composition,
+                                exportResult: ExportResult,
+                                exportException: androidx.media3.transformer.ExportException,
+                            ) {
+                                failure.set(exportException)
+                                done.countDown()
+                            }
+                        },
+                    )
+                    .build()
                 transformerRef.set(transformer)
                 transformer.start(composition, target.absolutePath)
             } catch (error: Throwable) {
@@ -115,30 +109,24 @@ internal class Media3AudioExporter(private val context: Context) : AudioExportEn
     }
 }
 
-/**
- * 产物校验：长度与时长符合有效音频，且容器首尾都能实际解码出音频。
- *
- * 只解码开头与尾部附近少量采样，避免长会话导出后再次整段解码的耗时；不解码完整文件本身
- * 不足以证明尾部，因此必须真送到 MediaCodec 拿到输出缓冲。
- */
+/** 产物校验：长度与时长符合有效音频，且容器首尾都能实际解码出音频。 */
 internal class AndroidExportProductVerifier : ExportProductVerifier {
     override fun verify(file: File, expectedDurationMs: Long): Long {
         if (!file.isFile || file.length() == 0L) {
             throw RecordingChannelException("EXPORT_FAILED", "导出产物为空")
         }
         val retriever = MediaMetadataRetriever()
-        val durationMs =
-            try {
-                retriever.setDataSource(file.absolutePath)
-                retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
-                    ?: throw RecordingChannelException("EXPORT_FAILED", "无法读取导出产物时长")
-            } catch (error: RecordingChannelException) {
-                throw error
-            } catch (error: Exception) {
-                throw RecordingChannelException("EXPORT_FAILED", "导出产物不可解析：${error.message}", error)
-            } finally {
-                runCatching { retriever.release() }
-            }
+        val durationMs = try {
+            retriever.setDataSource(file.absolutePath)
+            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
+                ?: throw RecordingChannelException("EXPORT_FAILED", "无法读取导出产物时长")
+        } catch (error: RecordingChannelException) {
+            throw error
+        } catch (error: Exception) {
+            throw RecordingChannelException("EXPORT_FAILED", "导出产物不可解析：${error.message}", error)
+        } finally {
+            runCatching { retriever.release() }
+        }
         val toleranceMs = maxOf(DURATION_TOLERANCE_MS, expectedDurationMs / 100)
         if (kotlin.math.abs(durationMs - expectedDurationMs) > toleranceMs) {
             throw RecordingChannelException(
@@ -175,12 +163,11 @@ internal class AndroidExportProductVerifier : ExportProductVerifier {
     private fun requireDecodes(extractor: MediaExtractor, format: MediaFormat, position: String) {
         val mime = format.getString(MediaFormat.KEY_MIME)
             ?: throw RecordingChannelException("EXPORT_FAILED", "导出产物音频轨道缺少 MIME")
-        val codec =
-            try {
-                MediaCodec.createDecoderByType(mime)
-            } catch (error: Exception) {
-                throw RecordingChannelException("EXPORT_FAILED", "导出产物解码器不可用：${error.message}", error)
-            }
+        val codec = try {
+            MediaCodec.createDecoderByType(mime)
+        } catch (error: Exception) {
+            throw RecordingChannelException("EXPORT_FAILED", "导出产物解码器不可用：${error.message}", error)
+        }
         try {
             codec.configure(format, null, null, 0)
             codec.start()

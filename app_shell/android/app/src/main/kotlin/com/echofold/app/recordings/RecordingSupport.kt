@@ -1,5 +1,6 @@
 package com.echofold.app.recordings
 
+import com.echofold.asr.internal.AtomicFiles
 import com.echofold.capture.service.SessionAccess
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -9,13 +10,35 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import java.io.File
 import java.io.FileOutputStream
-import java.nio.file.AtomicMoveNotSupportedException
-import java.nio.file.Files
-import java.nio.file.StandardCopyOption
+import java.util.UUID
 
 /** 录音目录通道的稳定错误：`code` 原样作为 `PlatformException.code` 返回 Flutter。 */
 internal class RecordingChannelException(val code: String, message: String, cause: Throwable? = null) :
     Exception(message, cause)
+
+internal fun isUuid(value: String?): Boolean =
+    try {
+        value != null && UUID.fromString(value).toString().equals(value, true)
+    } catch (_: IllegalArgumentException) {
+        false
+    }
+
+/** 解析持久化 JSON 根对象并校验 schema；异常类型/消息由调用方保留。 */
+internal fun parseJsonRootWithSchema(
+    text: String,
+    schema: String,
+    onInvalidJson: (Exception) -> Nothing,
+    onSchemaMismatch: (String?) -> Nothing,
+): JsonObject {
+    val root = try {
+        Json.parseToJsonElement(text).jsonObject
+    } catch (error: Exception) {
+        onInvalidJson(error)
+    }
+    val actualSchema = (root["schema"] as? JsonPrimitive)?.content
+    if (actualSchema != schema) onSchemaMismatch(actualSchema)
+    return root
+}
 
 /** 录音根目录内的相对路径解析；索引里的路径必须解析回根目录，拒绝越界。 */
 internal object RecordingPaths {
@@ -27,7 +50,6 @@ internal object RecordingPaths {
         return file
     }
 
-    /** 返回绝对值与字节数；文件不存在时返回 null。 */
     fun fileInfo(root: File, relative: String): Pair<String, Long>? {
         val file = resolve(root, relative)
         return if (file.isFile) file.absolutePath to file.length() else null
@@ -50,14 +72,7 @@ internal object AtomicTextFile {
                 stream.flush()
                 stream.fd.sync()
             }
-            try {
-                Files.move(
-                    temp.toPath(), file.toPath(),
-                    StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING,
-                )
-            } catch (_: AtomicMoveNotSupportedException) {
-                Files.move(temp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING)
-            }
+            AtomicFiles.moveAtomically(temp, file, replaceExisting = true)
         } finally {
             if (temp.exists()) temp.delete()
         }
@@ -65,10 +80,8 @@ internal object AtomicTextFile {
 }
 
 /**
- * 直接从持久化 JSON 索引删除条目。
- *
- * 只删除匹配的数组元素，其他键（包括本版本不认识的字段）原样保留，避免因重编码丢字段；
- * `schema` 必须与已知版本一致，损坏或未知索引直接失败而不是当成空索引。
+ * 直接从持久化 JSON 索引删除条目，只删除匹配数组元素，其他键原样保留。
+ * schema 必须与已知版本一致，损坏或未知索引直接失败而不是当成空索引。
  */
 internal object RecordingIndexFiles {
     const val SESSIONS_SCHEMA = "echofold.sessions.v1"
@@ -77,9 +90,12 @@ internal object RecordingIndexFiles {
     fun removeEntries(file: File, schema: String, arrayKey: String, matches: (JsonObject) -> Boolean): Int {
         val text = AtomicTextFile.read(file) ?: return 0
         if (text.isBlank()) return 0
-        val root = Json.parseToJsonElement(text).jsonObject
-        val actualSchema = (root["schema"] as? JsonPrimitive)?.content
-        check(actualSchema == schema) { "录音索引 schema 不支持：$actualSchema" }
+        val root = parseJsonRootWithSchema(
+            text = text,
+            schema = schema,
+            onInvalidJson = { throw it },
+            onSchemaMismatch = { actual -> throw IllegalStateException("录音索引 schema 不支持：$actual") },
+        )
         val array = root[arrayKey]?.jsonArray ?: return 0
         val kept = array.filterNot { element ->
             val entry = element as? JsonObject ?: throw IllegalStateException("录音索引条目必须是对象")
@@ -100,7 +116,6 @@ internal interface SessionAccessGate {
     fun endDelete(sessionId: String)
 }
 
-/** 生产实现：与 `RecordingForegroundService` 共用同一临界区。 */
 internal object CaptureSessionAccess : SessionAccessGate {
     override val activeRecordingSessionId: String? get() = SessionAccess.activeRecordingSessionId()
     override fun beginRead(sessionId: String): AutoCloseable = SessionAccess.beginRead(sessionId)
