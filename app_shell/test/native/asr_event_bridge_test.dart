@@ -62,8 +62,7 @@ Map<String, Object?> _health({int generation = 0, int seq = 3}) =>
 
 void main() {
   test('通道名称与原生侧一致', () {
-    expect(AsrEventBridge.channelName, 'com.echofold.app/asr_events');
-    expect(asrEventChannelName, AsrEventBridge.channelName);
+    expect(asrEventChannelName, 'com.echofold.app/asr_events');
   });
 
   test('过滤重复、旧世代与无法解析的载荷', () async {
