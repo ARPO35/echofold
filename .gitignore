@@ -29,3 +29,8 @@ app_shell/.flutter-plugins-dependencies
 # 本机产物
 *.log
 *.hprof
+
+# 本机自动构建脚本
+/build.sh
+
+AGENTS.md*
