@@ -1,8 +1,4 @@
-/// 可打断的折叠/展开高度动画。
-///
-/// 子组件自然高度变化时，高度用弹簧逼近新目标；目标在动画中途反转时，从当前
-/// 高度与速度接续，而不是从头播放。系统减少动态效果时直接落位。宽度变化、
-/// 字体缩放导致的自然高度变化同样被测量。
+/// 可打断的折叠/展开高度动画：自然高度变化时用弹簧逼近，减少动态或隐藏页直接落位。
 library;
 
 import 'dart:math' as math;
@@ -14,7 +10,6 @@ import 'package:flutter/scheduler.dart';
 
 import '../motion/echo_motion.dart';
 
-/// 用弹簧驱动高度变化的容器。
 class SpringFold extends StatefulWidget {
   const SpringFold({
     super.key,
@@ -26,24 +21,19 @@ class SpringFold extends StatefulWidget {
   final EchoMotion motion;
   final Widget child;
 
-  /// 当前布局高度变化时回调；阅读区用它逐帧补偿锚点，避免折叠动画拖动阅读位置。
+  /// 当前布局高度变化时回调，阅读区据此逐帧补偿锚点。
   final VoidCallback? onHeightChanged;
 
   @override
   State<SpringFold> createState() => _SpringFoldState();
 }
 
-class _SpringFoldState extends State<SpringFold> with SingleTickerProviderStateMixin {
+class _SpringFoldState extends State<SpringFold>
+    with SingleTickerProviderStateMixin {
   late final AnimationController _controller =
       AnimationController.unbounded(vsync: this);
-
-  /// 子组件的自然高度。
   double? _measured;
-
-  /// 当前用于布局的高度；为空表示尚未测量，先按自然高度显示。
   double? _height;
-
-  /// 当前是否允许 ticker 推进；隐藏页（[TickerMode] 关闭）时直接落位。
   bool _tickerEnabled = true;
 
   @override
@@ -59,7 +49,6 @@ class _SpringFoldState extends State<SpringFold> with SingleTickerProviderStateM
     final bool wasEnabled = _tickerEnabled;
     _tickerEnabled = enabled;
     if (!enabled && wasEnabled) {
-      // 页面被隐藏：立即落位到最新自然高度，切回可见时不补播弹簧。
       final double? target = _measured;
       if (target != null) {
         _controller.stop();
@@ -73,12 +62,7 @@ class _SpringFoldState extends State<SpringFold> with SingleTickerProviderStateM
   void didUpdateWidget(SpringFold oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (widget.motion.reduceMotion && _controller.isAnimating) {
-      final double target = _measured ?? _height ?? 0;
-      _controller.stop();
-      _controller.value = target;
-      if (_height != target) {
-        setState(() => _height = target);
-      }
+      _settle(_measured ?? _height ?? 0);
     }
   }
 
@@ -98,10 +82,7 @@ class _SpringFoldState extends State<SpringFold> with SingleTickerProviderStateM
   }
 
   void _handleChildHeight(double measured) {
-    if (!mounted) {
-      return;
-    }
-    if (_measured != null && (_measured! - measured).abs() < 0.01) {
+    if (!mounted || (_measured != null && (_measured! - measured).abs() < 0.01)) {
       return;
     }
     _measured = measured;
@@ -122,7 +103,6 @@ class _SpringFoldState extends State<SpringFold> with SingleTickerProviderStateM
   }
 
   void _animateTo(double target) {
-    // 减少动态效果或离开页面直接落位，不排队弹簧，避免切回可见时补播。
     if (widget.motion.reduceMotion || !_tickerEnabled) {
       _settle(target);
       return;
@@ -137,13 +117,11 @@ class _SpringFoldState extends State<SpringFold> with SingleTickerProviderStateM
   }
 
   @override
-  Widget build(BuildContext context) {
-    return _SpringHeightBox(
-      height: _height,
-      onChildHeight: _handleChildHeight,
-      child: widget.child,
-    );
-  }
+  Widget build(BuildContext context) => _SpringHeightBox(
+        height: _height,
+        onChildHeight: _handleChildHeight,
+        child: widget.child,
+      );
 }
 
 class _SpringHeightBox extends SingleChildRenderObjectWidget {
@@ -161,7 +139,10 @@ class _SpringHeightBox extends SingleChildRenderObjectWidget {
       _RenderSpringHeight(height, onChildHeight: onChildHeight);
 
   @override
-  void updateRenderObject(BuildContext context, covariant _RenderSpringHeight renderObject) {
+  void updateRenderObject(
+    BuildContext context,
+    covariant _RenderSpringHeight renderObject,
+  ) {
     renderObject
       ..height = height
       ..onChildHeight = onChildHeight;
@@ -173,10 +154,9 @@ class _RenderSpringHeight extends RenderProxyBox {
 
   ValueChanged<double> onChildHeight;
   double? _reportedHeight;
-
-  /// 当前布局高度；改变必须重新布局，否则子组件测到的新高度永远用不上。
-  double? get height => _height;
   double? _height;
+
+  double? get height => _height;
 
   set height(double? value) {
     if (_height == value) {
@@ -197,7 +177,8 @@ class _RenderSpringHeight extends RenderProxyBox {
       constraints.copyWith(minHeight: 0, maxHeight: double.infinity),
       parentUsesSize: true,
     );
-    final double width = constraints.hasBoundedWidth ? constraints.maxWidth : child.size.width;
+    final double width =
+        constraints.hasBoundedWidth ? constraints.maxWidth : child.size.width;
     size = constraints.constrain(Size(width, height ?? child.size.height));
     final double measured = child.size.height;
     if (_reportedHeight == null || (_reportedHeight! - measured).abs() >= 0.01) {
@@ -220,7 +201,8 @@ class _RenderSpringHeight extends RenderProxyBox {
         needsCompositing,
         offset,
         Offset.zero & size,
-        (PaintingContext inner, Offset innerOffset) => inner.paintChild(child, innerOffset),
+        (PaintingContext inner, Offset innerOffset) =>
+            inner.paintChild(child, innerOffset),
       );
     } else {
       context.paintChild(child, offset);
@@ -236,19 +218,8 @@ class _RenderSpringHeight extends RenderProxyBox {
     final Size childSize = child.getDryLayout(
       constraints.copyWith(minHeight: 0, maxHeight: double.infinity),
     );
-    final double width = constraints.hasBoundedWidth ? constraints.maxWidth : childSize.width;
+    final double width =
+        constraints.hasBoundedWidth ? constraints.maxWidth : childSize.width;
     return constraints.constrain(Size(width, height ?? childSize.height));
   }
-
-  @override
-  double computeMinIntrinsicWidth(double height) => child?.getMinIntrinsicWidth(height) ?? 0;
-
-  @override
-  double computeMaxIntrinsicWidth(double height) => child?.getMaxIntrinsicWidth(height) ?? 0;
-
-  @override
-  double computeMinIntrinsicHeight(double width) => child?.getMinIntrinsicHeight(width) ?? 0;
-
-  @override
-  double computeMaxIntrinsicHeight(double width) => child?.getMaxIntrinsicHeight(width) ?? 0;
 }

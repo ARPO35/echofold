@@ -19,8 +19,6 @@ SegmentView textSegment({
   SemanticLayer layer = SemanticLayer.l0,
   bool folded = false,
   bool manualExpanded = false,
-  List<String> speakerIds = const <String>['speaker-1'],
-  List<String> speakerLabels = const <String>['讲者甲'],
   String? l1Text,
   String? l2Text,
   bool rerecognizing = false,
@@ -45,8 +43,6 @@ SegmentView textSegment({
     visibleLayer: layer,
     isFolded: folded,
     manualExpanded: manualExpanded,
-    speakerIds: speakerIds,
-    speakerLabels: speakerLabels,
     rerecognizing: rerecognizing,
     processingFailed: processingFailed,
     rerecognitionFailure: rerecognitionFailure,
@@ -77,7 +73,6 @@ SegmentView gapSegment({
     visibleLayer: SemanticLayer.l0,
     isFolded: false,
     manualExpanded: false,
-    speakerLabels: const <String>[],
   );
 }
 
@@ -123,55 +118,6 @@ class FakeReaderController extends TranscriptReaderController {
   Future<void> setFreeReading(bool free) async {
     freeReadingChanges++;
     publish(mode: free ? ReadingMode.freeReading : ReadingMode.followBottom);
-  }
-}
-
-/// 说话人入口的本地动作替身。
-class FakeLocalController extends FakeReaderController
-    implements LocalTranscriptActions {
-  final Map<String, String> names = <String, String>{'speaker-1': 'speaker-1'};
-  final List<(String, String)> renames = <(String, String)>[];
-  final List<(String, String?)> assignments = <(String, String?)>[];
-  final List<String> rerecognized = <String>[];
-  List<SegmentView> segments = <SegmentView>[];
-
-  @override
-  Map<String, String> get speakers => Map<String, String>.unmodifiable(names);
-
-  @override
-  Future<void> renameSpeaker(String speakerId, String name) async {
-    renames.add((speakerId, name));
-    names[speakerId] = name;
-    segments = <SegmentView>[
-      for (final SegmentView segment in segments)
-        SegmentView(
-          segment: segment.segment,
-          l0Text: segment.l0Text,
-          l1Text: segment.l1Text,
-          l2Text: segment.l2Text,
-          visibleText: segment.visibleText,
-          visibleLayer: segment.visibleLayer,
-          isFolded: segment.isFolded,
-          manualExpanded: segment.manualExpanded,
-          speakerIds: segment.speakerIds,
-          speakerLabels: <String>[
-            for (final String id in segment.speakerIds)
-              if (segment.speakerIds.length == 1) name else id,
-          ],
-          speakerManual: segment.speakerManual,
-        ),
-    ];
-    publish(segments: segments);
-  }
-
-  @override
-  Future<void> assignSpeaker(String segmentId, String? speakerId) async {
-    assignments.add((segmentId, speakerId));
-  }
-
-  @override
-  Future<void> rerecognizeSegment(String segmentId) async {
-    rerecognized.add(segmentId);
   }
 }
 
@@ -280,7 +226,6 @@ class FakeLayer {
     this.l3,
     this.layer = SemanticLayer.l1,
     this.manualExpanded = false,
-    this.speakerIds = const <String>['speaker-1'],
   });
 
   final String l1;
@@ -288,7 +233,6 @@ class FakeLayer {
   final String? l3;
   SemanticLayer layer;
   bool manualExpanded;
-  final List<String> speakerIds;
 
   SemanticLayer deepest() {
     if (l3 != null) {
@@ -326,7 +270,6 @@ class FakeLayer {
     layer: layer,
     folded: layer != deepest(),
     manualExpanded: manualExpanded,
-    speakerIds: speakerIds,
     l1Text: l1,
     l2Text: l2,
   );

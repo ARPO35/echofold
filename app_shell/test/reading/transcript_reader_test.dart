@@ -816,6 +816,47 @@ void main() {
     expect(_painter(tester, 'a').playbackId, isNull);
   });
 
+  testWidgets('区间索引按采音时间命中播放段（含乱序输入）', (tester) async {
+    final controller = FakeReaderController();
+    addTearDown(controller.dispose);
+    // 故意乱序：索引必须按 capturedStartMs 排序后二分，仍按区间命中。
+    controller.publish(
+      sessionId: 's',
+      segments: <SegmentView>[
+        textSegment(id: 'late', text: 'CCCC', startMs: 2000, endMs: 3000),
+        textSegment(id: 'early', text: 'AAAA', startMs: 0, endMs: 1000),
+        textSegment(id: 'middle', text: 'BBBB', startMs: 1000, endMs: 2000),
+      ],
+    );
+    int? position = 500;
+    Widget buildReader() => _app(
+      controller,
+      reduceMotion: true,
+      playbackPositionMs: position,
+    );
+
+    Future<String?> hitAt(int? ms) async {
+      position = ms;
+      await tester.pumpWidget(buildReader());
+      // 只读第一个流（始终在视口内）的 painter：它持有全局播放命中段 ID。
+      final CustomPaint paint = tester.widget<CustomPaint>(
+        find.byKey(const ValueKey<String>('reading-flow-bg-late')),
+      );
+      return (paint.painter! as SegmentBackgroundPainter).playbackId;
+    }
+
+    await tester.pumpWidget(buildReader());
+    await tester.pumpAndSettle();
+    expect(await hitAt(0), 'early');
+    expect(await hitAt(999), 'early');
+    expect(await hitAt(1000), 'middle');
+    expect(await hitAt(1999), 'middle');
+    expect(await hitAt(2000), 'late');
+    expect(await hitAt(2999), 'late');
+    expect(await hitAt(3000), isNull);
+    expect(await hitAt(null), isNull);
+  });
+
   test('命中段 ID 不变时绘制器不重绘，且播放色与选中色可区别', () {
     final GlobalKey key = GlobalKey();
     final TranscriptFlow flow = groupTranscriptFlows(<SegmentView>[

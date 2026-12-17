@@ -1,6 +1,4 @@
-/// 编辑 L1 校订的对话框。
-///
-/// 只返回用户意图，保存/删除由调用方转交控制器；不直接修改展示状态。
+/// 编辑 L1 校订的对话框；只返回用户意图，保存/删除交给调用方。
 library;
 
 import 'package:flutter/material.dart';
@@ -8,7 +6,6 @@ import 'package:flutter/material.dart';
 import '../../app/app_contract.dart' as contract;
 import '../motion/echo_motion.dart';
 
-/// 编辑对话框结果。
 final class SegmentEditResult {
   const SegmentEditResult.save(this.text) : deleteUserVersion = false;
 
@@ -20,7 +17,6 @@ final class SegmentEditResult {
   final bool deleteUserVersion;
 }
 
-/// 打开编辑对话框。
 Future<SegmentEditResult?> showSegmentEditDialog(
   BuildContext context, {
   required contract.SegmentView segment,
@@ -41,8 +37,9 @@ class _SegmentEditDialog extends StatefulWidget {
 }
 
 class _SegmentEditDialogState extends State<_SegmentEditDialog> {
-  late final TextEditingController _text =
-      TextEditingController(text: widget.segment.l1Text ?? widget.segment.visibleText);
+  late final TextEditingController _text = TextEditingController(
+    text: widget.segment.l1Text ?? widget.segment.visibleText,
+  );
   String? _error;
 
   @override

@@ -1,16 +1,8 @@
 /// 实时阅读流：连续排版、段内背景与段级交互。
 ///
-/// - 同一流内相邻正文段以单个空格分隔拼接；可见层级、折叠状态、未恢复 GAP
-///   与原文显式断行处开新流。GAP 单独居中一行。
-/// - 段背景按真实行盒连成一条连续轮廓（只在外侧四角留小圆角），不同段之间留间隔；
-///   失败段改用主题相关的黄/红背景与语义提示，不再插入感叹号符号。
-/// - 手指按下/滑动与鼠标悬停即时显示背景；单击选中并弹出底部悬浮胶囊
-///   （复制/编辑/播放/更多/取消选择），更多才打开原下方抽屉且不重复常用动作。
-/// - 长按进入多选并支持拖选；拖动始终把区间设为 anchor 初始状态的相反值，
-///   缩回时按手势开始快照还原离开区间的项。
-/// - 播放位置按可见段的 `capturedStartMs <= position < capturedEndMs` 整段高亮；
-///   生产链路没有可信字级时间，因此不在文本上按字符倒算位置，也不显示竖线。
-/// - 空内容始终跟随底部，不出现“回到最新”。
+/// - 同流相邻正文段以单个空格拼接；层级、折叠、GAP 与显式断行处开新流。
+/// - 段背景按真实行盒连成连续轮廓；播放位置按段区间整段高亮。
+/// - 单击选中并弹出底部胶囊；长按进入多选拖选；GAP 单独居中一行。
 library;
 
 import 'dart:async';
@@ -31,7 +23,6 @@ import 'segment_actions.dart';
 import 'segment_labels.dart';
 import 'transcript_flow.dart';
 
-/// 阅读区。
 class TranscriptReader extends StatefulWidget {
   const TranscriptReader({
     super.key,
@@ -49,12 +40,9 @@ class TranscriptReader extends StatefulWidget {
 
   /// 当前播放位置（原录音绝对毫秒）；非 null 时整段高亮命中的可见段。
   final int? playbackPositionMs;
-
-  /// 胶囊“播放”动作；为空时回退到 [contract.EchoAppController.playSegment]。
   final ValueChanged<contract.SegmentView>? onPlaySegment;
 
-  /// 选段（常用）胶囊真实可见性变化；父级据此让底部播放倍速胶囊上移或落回
-  /// 同一底线。仅在可见性实际改变后于帧末回调，绝不在构建期同步通知。
+  /// 选段胶囊真实可见性变化；仅在可见性实际改变后于帧末回调。
   final ValueChanged<bool>? onCapsuleVisibilityChanged;
 
   @override
@@ -68,48 +56,32 @@ class _TranscriptReaderState extends State<TranscriptReader> {
   final Map<String, GlobalKey> _flowBodyKeys = <String, GlobalKey>{};
   final Map<String, GlobalKey> _gapKeys = <String, GlobalKey>{};
 
-  /// 每个正文流顶部的固定间距；拆分/合并高度预算必须与它一致。
   static const double _flowTopSpacing = 6;
-
   List<TranscriptFlow> _flows = const <TranscriptFlow>[];
   Map<String, TranscriptFlow> _flowOfSegment = const <String, TranscriptFlow>{};
 
-  /// 流 ID → 本次更新前仍留在该流中的旧文字前缀，用于内容变化时交叉过渡。
+  /// 按 capturedStartMs 升序的播放命中区间；仅在 flows 变化时重建。
+  /// 每项：(startMs, endMs, segmentId)，用二分定位播放位置。
+  List<({int startMs, int endMs, String id})> _playbackIntervals =
+      const <({int startMs, int endMs, String id})>[];
   Map<String, String> _outgoingText = const <String, String>{};
-
-  /// 流 ID → 本次分组变化首帧的旧布局高度预算（见
-  /// [ReadingFlowMotion.previousHeight]）；纯矫正时为空。
   Map<String, double> _previousHeights = const <String, double>{};
   contract.TranscriptUiState _last = const contract.TranscriptUiState.empty();
   EchoMotion _motion = EchoMotion.standard;
   bool _userScrolling = false;
   bool _disposed = false;
-
-  /// 折叠/文字变化后的补偿锚点；在布局高度逐帧变化时持续使用。
-  _ReaderAnchor? _pendingAnchor;
   bool _anchorRestoreScheduled = false;
-
-  // ---- 段选中/多选 ----
+  _ReaderAnchor? _pendingAnchor;
   Set<String> _selectedIds = <String>{};
   String? _primaryId;
   bool _multiSelect = false;
   bool _capsuleSuspended = false;
-  String? _dragAnchorId;
-  Set<String> _dragSnapshot = <String>{};
-  bool _dragTargetSelected = true;
-
-  /// 最后一次向父级报告过的常用胶囊可见性；默认无选中。
+  ({String anchor, Set<String> snapshot, bool target})? _drag;
   bool _capsuleVisible = false;
   bool _capsuleReportScheduled = false;
-
-  // ---- 即时背景 ----
-  /// 唯一处于接触中的指针；多指同时按下时只跟踪最先接触的那一个。
   int? _activePointerId;
   String? _pressedId;
   String? _hoverId;
-
-  // ---- 播放高亮 ----
-  /// 当前播放位置命中的可见段 ID；仅在该 ID 变化时才触发重建或重绘。
   String? _playbackId;
   bool _followFixScheduled = false;
 
@@ -122,7 +94,6 @@ class _TranscriptReaderState extends State<TranscriptReader> {
 
   bool get _followBottom => _last.mode == contract.ReadingMode.followBottom;
 
-  /// 是否有可阅读内容；空内容不进入自由阅读，也不显示“回到最新”。
   bool get _hasContent =>
       _last.segments.isNotEmpty || (_last.livePartialText?.isNotEmpty ?? false);
 
@@ -152,15 +123,15 @@ class _TranscriptReaderState extends State<TranscriptReader> {
       _handleControllerChanged();
     }
     if (oldWidget.playbackPositionMs != widget.playbackPositionMs) {
-      if (widget.playbackPositionMs == null) {
-        _capsuleSuspended = false;
+      if (widget.playbackPositionMs == null) _capsuleSuspended = false;
+      final String? next = _computePlaybackId();
+      if (next != _playbackId) {
+        // 仅命中段真正变化时才重建；同一段内位置推进不触碰整棵列表。
+        _playbackId = next;
+        if (mounted) setState(() {});
       }
-      // 位置变化只在命中段 ID 改变时才需要重绘；同段内移动不触发额外刷新。
-      _playbackId = _computePlaybackId();
     }
     if (oldWidget.active && !widget.active) {
-      // 离开活动页后不再保留任何即时反馈；接触中的指针也不再跟踪，
-      // 避免隐藏页继续响应残留的移动或抬起。
       _activePointerId = null;
       _pressedId = null;
       _hoverId = null;
@@ -181,26 +152,22 @@ class _TranscriptReaderState extends State<TranscriptReader> {
     _gapKeys.clear();
     _flows = const <TranscriptFlow>[];
     _flowOfSegment = const <String, TranscriptFlow>{};
+    _playbackIntervals = const <({int startMs, int endMs, String id})>[];
     _outgoingText = const <String, String>{};
     _previousHeights = const <String, double>{};
   }
 
   void _handleControllerChanged() {
-    if (_disposed) {
-      return;
-    }
+    if (_disposed) return;
     final contract.TranscriptUiState next = _controller.transcript;
     final bool sessionChanged = next.sessionId != _last.sessionId;
     final bool segmentsChanged = !_sameSegments(_last.segments, next.segments);
-    // 旧流分组必须在重置前留存，用于计算保留下来的旧文字过渡前缀。
     final List<TranscriptFlow> previousFlows = _flows;
-    final bool contentChanged =
-        sessionChanged ||
+    final bool contentChanged = sessionChanged ||
         segmentsChanged ||
         next.livePartialText != _last.livePartialText;
-    final _ReaderAnchor? anchor = segmentsChanged && !sessionChanged
-        ? _captureAnchor()
-        : null;
+    final _ReaderAnchor? anchor =
+        segmentsChanged && !sessionChanged ? _captureAnchor() : null;
     if (sessionChanged) {
       _resetSession();
       _resetSelection();
@@ -211,7 +178,6 @@ class _TranscriptReaderState extends State<TranscriptReader> {
     }
     _last = next;
     if (contentChanged) {
-      // 文字或会话变化后旧盒体位置不再可信；空白/内容改变都必须清掉悬停残影。
       _hoverId = null;
       if (_pressedId != null && _viewById(_pressedId!) == null) {
         _pressedId = null;
@@ -220,66 +186,44 @@ class _TranscriptReaderState extends State<TranscriptReader> {
     if (sessionChanged || segmentsChanged) {
       _setFlows(
         next.segments,
-        previousFlows: segmentsChanged && !sessionChanged
-            ? previousFlows
-            : null,
+        previousFlows:
+            segmentsChanged && !sessionChanged ? previousFlows : null,
       );
     }
     final bool empty =
         next.segments.isEmpty && !(next.livePartialText?.isNotEmpty ?? false);
     if (empty) {
-      if (_selectedIds.isNotEmpty || _multiSelect) {
-        _resetSelection();
-      }
+      if (_selectedIds.isNotEmpty || _multiSelect) _resetSelection();
       _ensureFollowWhenEmpty();
     }
     _playbackId = _computePlaybackId();
-    if (!mounted) {
-      return;
-    }
+    if (!mounted) return;
     setState(() {});
     if (_previousHeights.isNotEmpty) {
-      // 预算只服务分组变化后的首帧；离屏未挂载的流滚入时不应补播旧预算。
       WidgetsBinding.instance.addPostFrameCallback((Duration _) {
-        if (mounted) {
-          _previousHeights = const <String, double>{};
-        }
+        if (mounted) _previousHeights = const <String, double>{};
       });
     }
-    if (!contentChanged) {
-      return;
-    }
+    if (!contentChanged) return;
     WidgetsBinding.instance.addPostFrameCallback((Duration _) {
-      if (!mounted) {
-        return;
-      }
+      if (!mounted) return;
       if (_followBottom) {
         _scrollToBottom();
-        return;
-      }
-      if (anchor != null) {
+      } else if (anchor != null) {
         _restoreAnchor(anchor);
       }
     });
   }
 
-  /// 内容由有变空时强制回到底部跟随；延后一帧避免重入通知。
   void _ensureFollowWhenEmpty() {
-    if (!_last.isFreeReading || _followFixScheduled) {
-      return;
-    }
+    if (!_last.isFreeReading || _followFixScheduled) return;
     _followFixScheduled = true;
     WidgetsBinding.instance.addPostFrameCallback((Duration _) {
       _followFixScheduled = false;
-      if (!mounted || !_last.isFreeReading) {
-        return;
-      }
-      final bool empty =
-          _last.segments.isEmpty &&
+      if (!mounted || !_last.isFreeReading) return;
+      final bool empty = _last.segments.isEmpty &&
           !(_last.livePartialText?.isNotEmpty ?? false);
-      if (empty) {
-        unawaited(_controller.setFreeReading(false));
-      }
+      if (empty) unawaited(_controller.setFreeReading(false));
     });
   }
 
@@ -292,14 +236,10 @@ class _TranscriptReaderState extends State<TranscriptReader> {
     if (primary != null && !next.contains(primary)) {
       primary = next.isEmpty ? null : next.last;
     }
-    if (setEquals(next, _selectedIds) && primary == _primaryId) {
-      return;
-    }
+    if (setEquals(next, _selectedIds) && primary == _primaryId) return;
     _selectedIds = next;
     _primaryId = primary;
-    if (_selectedIds.isEmpty) {
-      _multiSelect = false;
-    }
+    if (_selectedIds.isEmpty) _multiSelect = false;
   }
 
   void _resetSelection() {
@@ -307,8 +247,7 @@ class _TranscriptReaderState extends State<TranscriptReader> {
     _primaryId = null;
     _multiSelect = false;
     _capsuleSuspended = false;
-    _dragAnchorId = null;
-    _dragSnapshot = <String>{};
+    _drag = null;
     _pressedId = null;
     _hoverId = null;
   }
@@ -317,26 +256,20 @@ class _TranscriptReaderState extends State<TranscriptReader> {
     List<contract.SegmentView> previous,
     List<contract.SegmentView> next,
   ) {
-    if (identical(previous, next)) {
-      return true;
-    }
-    if (previous.length != next.length) {
-      return false;
-    }
-    for (int index = 0; index < previous.length; index++) {
-      final contract.SegmentView before = previous[index];
-      final contract.SegmentView after = next[index];
-      if (before.segment.id != after.segment.id ||
-          before.visibleText != after.visibleText ||
-          before.visibleLayer != after.visibleLayer ||
-          before.isFolded != after.isFolded ||
-          before.manualExpanded != after.manualExpanded ||
-          before.processingFailed != after.processingFailed ||
-          before.rerecognizing != after.rerecognizing ||
-          before.rerecognitionFailure?.code !=
-              after.rerecognitionFailure?.code ||
-          before.rerecognitionFailure?.message !=
-              after.rerecognitionFailure?.message) {
+    if (identical(previous, next)) return true;
+    if (previous.length != next.length) return false;
+    for (int i = 0; i < previous.length; i++) {
+      final contract.SegmentView a = previous[i], b = next[i];
+      if (a.segment.id != b.segment.id ||
+          a.visibleText != b.visibleText ||
+          a.visibleLayer != b.visibleLayer ||
+          a.isFolded != b.isFolded ||
+          a.manualExpanded != b.manualExpanded ||
+          a.processingFailed != b.processingFailed ||
+          a.rerecognizing != b.rerecognizing ||
+          a.rerecognitionFailure?.code != b.rerecognitionFailure?.code ||
+          a.rerecognitionFailure?.message !=
+              b.rerecognitionFailure?.message) {
         return false;
       }
     }
@@ -356,54 +289,69 @@ class _TranscriptReaderState extends State<TranscriptReader> {
     }
     _flows = flows;
     _flowOfSegment = bySegment;
+    _playbackIntervals = _buildPlaybackIntervals(flows);
     _outgoingText = _computeOutgoingText(flows, previousFlows);
-    _previousHeights = _computePreviousHeights(flows, previousFlows);
     final Set<String> alive = <String>{
       for (final TranscriptFlow flow in flows) flow.id,
     };
-    _flowKeys.removeWhere((String key, _) => !alive.contains(key));
-    _flowBodyKeys.removeWhere((String key, _) => !alive.contains(key));
-    _gapKeys.removeWhere((String key, _) => !alive.contains(key));
+    for (final Map<String, GlobalKey> map in <Map<String, GlobalKey>>[
+      _flowKeys,
+      _flowBodyKeys,
+      _gapKeys,
+    ]) {
+      map.removeWhere((String key, _) => !alive.contains(key));
+    }
   }
 
-  /// 为仍保留首段 ID 的流计算旧文字过渡前缀；新流或旧流已无共享前缀时跳过。
+  /// 构建按 capturedStartMs 升序的区间索引；GAP 段同样可命中（与旧遍历一致）。
+  static List<({int startMs, int endMs, String id})> _buildPlaybackIntervals(
+    List<TranscriptFlow> flows,
+  ) {
+    final List<({int startMs, int endMs, String id})> intervals =
+        <({int startMs, int endMs, String id})>[];
+    for (final TranscriptFlow flow in flows) {
+      for (final contract.SegmentView segment in flow.segments) {
+        intervals.add((
+          startMs: segment.segment.capturedStartMs,
+          endMs: segment.segment.capturedEndMs,
+          id: segment.segment.id,
+        ));
+      }
+    }
+    intervals.sort((a, b) => a.startMs.compareTo(b.startMs));
+    return intervals;
+  }
+
   Map<String, String> _computeOutgoingText(
     List<TranscriptFlow> flows,
     List<TranscriptFlow>? previousFlows,
   ) {
-    if (previousFlows == null) {
-      return const <String, String>{};
-    }
-    final Map<String, TranscriptFlow> previousById =
-        <String, TranscriptFlow>{
-          for (final TranscriptFlow flow in previousFlows) flow.id: flow,
-        };
+    if (previousFlows == null) return const <String, String>{};
+    final Map<String, TranscriptFlow> previousById = <String, TranscriptFlow>{
+      for (final TranscriptFlow flow in previousFlows) flow.id: flow,
+    };
     final Map<String, String> outgoing = <String, String>{};
     for (final TranscriptFlow flow in flows) {
       final TranscriptFlow? previous = previousById[flow.id];
-      if (previous == null) {
-        continue;
-      }
+      if (previous == null) continue;
       final Set<String> retained = <String>{
         for (final contract.SegmentView segment in flow.segments)
           segment.segment.id,
       };
       final String? prefix = previous.textForRetainedPrefix(retained);
-      if (prefix != null && prefix != flow.text) {
-        outgoing[flow.id] = prefix;
-      }
+      if (prefix != null && prefix != flow.text) outgoing[flow.id] = prefix;
     }
     return outgoing;
   }
 
-  /// 分组集合变化（拆分/合并）后，旧布局给每个受影响新流留下的高度预算。
+  /// 分组集合变化后，旧布局给每个受影响新流留下的高度预算。
   ///
-  /// 用旧流实际已布局的高度与旧段在旧流中的 offsets/旧文字长度分配，不读取
-  /// 矫正后的新字符数；同时补偿固定流间距：拆分多出的间距从正文预算中扣除，
-  /// 合并省下的间距补回保留流，使过渡首帧总高≈旧总高，邻段不瞬移。
+  /// 按旧流实际布局高度与旧段在新流中的字符跨度分配，并补偿流间距，使过渡
+  /// 首帧总高接近旧总高。纯矫正的流保持连续弹簧，不接管高度。
   Map<String, double> _computePreviousHeights(
     List<TranscriptFlow> flows,
     List<TranscriptFlow>? previousFlows,
+    Map<String, TranscriptFlow> newFlowOfSegment,
   ) {
     if (previousFlows == null || previousFlows.isEmpty) {
       return const <String, double>{};
@@ -411,148 +359,103 @@ class _TranscriptReaderState extends State<TranscriptReader> {
     final Map<String, TranscriptFlow> previousById = <String, TranscriptFlow>{
       for (final TranscriptFlow flow in previousFlows) flow.id: flow,
     };
-    final Map<String, TranscriptFlow> newFlowOfSegment =
-        <String, TranscriptFlow>{
-          for (final TranscriptFlow flow in flows)
-            for (final contract.SegmentView segment in flow.segments)
-              segment.segment.id: flow,
-        };
-    final Map<String, double> partial = <String, double>{};
-    final Map<String, int> contributors = <String, int>{};
+    final Map<String, ({double height, int contributors})> allocated =
+        <String, ({double height, int contributors})>{};
     const double spacing = _flowTopSpacing;
     for (final TranscriptFlow oldFlow in previousFlows) {
-      if (oldFlow.isGapMarker) {
-        continue;
-      }
-      // 旧段 → 新流：按旧 offsets/旧长度取该新流在旧流中占用的字符跨度。
+      if (oldFlow.isGapMarker) continue;
       final Map<String, List<int>> spans = <String, List<int>>{};
       for (final contract.SegmentView segment in oldFlow.segments) {
         final String id = segment.segment.id;
         final TranscriptFlow? next = newFlowOfSegment[id];
-        if (next == null || next.isGapMarker) {
-          continue;
-        }
+        if (next == null || next.isGapMarker) continue;
         final int start = oldFlow.starts[id] ?? 0;
         final int end = start + segment.visibleText.length;
         final List<int>? span = spans[next.id];
         if (span == null) {
           spans[next.id] = <int>[start, end];
         } else {
-          if (start < span[0]) {
-            span[0] = start;
-          }
-          if (end > span[1]) {
-            span[1] = end;
-          }
+          if (start < span[0]) span[0] = start;
+          if (end > span[1]) span[1] = end;
         }
       }
-      if (spans.isEmpty) {
-        continue;
-      }
+      if (spans.isEmpty) continue;
       int covered = 0;
       for (final List<int> span in spans.values) {
         covered += span[1] - span[0];
       }
-      if (covered <= 0) {
-        continue;
-      }
+      if (covered <= 0) continue;
       final double textHeight = _flowBodyHeight(oldFlow.id) ?? 0;
-      // 拆分多出 (n-1) 个流间距，从这段正文可分配高度中扣除；合并时补回。
-      final double available = math.max(
-        0.0,
-        textHeight - spacing * (spans.length - 1),
-      );
+      final double available =
+          math.max(0.0, textHeight - spacing * (spans.length - 1));
       for (final MapEntry<String, List<int>> entry in spans.entries) {
         final int length = entry.value[1] - entry.value[0];
-        partial[entry.key] =
-            (partial[entry.key] ?? 0) + available * length / covered;
-        contributors[entry.key] = (contributors[entry.key] ?? 0) + 1;
+        final ({double height, int contributors})? previous = allocated[entry.key];
+        allocated[entry.key] = (
+          height: (previous?.height ?? 0) + available * length / covered,
+          contributors: (previous?.contributors ?? 0) + 1,
+        );
       }
     }
     final Map<String, double> budgets = <String, double>{};
     for (final TranscriptFlow flow in flows) {
-      final double? base = partial[flow.id];
-      if (base == null || flow.isGapMarker) {
+      final ({double height, int contributors})? base = allocated[flow.id];
+      if (base == null ||
+          flow.isGapMarker ||
+          !_flowGroupingChanged(flow, previousById[flow.id])) {
         continue;
       }
-      // 段落集合没变的流（纯矫正）沿用连续弹簧，不接管高度。
-      if (!_flowGroupingChanged(flow, previousById[flow.id])) {
-        continue;
-      }
-      // 合并时接收流继承被吸收旧流的间距（少掉的每个流补回一份）。
       budgets[flow.id] = math.max(
         0.0,
-        base + spacing * ((contributors[flow.id] ?? 1) - 1),
+        base.height + spacing * (base.contributors - 1),
       );
     }
     return budgets;
   }
 
-  /// 该流的段集合相对旧流是否因拆分/合并而变化。
   bool _flowGroupingChanged(TranscriptFlow flow, TranscriptFlow? previous) {
-    if (previous == null || previous.isGapMarker != flow.isGapMarker) {
+    if (previous == null ||
+        previous.isGapMarker != flow.isGapMarker ||
+        previous.segments.length != flow.segments.length) {
       return true;
     }
-    if (previous.segments.length != flow.segments.length) {
-      return true;
-    }
-    for (int index = 0; index < flow.segments.length; index++) {
-      if (previous.segments[index].segment.id !=
-          flow.segments[index].segment.id) {
+    for (int i = 0; i < flow.segments.length; i++) {
+      if (previous.segments[i].segment.id != flow.segments[i].segment.id) {
         return true;
       }
     }
     return false;
   }
 
-  RenderBox? _viewportBox() {
-    final RenderObject? object = _viewportKey.currentContext
-        ?.findRenderObject();
-    return object is RenderBox && object.attached ? object : null;
+  RenderBox? _boxOf(GlobalKey? key, {bool sized = false}) {
+    final RenderObject? object = key?.currentContext?.findRenderObject();
+    if (object is! RenderBox || !object.attached) return null;
+    return sized && !object.hasSize ? null : object;
   }
 
-  RenderParagraph? _paragraphOf(String flowId) {
-    final RenderObject? object = _flowKeys[flowId]?.currentContext
-        ?.findRenderObject();
-    return object is RenderParagraph ? object : null;
+  RenderBox? _viewportBox() => _boxOf(_viewportKey);
+  RenderBox? _gapBox(String id) => _boxOf(_gapKeys[id]);
+
+  RenderParagraph? _paragraphOf(String id) {
+    final RenderBox? box = _boxOf(_flowKeys[id]);
+    return box is RenderParagraph ? box : null;
   }
 
-  GlobalKey _flowKey(String id) =>
-      _flowKeys.putIfAbsent(id, () => GlobalKey(debugLabel: 'flow-$id'));
+  GlobalKey _key(Map<String, GlobalKey> map, String label, String id) =>
+      map.putIfAbsent(id, () => GlobalKey(debugLabel: '$label-$id'));
 
-  GlobalKey _flowBodyKey(String id) => _flowBodyKeys.putIfAbsent(
-    id,
-    () => GlobalKey(debugLabel: 'flow-body-$id'),
-  );
+  double? _flowBodyHeight(String id) =>
+      _boxOf(_flowBodyKeys[id], sized: true)?.size.height;
 
-  /// 旧流当前已布局的正文高度（不含顶部固定间距）。
-  double? _flowBodyHeight(String flowId) {
-    final RenderObject? object = _flowBodyKeys[flowId]
-        ?.currentContext
-        ?.findRenderObject();
-    if (object is RenderBox && object.attached && object.hasSize) {
-      return object.size.height;
-    }
-    return null;
-  }
-
-  GlobalKey _gapKey(String id) =>
-      _gapKeys.putIfAbsent(id, () => GlobalKey(debugLabel: 'gap-$id'));
-
-  void _scrollToBottom() {
-    if (!_scroll.hasClients) {
-      return;
-    }
+  void _scrollToBottom({bool jumpWhenNear = false}) {
+    if (!_scroll.hasClients) return;
     final ScrollPosition position = _scroll.position;
-    if (!position.hasContentDimensions) {
-      return;
-    }
+    if (!position.hasContentDimensions) return;
     final double target = position.maxScrollExtent;
-    if ((position.pixels - target).abs() < 0.5) {
-      return;
-    }
+    final bool near = (position.pixels - target).abs() < 0.5;
+    if (near && !jumpWhenNear) return;
     final EchoMotion motion = _motion;
-    if (motion.reduceMotion) {
+    if (near || motion.reduceMotion) {
       position.jumpTo(target);
       return;
     }
@@ -567,107 +470,75 @@ class _TranscriptReaderState extends State<TranscriptReader> {
 
   _ReaderAnchor? _captureAnchor() {
     final RenderBox? viewport = _viewportBox();
-    if (viewport == null || _flows.isEmpty) {
-      return null;
-    }
+    if (viewport == null || _flows.isEmpty) return null;
     final double viewportTop = viewport.localToGlobal(Offset.zero).dy;
     for (final TranscriptFlow flow in _flows) {
       if (flow.isGapMarker) {
-        final RenderObject? object = _gapKeys[flow.id]?.currentContext
-            ?.findRenderObject();
-        if (object is! RenderBox || !object.attached) {
-          continue;
-        }
-        final double top = object.localToGlobal(Offset.zero).dy;
-        if (top + object.size.height > viewportTop + 0.5) {
+        final RenderBox? box = _gapBox(flow.id);
+        if (box == null) continue;
+        final double top = box.localToGlobal(Offset.zero).dy;
+        if (top + box.size.height > viewportTop + 0.5) {
           return _ReaderAnchor(flow.first.segment.id, viewportTop - top);
         }
         continue;
       }
       final RenderParagraph? paragraph = _paragraphOf(flow.id);
-      if (paragraph == null || !paragraph.attached) {
-        continue;
-      }
+      if (paragraph == null) continue;
       final double paragraphTop = paragraph.localToGlobal(Offset.zero).dy;
-      if (paragraphTop + paragraph.size.height <= viewportTop + 0.5) {
-        continue;
-      }
+      if (paragraphTop + paragraph.size.height <= viewportTop + 0.5) continue;
+      double topOf(contract.SegmentView segment) =>
+          paragraphTop +
+          paragraph
+              .getOffsetForCaret(
+                TextPosition(offset: flow.starts[segment.segment.id]!),
+                Rect.zero,
+              )
+              .dy;
       for (final contract.SegmentView segment in flow.segments) {
-        final double top =
-            paragraphTop +
-            paragraph
-                .getOffsetForCaret(
-                  TextPosition(offset: flow.starts[segment.segment.id]!),
-                  Rect.zero,
-                )
-                .dy;
+        final double top = topOf(segment);
         if (top > viewportTop + 0.5) {
           return _ReaderAnchor(segment.segment.id, viewportTop - top);
         }
       }
       final contract.SegmentView last = flow.segments.last;
-      final double lastTop =
-          paragraphTop +
-          paragraph
-              .getOffsetForCaret(
-                TextPosition(offset: flow.starts[last.segment.id]!),
-                Rect.zero,
-              )
-              .dy;
-      return _ReaderAnchor(last.segment.id, viewportTop - lastTop);
+      return _ReaderAnchor(last.segment.id, viewportTop - topOf(last));
     }
     return null;
   }
 
   void _restoreAnchor(_ReaderAnchor anchor) {
     final RenderBox? viewport = _viewportBox();
-    if (!_scroll.hasClients || viewport == null) {
-      return;
-    }
+    if (!_scroll.hasClients || viewport == null) return;
     final TranscriptFlow? flow = _flowOfSegment[anchor.segmentId];
-    if (flow == null) {
-      return;
-    }
+    if (flow == null) return;
     final double viewportTop = viewport.localToGlobal(Offset.zero).dy;
     double? top;
     if (flow.isGapMarker) {
-      final RenderObject? object = _gapKeys[flow.id]?.currentContext
-          ?.findRenderObject();
-      if (object is RenderBox && object.attached) {
-        top = object.localToGlobal(Offset.zero).dy;
-      }
+      top = _gapBox(flow.id)?.localToGlobal(Offset.zero).dy;
     } else {
       final RenderParagraph? paragraph = _paragraphOf(flow.id);
       final int? start = flow.starts[anchor.segmentId];
-      if (paragraph != null && start != null && paragraph.attached) {
-        top =
-            paragraph.localToGlobal(Offset.zero).dy +
+      if (paragraph != null && start != null) {
+        top = paragraph.localToGlobal(Offset.zero).dy +
             paragraph
                 .getOffsetForCaret(TextPosition(offset: start), Rect.zero)
                 .dy;
       }
     }
-    if (top == null) {
-      return;
-    }
+    if (top == null) return;
     final double delta = (top + anchor.offset) - viewportTop;
-    if (delta.abs() < 0.5) {
-      return;
-    }
+    if (delta.abs() < 0.5) return;
     final ScrollPosition position = _scroll.position;
     final double target = (position.pixels + delta).clamp(
       position.minScrollExtent,
       position.maxScrollExtent,
     );
-    if ((target - position.pixels).abs() < 0.5) {
-      return;
-    }
+    if ((target - position.pixels).abs() < 0.5) return;
     position.jumpTo(target);
   }
 
   void _handleFlowHeightChanged() {
-    final _ReaderAnchor? anchor = _pendingAnchor;
-    if (anchor == null ||
+    if (_pendingAnchor == null ||
         _anchorRestoreScheduled ||
         _userScrolling ||
         _followBottom) {
@@ -676,27 +547,19 @@ class _TranscriptReaderState extends State<TranscriptReader> {
     _anchorRestoreScheduled = true;
     WidgetsBinding.instance.addPostFrameCallback((Duration _) {
       _anchorRestoreScheduled = false;
-      if (!mounted || _userScrolling || _followBottom) {
-        return;
-      }
+      if (!mounted || _userScrolling || _followBottom) return;
       final _ReaderAnchor? pending = _pendingAnchor;
-      if (pending != null) {
-        _restoreAnchor(pending);
-      }
+      if (pending != null) _restoreAnchor(pending);
     });
   }
 
   void _enterFreeReading() {
-    if (!_hasContent || _last.isFreeReading) {
-      return;
-    }
+    if (!_hasContent || _last.isFreeReading) return;
     unawaited(_controller.setFreeReading(true));
   }
 
   bool _handleScrollNotification(ScrollNotification notification) {
-    if (notification.depth != 0) {
-      return false;
-    }
+    if (notification.depth != 0) return false;
     switch (notification) {
       case ScrollStartNotification(dragDetails: final DragStartDetails? details)
           when details != null:
@@ -727,173 +590,117 @@ class _TranscriptReaderState extends State<TranscriptReader> {
   }
 
   void _returnToLatest() {
-    if (!_hasContent) {
-      return;
-    }
-    if (_last.isFreeReading) {
-      unawaited(_controller.setFreeReading(false));
-    }
-    if (!_scroll.hasClients) {
-      return;
-    }
-    final ScrollPosition position = _scroll.position;
-    if (!position.hasContentDimensions) {
-      return;
-    }
-    final double target = position.maxScrollExtent;
-    final EchoMotion motion = _motion;
-    if (motion.reduceMotion || (position.pixels - target).abs() < 0.5) {
-      position.jumpTo(target);
-      return;
-    }
-    unawaited(
-      _scroll.animateTo(
-        target,
-        duration: motion.base,
-        curve: motion.geometryCurve,
-      ),
-    );
+    if (!_hasContent) return;
+    if (_last.isFreeReading) unawaited(_controller.setFreeReading(false));
+    _scrollToBottom(jumpWhenNear: true);
   }
 
-  /// 命中最近的阅读流；[maxVerticalGap] 限制离文字上下边界的距离。
+  Iterable<(TranscriptFlow, Offset, Size, RenderParagraph?)> _flowGeometry(
+    RenderBox viewport,
+  ) sync* {
+    for (final TranscriptFlow flow in _flows) {
+      if (flow.isGapMarker) {
+        final RenderBox? box = _gapBox(flow.id);
+        if (box == null) continue;
+        yield (
+          flow,
+          box.localToGlobal(Offset.zero, ancestor: viewport),
+          box.size,
+          null,
+        );
+        continue;
+      }
+      final RenderParagraph? paragraph = _paragraphOf(flow.id);
+      if (paragraph == null) continue;
+      yield (
+        flow,
+        paragraph.localToGlobal(Offset.zero, ancestor: viewport),
+        paragraph.size,
+        paragraph,
+      );
+    }
+  }
+
+  contract.SegmentView? _segmentInFlow(TranscriptFlow flow, String id) {
+    for (final contract.SegmentView segment in flow.segments) {
+      if (segment.segment.id == id) return segment;
+    }
+    return null;
+  }
+
   (TranscriptFlow, contract.SegmentView)? _hitAt(
     Offset global, {
     double maxVerticalGap = 2,
   }) {
     final RenderBox? viewport = _viewportBox();
-    if (viewport == null) {
-      return null;
-    }
+    if (viewport == null) return null;
     final Offset point = viewport.globalToLocal(global);
     TranscriptFlow? best;
+    RenderParagraph? bestParagraph;
     double bestDistance = double.infinity;
     Offset? bestLocal;
-    for (final TranscriptFlow flow in _flows) {
-      if (flow.isGapMarker) {
-        final RenderObject? object = _gapKeys[flow.id]?.currentContext
-            ?.findRenderObject();
-        if (object is! RenderBox || !object.attached) {
-          continue;
-        }
-        final Offset topLeft = object.localToGlobal(
-          Offset.zero,
-          ancestor: viewport,
-        );
-        final Rect rect = topLeft & object.size;
-        final double distance = point.dy < rect.top
-            ? rect.top - point.dy
-            : point.dy > rect.bottom
-            ? point.dy - rect.bottom
-            : 0;
-        if (distance < bestDistance) {
-          bestDistance = distance;
-          best = flow;
-          bestLocal = point - topLeft;
-        }
-        continue;
-      }
-      final RenderParagraph? paragraph = _paragraphOf(flow.id);
-      if (paragraph == null || !paragraph.attached) {
-        continue;
-      }
-      final Offset topLeft = paragraph.localToGlobal(
-        Offset.zero,
-        ancestor: viewport,
-      );
-      final Rect rect = topLeft & paragraph.size;
+    for (final (
+          TranscriptFlow flow,
+          Offset topLeft,
+          Size size,
+          RenderParagraph? paragraph,
+        )
+        in _flowGeometry(viewport)) {
+      final Rect rect = topLeft & size;
       final double distance = point.dy < rect.top
           ? rect.top - point.dy
           : point.dy > rect.bottom
-          ? point.dy - rect.bottom
-          : 0;
+              ? point.dy - rect.bottom
+              : 0;
       if (distance < bestDistance) {
         bestDistance = distance;
         best = flow;
+        bestParagraph = paragraph;
         bestLocal = point - topLeft;
       }
     }
-    if (best == null || bestDistance > maxVerticalGap) {
-      return null;
-    }
-    if (best.isGapMarker) {
-      return (best, best.first);
-    }
-    final RenderParagraph? paragraph = _paragraphOf(best.id);
-    if (paragraph == null || bestLocal == null) {
-      return null;
-    }
-    final TextPosition position = paragraph.getPositionForOffset(bestLocal);
-    final String id = best.segmentIdAt(position.offset);
-    for (final contract.SegmentView segment in best.segments) {
-      if (segment.segment.id == id) {
-        return (best, segment);
-      }
-    }
-    return (best, best.first);
+    if (best == null || bestDistance > maxVerticalGap) return null;
+    if (best.isGapMarker) return (best, best.first);
+    if (bestParagraph == null || bestLocal == null) return null;
+    final TextPosition position = bestParagraph.getPositionForOffset(bestLocal);
+    return (
+      best,
+      _segmentInFlow(best, best.segmentIdAt(position.offset)) ?? best.first,
+    );
   }
 
   /// 精确文字盒命中：即时反馈、单击与长按起点必须落在真实字形区域内。
-  ///
-  /// 复用 [_hitAt] 的 nearest 逻辑会把行尾空白也判成命中，导致没有悬停仍显示
-  /// 背景或误选；这里按 [RenderParagraph.getBoxesForSelection] 的盒体判断。
-  /// GAP 则沿真实标记块矩形点击。
   (TranscriptFlow, contract.SegmentView)? _hitAtText(Offset global) {
     final RenderBox? viewport = _viewportBox();
-    if (viewport == null) {
-      return null;
-    }
+    if (viewport == null) return null;
     final Offset point = viewport.globalToLocal(global);
-    for (final TranscriptFlow flow in _flows) {
+    for (final (
+          TranscriptFlow flow,
+          Offset topLeft,
+          Size size,
+          RenderParagraph? paragraph,
+        )
+        in _flowGeometry(viewport)) {
       if (flow.isGapMarker) {
-        final RenderObject? object = _gapKeys[flow.id]?.currentContext
-            ?.findRenderObject();
-        if (object is! RenderBox || !object.attached) {
-          continue;
-        }
-        final Offset topLeft = object.localToGlobal(
-          Offset.zero,
-          ancestor: viewport,
-        );
-        if ((topLeft & object.size).contains(point)) {
-          return (flow, flow.first);
-        }
+        if ((topLeft & size).contains(point)) return (flow, flow.first);
         continue;
       }
-      final RenderParagraph? paragraph = _paragraphOf(flow.id);
-      if (paragraph == null || !paragraph.attached) {
-        continue;
-      }
-      final Offset topLeft = paragraph.localToGlobal(
-        Offset.zero,
-        ancestor: viewport,
-      );
+      final RenderParagraph text = paragraph!;
       final Offset local = point - topLeft;
-      if (!(Offset.zero & paragraph.size).contains(local)) {
-        continue;
-      }
-      final TextPosition position = paragraph.getPositionForOffset(local);
+      if (!(Offset.zero & text.size).contains(local)) continue;
+      final TextPosition position = text.getPositionForOffset(local);
       final String id = flow.segmentIdAt(position.offset);
-      contract.SegmentView? segment;
-      for (final contract.SegmentView candidate in flow.segments) {
-        if (candidate.segment.id == id) {
-          segment = candidate;
-          break;
-        }
-      }
+      final contract.SegmentView? segment = _segmentInFlow(flow, id);
       final int? start = flow.starts[id];
       final int length = segment?.visibleText.length ?? 0;
-      if (segment == null || start == null || length <= 0) {
-        continue;
-      }
-      final List<TextBox> boxes = paragraph.getBoxesForSelection(
+      if (segment == null || start == null || length <= 0) continue;
+      final List<TextBox> boxes = text.getBoxesForSelection(
         TextSelection(baseOffset: start, extentOffset: start + length),
         boxHeightStyle: ui.BoxHeightStyle.includeLineSpacingMiddle,
         boxWidthStyle: ui.BoxWidthStyle.tight,
       );
       for (final TextBox box in boxes) {
-        if (box.toRect().inflate(0.5).contains(local)) {
-          return (flow, segment);
-        }
+        if (box.toRect().inflate(0.5).contains(local)) return (flow, segment);
       }
     }
     return null;
@@ -901,38 +708,30 @@ class _TranscriptReaderState extends State<TranscriptReader> {
 
   contract.SegmentView? _viewById(String id) {
     for (final contract.SegmentView segment in _last.segments) {
-      if (segment.segment.id == id) {
-        return segment;
-      }
+      if (segment.segment.id == id) return segment;
     }
     return null;
   }
 
   List<String> get _selectableIds => <String>[
-    for (final contract.SegmentView segment in _last.segments)
-      if (segment.visibleText.isNotEmpty) segment.segment.id,
-  ];
+        for (final contract.SegmentView segment in _last.segments)
+          if (segment.visibleText.isNotEmpty) segment.segment.id,
+      ];
 
   void _selectSegment(String id) {
-    if (_viewById(id) == null) {
-      return;
-    }
+    if (_viewById(id) == null) return;
     if (_multiSelect) {
       setState(() {
         _capsuleSuspended = false;
         final Set<String> next = Set<String>.of(_selectedIds);
         if (next.remove(id)) {
-          if (_primaryId == id) {
-            _primaryId = next.isEmpty ? null : next.last;
-          }
+          if (_primaryId == id) _primaryId = next.isEmpty ? null : next.last;
         } else {
           next.add(id);
           _primaryId = id;
         }
         _selectedIds = next;
-        if (_selectedIds.isEmpty) {
-          _multiSelect = false;
-        }
+        if (_selectedIds.isEmpty) _multiSelect = false;
       });
       return;
     }
@@ -952,75 +751,55 @@ class _TranscriptReaderState extends State<TranscriptReader> {
   }
 
   void _clearSelection() {
-    if (_selectedIds.isEmpty && !_multiSelect) {
-      return;
-    }
+    if (_selectedIds.isEmpty && !_multiSelect) return;
     setState(_resetSelection);
   }
 
-  /// 帧末向父级报告常用胶囊真实可见性，避免构建期同步 setState。
-  ///
-  /// 只在可见性实际改变时排队一次；本帧内多次翻转合并为最终值。父级未接线
-  /// 时仅记录状态，不额外调度。
   void _reportCapsuleVisibility(bool visible) {
-    if (visible == _capsuleVisible) {
-      return;
-    }
+    if (visible == _capsuleVisible) return;
     _capsuleVisible = visible;
-    if (widget.onCapsuleVisibilityChanged == null || _capsuleReportScheduled) {
+    if (widget.onCapsuleVisibilityChanged == null ||
+        _capsuleReportScheduled) {
       return;
     }
     _capsuleReportScheduled = true;
     WidgetsBinding.instance.addPostFrameCallback((Duration _) {
       _capsuleReportScheduled = false;
-      if (!mounted) {
-        return;
-      }
-      widget.onCapsuleVisibilityChanged?.call(_capsuleVisible);
+      if (mounted) widget.onCapsuleVisibilityChanged?.call(_capsuleVisible);
     });
   }
 
   void _beginMultiSelect(String id) {
-    if (_viewById(id) == null) {
-      return;
-    }
+    if (_viewById(id) == null) return;
     final bool wasSelected = _selectedIds.contains(id);
     final Set<String> snapshot = Set<String>.of(_selectedIds)..add(id);
     setState(() {
       _multiSelect = true;
       _capsuleSuspended = false;
-      _dragAnchorId = id;
-      _dragSnapshot = snapshot;
-      _dragTargetSelected = !wasSelected;
+      _drag = (anchor: id, snapshot: snapshot, target: !wasSelected);
       _selectedIds = Set<String>.of(snapshot);
       _primaryId = id;
     });
   }
 
   void _applyRange(String currentId) {
+    final ({String anchor, Set<String> snapshot, bool target})? drag = _drag;
+    if (drag == null) return;
     final List<String> ids = _selectableIds;
-    final String? anchor = _dragAnchorId;
-    if (anchor == null) {
-      return;
-    }
-    final int anchorIndex = ids.indexOf(anchor);
+    final int anchorIndex = ids.indexOf(drag.anchor);
     final int currentIndex = ids.indexOf(currentId);
-    if (anchorIndex < 0 || currentIndex < 0) {
-      return;
-    }
+    if (anchorIndex < 0 || currentIndex < 0) return;
     final int low = math.min(anchorIndex, currentIndex);
     final int high = math.max(anchorIndex, currentIndex);
-    final Set<String> next = Set<String>.of(_dragSnapshot);
-    for (int index = low; index <= high; index++) {
-      if (_dragTargetSelected) {
-        next.add(ids[index]);
+    final Set<String> next = Set<String>.of(drag.snapshot);
+    for (int i = low; i <= high; i++) {
+      if (drag.target) {
+        next.add(ids[i]);
       } else {
-        next.remove(ids[index]);
+        next.remove(ids[i]);
       }
     }
-    if (setEquals(next, _selectedIds) && currentId == _primaryId) {
-      return;
-    }
+    if (setEquals(next, _selectedIds) && currentId == _primaryId) return;
     setState(() {
       _selectedIds = next;
       _primaryId = currentId;
@@ -1028,9 +807,8 @@ class _TranscriptReaderState extends State<TranscriptReader> {
   }
 
   void _handleTapUp(TapUpDetails details) {
-    final (TranscriptFlow, contract.SegmentView)? hit = _hitAtText(
-      details.globalPosition,
-    );
+    final (TranscriptFlow, contract.SegmentView)? hit =
+        _hitAtText(details.globalPosition);
     if (hit == null) {
       _clearSelection();
       return;
@@ -1044,100 +822,52 @@ class _TranscriptReaderState extends State<TranscriptReader> {
   }
 
   void _handleLongPressStart(LongPressStartDetails details) {
-    final (TranscriptFlow, contract.SegmentView)? hit = _hitAtText(
-      details.globalPosition,
-    );
-    if (hit == null) {
-      return;
-    }
-    _beginMultiSelect(hit.$2.segment.id);
+    final (TranscriptFlow, contract.SegmentView)? hit =
+        _hitAtText(details.globalPosition);
+    if (hit != null) _beginMultiSelect(hit.$2.segment.id);
   }
 
   void _handleLongPressMove(LongPressMoveUpdateDetails details) {
-    if (_dragAnchorId == null) {
-      return;
-    }
+    if (_drag == null) return;
     final (TranscriptFlow, contract.SegmentView)? hit = _hitAt(
       details.globalPosition,
       maxVerticalGap: double.infinity,
     );
-    if (hit == null) {
-      return;
-    }
-    _applyRange(hit.$2.segment.id);
+    if (hit != null) _applyRange(hit.$2.segment.id);
   }
 
-  void _handleLongPressEnd(LongPressEndDetails details) {
-    if (_dragAnchorId == null) {
-      return;
-    }
-    setState(() {
-      _dragAnchorId = null;
-      _dragSnapshot = <String>{};
-    });
-  }
-
-  void _handleLongPressCancel() {
-    if (_dragAnchorId == null) {
-      return;
-    }
-    setState(() {
-      _dragAnchorId = null;
-      _dragSnapshot = <String>{};
-    });
+  void _endDragSelection() {
+    if (_drag != null) setState(() => _drag = null);
   }
 
   void _handlePointerDown(PointerDownEvent event) {
-    if (_activePointerId != null) {
-      return;
-    }
+    if (_activePointerId != null) return;
     _activePointerId = event.pointer;
     _setPressed(event.position);
-    // 规范要求按下即停止自动回底：有内容时立即进入自由阅读，避免跟随抢占位置。
     _enterFreeReading();
   }
 
   void _handlePointerMove(PointerMoveEvent event) {
-    if (event.pointer != _activePointerId || event.buttons == 0) {
-      return;
-    }
+    if (event.pointer != _activePointerId || event.buttons == 0) return;
     _setPressed(event.position);
   }
 
-  void _handlePointerUp(PointerUpEvent event) {
-    if (event.pointer != _activePointerId) {
-      return;
-    }
-    _activePointerId = null;
-    _clearPressed();
-  }
-
-  void _handlePointerCancel(PointerCancelEvent event) {
-    if (event.pointer != _activePointerId) {
-      return;
-    }
+  void _releasePointer(int pointer) {
+    if (pointer != _activePointerId) return;
     _activePointerId = null;
     _clearPressed();
   }
 
   void _setPressed(Offset global) {
-    final (TranscriptFlow, contract.SegmentView)? hit = _hitAtText(global);
-    final String? id = hit?.$2.segment.id;
-    if (id == _pressedId) {
-      return;
-    }
-    setState(() => _pressedId = id);
+    final String? id = _hitAtText(global)?.$2.segment.id;
+    if (id != _pressedId) setState(() => _pressedId = id);
   }
 
   void _clearPressed() {
-    if (_pressedId == null) {
-      return;
-    }
-    setState(() => _pressedId = null);
+    if (_pressedId != null) setState(() => _pressedId = null);
   }
 
   void _handleHover(PointerHoverEvent event) {
-    // 只有真正的鼠标/笔悬停才产生持久悬停状态；触屏没有悬停。
     final ui.PointerDeviceKind kind = event.kind;
     if (kind != ui.PointerDeviceKind.mouse &&
         kind != ui.PointerDeviceKind.stylus &&
@@ -1148,27 +878,18 @@ class _TranscriptReaderState extends State<TranscriptReader> {
       _clearHover();
       return;
     }
-    final (TranscriptFlow, contract.SegmentView)? hit = _hitAtText(event.position);
-    final String? id = hit?.$2.segment.id;
-    if (id == _hoverId) {
-      return;
-    }
-    setState(() => _hoverId = id);
+    final String? id = _hitAtText(event.position)?.$2.segment.id;
+    if (id != _hoverId) setState(() => _hoverId = id);
   }
 
   void _handleHoverExit(PointerExitEvent event) => _clearHover();
 
   void _clearHover() {
-    if (_hoverId == null) {
-      return;
-    }
-    setState(() => _hoverId = null);
+    if (_hoverId != null) setState(() => _hoverId = null);
   }
 
   KeyEventResult _handleFlowKey(TranscriptFlow flow, KeyEvent event) {
-    if (event is! KeyDownEvent) {
-      return KeyEventResult.ignored;
-    }
+    if (event is! KeyDownEvent) return KeyEventResult.ignored;
     final LogicalKeyboardKey key = event.logicalKey;
     if (key == LogicalKeyboardKey.escape) {
       _clearSelection();
@@ -1188,75 +909,57 @@ class _TranscriptReaderState extends State<TranscriptReader> {
     return KeyEventResult.ignored;
   }
 
-  /// 失败标记的语义描述；不再插入可见符号。
   String _failureSemantic(int? code) => switch (code) {
-    0 => '处理失败',
-    1 => '重新识别失败',
-    2 => '正在重新识别',
-    _ => '',
-  };
+        0 => '处理失败',
+        1 => '重新识别失败',
+        2 => '正在重新识别',
+        _ => '',
+      };
 
   String _semanticLabel(TranscriptFlow flow) {
     final StringBuffer buffer = StringBuffer(flow.text);
     for (final contract.SegmentView segment in flow.segments) {
-      final String description = _failureSemantic(
-        flow.failures[segment.segment.id],
-      );
-      if (description.isEmpty) {
-        continue;
-      }
-      buffer.write('，');
-      buffer.write(description);
+      final String description =
+          _failureSemantic(flow.failures[segment.segment.id]);
+      if (description.isNotEmpty) buffer.write('，$description');
     }
     return buffer.toString();
   }
 
-  List<InlineSpan> _spans(TranscriptFlow flow) {
-    final List<InlineSpan> spans = <InlineSpan>[];
-    for (int index = 0; index < flow.segments.length; index++) {
-      final contract.SegmentView segment = flow.segments[index];
-      if (index > 0) {
-        // 与 TranscriptFlow.text 的分隔空格保持一致。
-        spans.add(const TextSpan(text: ' '));
-      }
-      spans.add(TextSpan(text: segment.visibleText));
-    }
-    return spans;
-  }
-
   Widget _buildFlow(BuildContext context, TranscriptFlow flow) {
     final ThemeData theme = Theme.of(context);
-    if (flow.isGapMarker) {
-      return _buildGap(context, flow);
-    }
+    if (flow.isGapMarker) return _buildGap(context, flow);
+    final GlobalKey flowKey = _key(_flowKeys, 'flow', flow.id);
+    final TextStyle? style = theme.textTheme.bodyLarge?.copyWith(height: 1.5);
     final Widget text = KeyedSubtree(
-      key: _flowKey(flow.id),
+      key: flowKey,
       child: Text.rich(
-        TextSpan(children: _spans(flow)),
+        TextSpan(text: flow.text),
         key: ValueKey<String>('reading-flow-text-${flow.id}'),
-        style: theme.textTheme.bodyLarge?.copyWith(height: 1.5),
+        style: style,
       ),
     );
-    final Widget painted = CustomPaint(
-      key: ValueKey<String>('reading-flow-bg-${flow.id}'),
-      painter: SegmentBackgroundPainter(
-        paragraphKey: _flowKey(flow.id),
-        flow: flow,
-        selected: _selectedIds,
-        pressedId: _pressedId,
-        hoveredId: _hoverId,
-        playbackId: _playbackId,
-        playbackColor: theme.colorScheme.primary.withValues(alpha: 0.14),
-        selectionColor: theme.colorScheme.primaryContainer.withValues(
-          alpha: 0.62,
+    final Widget painted = RepaintBoundary(
+      child: CustomPaint(
+        key: ValueKey<String>('reading-flow-bg-${flow.id}'),
+        painter: SegmentBackgroundPainter(
+          paragraphKey: flowKey,
+          flow: flow,
+          selected: _selectedIds,
+          pressedId: _pressedId,
+          hoveredId: _hoverId,
+          playbackId: _playbackId,
+          playbackColor: theme.colorScheme.primary.withValues(alpha: 0.14),
+          selectionColor:
+              theme.colorScheme.primaryContainer.withValues(alpha: 0.62),
+          pressColor: theme.colorScheme.onSurface.withValues(alpha: 0.10),
+          hoverColor: theme.colorScheme.onSurface.withValues(alpha: 0.06),
+          errorColor: theme.colorScheme.error,
+          warningColor: theme.colorScheme.tertiary,
+          progressColor: theme.colorScheme.secondaryContainer,
         ),
-        pressColor: theme.colorScheme.onSurface.withValues(alpha: 0.10),
-        hoverColor: theme.colorScheme.onSurface.withValues(alpha: 0.06),
-        errorColor: theme.colorScheme.error,
-        warningColor: theme.colorScheme.tertiary,
-        progressColor: theme.colorScheme.secondaryContainer,
+        child: text,
       ),
-      child: text,
     );
     final bool selected = _selectedIds.contains(flow.first.segment.id);
     return Padding(
@@ -1273,15 +976,14 @@ class _TranscriptReaderState extends State<TranscriptReader> {
           onLongPress: () => _beginMultiSelect(flow.first.segment.id),
           child: ExcludeSemantics(
             child: KeyedSubtree(
-              key: _flowBodyKey(flow.id),
+              key: _key(_flowBodyKeys, 'flow-body', flow.id),
               child: ReadingFlowMotion(
                 key: ValueKey<String>('reading-flow-motion-${flow.id}'),
                 motion: _motion,
                 flowId: flow.id,
                 text: flow.text,
-                style: theme.textTheme.bodyLarge?.copyWith(height: 1.5),
-                animate:
-                    widget.active &&
+                style: style,
+                animate: widget.active &&
                     TickerMode.valuesOf(context).enabled &&
                     !_motion.reduceMotion,
                 previousText: _outgoingText[flow.id],
@@ -1305,7 +1007,7 @@ class _TranscriptReaderState extends State<TranscriptReader> {
       key: ValueKey<String>('reading-gap-block-${flow.id}'),
       padding: const EdgeInsets.symmetric(vertical: 8),
       child: Column(
-        key: _gapKey(flow.id),
+        key: _key(_gapKeys, 'gap', flow.id),
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
           Center(
@@ -1362,11 +1064,11 @@ class _TranscriptReaderState extends State<TranscriptReader> {
   Widget _buildPartial(BuildContext context, contract.TranscriptUiState state) {
     final ThemeData theme = Theme.of(context);
     final String text = state.livePartialText!;
-    final String? startMs = state.livePartialStartMs?.toString();
-    final String range = startMs != null && state.livePartialEndMs != null
-        ? '${formatDuration(state.livePartialStartMs!)}–'
-              '${formatDuration(state.livePartialEndMs!)}'
-        : '识别中';
+    final String range =
+        state.livePartialStartMs != null && state.livePartialEndMs != null
+            ? '${formatDuration(state.livePartialStartMs!)}–'
+                '${formatDuration(state.livePartialEndMs!)}'
+            : '识别中';
     final TextStyle style =
         theme.textTheme.bodyLarge?.copyWith(
           fontStyle: FontStyle.italic,
@@ -1416,16 +1118,12 @@ class _TranscriptReaderState extends State<TranscriptReader> {
   static const double _capsuleBottom = FloatingCapsuleMetrics.bottomInset;
   static const double _backButtonMargin = 16;
 
-  /// 胶囊实际占用宽度：每个图标按钮固定 48px，加上左右 4px 内边距。
-  /// 回底按钮与胶囊是否冲突用它和 [LayoutBuilder] 的真实宽度判断。
   double _capsuleWidth(contract.SegmentView segment) {
     final contract.EchoAppController? app = _appController;
-    int buttons = 3; // 复制、播放、取消选择
+    int buttons = 3;
     if (app != null) {
-      buttons++; // 更多
-      if (!segment.isGap) {
-        buttons++; // 编辑
-      }
+      buttons++;
+      if (!segment.isGap) buttons++;
     }
     return buttons * _controlSize + _capsuleHorizontalPadding * 2;
   }
@@ -1435,23 +1133,18 @@ class _TranscriptReaderState extends State<TranscriptReader> {
     String label,
     IconData icon,
     FutureOr<void> Function() action,
-  ) {
-    return IconButton(
-      key: ValueKey<String>(key),
-      tooltip: label,
-      icon: Icon(icon),
-      padding: EdgeInsets.zero,
-      constraints: const BoxConstraints.tightFor(
-        width: _controlSize,
-        height: _controlSize,
-      ),
-      onPressed: () => unawaited(
-        Future<void>.sync(() async {
-          await action();
-        }),
-      ),
-    );
-  }
+  ) =>
+      IconButton(
+        key: ValueKey<String>(key),
+        tooltip: label,
+        icon: Icon(icon),
+        padding: EdgeInsets.zero,
+        constraints: const BoxConstraints.tightFor(
+          width: _controlSize,
+          height: _controlSize,
+        ),
+        onPressed: () => unawaited(Future<void>.sync(action)),
+      );
 
   Widget _buildCapsule(
     BuildContext context,
@@ -1485,11 +1178,8 @@ class _TranscriptReaderState extends State<TranscriptReader> {
                 'reading-capsule-edit',
                 '编辑',
                 Icons.edit_outlined,
-                () async => editSegmentText(
-                  context,
-                  segment: segment,
-                  controller: app,
-                ),
+                () async =>
+                    editSegmentText(context, segment: segment, controller: app),
               ),
             _capsuleButton(
               'reading-capsule-play',
@@ -1520,35 +1210,28 @@ class _TranscriptReaderState extends State<TranscriptReader> {
     );
   }
 
-  /// 回到最新按钮：与选段胶囊同尺寸；出现/退出由底部浮层统一缓动。
-  Widget _backToLatestButton() {
-    return IconButton.filledTonal(
-      key: const ValueKey<String>('reading-back-to-latest'),
-      tooltip: '回到最新',
-      onPressed: _returnToLatest,
-      icon: const Icon(Icons.vertical_align_bottom),
-      padding: EdgeInsets.zero,
-      style: IconButton.styleFrom(shape: const CircleBorder()),
-      constraints: const BoxConstraints.tightFor(
-        width: _controlSize,
-        height: _controlSize,
-      ),
-    );
-  }
+  Widget _backToLatestButton() => IconButton.filledTonal(
+        key: const ValueKey<String>('reading-back-to-latest'),
+        tooltip: '回到最新',
+        onPressed: _returnToLatest,
+        icon: const Icon(Icons.vertical_align_bottom),
+        padding: EdgeInsets.zero,
+        style: IconButton.styleFrom(shape: const CircleBorder()),
+        constraints: const BoxConstraints.tightFor(
+          width: _controlSize,
+          height: _controlSize,
+        ),
+      );
 
   void _playSegment(contract.SegmentView segment) {
-    if (!_capsuleSuspended) {
-      setState(() => _capsuleSuspended = true);
-    }
+    if (!_capsuleSuspended) setState(() => _capsuleSuspended = true);
     final ValueChanged<contract.SegmentView>? callback = widget.onPlaySegment;
     if (callback != null) {
       callback(segment);
       return;
     }
     final contract.EchoAppController? app = _appController;
-    if (app != null) {
-      unawaited(app.playSegment(segment.segment.id));
-    }
+    if (app != null) unawaited(app.playSegment(segment.segment.id));
   }
 
   Future<void> _copySelection() async {
@@ -1557,9 +1240,7 @@ class _TranscriptReaderState extends State<TranscriptReader> {
       for (final contract.SegmentView segment in _last.segments)
         if (_selectedIds.contains(segment.segment.id)) segment,
     ];
-    if (selected.isEmpty) {
-      return;
-    }
+    if (selected.isEmpty) return;
     final contract.SegmentView primary =
         _viewById(_primaryId ?? selected.first.segment.id) ?? selected.first;
     if (selected.length == 1 && app != null) {
@@ -1574,9 +1255,7 @@ class _TranscriptReaderState extends State<TranscriptReader> {
         )
         .join('\n');
     await Clipboard.setData(ClipboardData(text: text));
-    if (!mounted) {
-      return;
-    }
+    if (!mounted) return;
     ScaffoldMessenger.maybeOf(context)?.showSnackBar(
       SnackBar(
         content: Text(
@@ -1588,37 +1267,146 @@ class _TranscriptReaderState extends State<TranscriptReader> {
     );
   }
 
-  // ---- 播放高亮 ----
-
-  /// 当前播放位置命中的可见段 ID；无播放位置或落在段间空隙时返回 null。
+  /// 在区间索引上二分定位当前播放段；O(log n)，无对象分配。
   ///
-  /// 生产链路只有段级 `capturedStartMs/capturedEndMs`，没有可信字级时间，
-  /// 因此按“可见段起始 <= 位置 < 结束”整段命中，绝不用文字比例倒算位置。
+  /// 区间按 startMs 升序，同一时刻只返回第一个覆盖 ms 的段，行为与旧的
+  /// 双层遍历一致（flows 顺序 → 段顺序，左闭右开）。
   String? _computePlaybackId() {
     final int? ms = widget.playbackPositionMs;
-    if (ms == null) {
-      return null;
+    if (ms == null || _playbackIntervals.isEmpty) return null;
+    int low = 0;
+    int high = _playbackIntervals.length;
+    while (low < high) {
+      final int mid = (low + high) >> 1;
+      if (_playbackIntervals[mid].startMs <= ms) {
+        low = mid + 1;
+      } else {
+        high = mid;
+      }
     }
-    for (final TranscriptFlow flow in _flows) {
-      if (flow.isGapMarker) {
-        continue;
-      }
-      for (final contract.SegmentView segment in flow.segments) {
-        final int start = segment.segment.capturedStartMs;
-        final int end = segment.segment.capturedEndMs;
-        if (ms >= start && ms < end) {
-          return segment.segment.id;
-        }
-      }
+    // low 是首个 startMs > ms 的下标；候选为 low-1 及其之前重叠的区间。
+    for (int i = low - 1; i >= 0; i--) {
+      final ({int startMs, int endMs, String id}) interval = _playbackIntervals[i];
+      if (interval.startMs <= ms && ms < interval.endMs) return interval.id;
+      // 区间按 startMs 有序；更早的区间若未覆盖 ms，最多只需再退一个重叠段。
+      if (i == 0 || _playbackIntervals[i - 1].endMs <= interval.startMs) break;
     }
     return null;
+  }
+
+  Widget _overlaySwitcher({
+    required EchoMotion motion,
+    required Widget child,
+    bool? reduceMotion,
+    Alignment alignment = Alignment.bottomCenter,
+  }) {
+    return AnimatedSwitcher(
+      duration: motion.fade,
+      switchInCurve: motion.fadeCurve,
+      switchOutCurve: motion.fadeCurve,
+      transitionBuilder: (Widget child, Animation<double> animation) =>
+          _CapsuleSwitcherTransition(
+        animation: animation,
+        reduceMotion: reduceMotion ?? motion.reduceMotion,
+        alignment: alignment,
+        child: child,
+      ),
+      child: child,
+    );
+  }
+
+  Widget _buildBottomOverlay(
+    BuildContext context,
+    ThemeData theme,
+    EchoMotion motion,
+    contract.SegmentView? primary,
+    bool showBackToLatest,
+  ) {
+    return Positioned(
+      left: 0,
+      right: 0,
+      bottom: 0,
+      child: SafeArea(
+        top: false,
+        child: LayoutBuilder(
+          builder: (BuildContext context, BoxConstraints constraints) {
+            final double width = constraints.maxWidth;
+            final double capsuleWidth =
+                primary == null ? 0 : _capsuleWidth(primary);
+            final double capsuleRight = width / 2 + capsuleWidth / 2;
+            final double backLeft = width - _backButtonMargin - _controlSize;
+            const double gap = FloatingCapsuleMetrics.stackGap;
+            final bool conflict = primary != null &&
+                showBackToLatest &&
+                capsuleRight + gap > backLeft;
+            const double capsuleHeight = FloatingCapsuleMetrics.height;
+            final double backBottom =
+                conflict ? _capsuleBottom + capsuleHeight + gap : _capsuleBottom;
+            final double overlayHeight = _capsuleBottom +
+                capsuleHeight +
+                (conflict ? gap + _controlSize : 0);
+            return SizedBox(
+              height: overlayHeight,
+              width: width,
+              child: Stack(
+                clipBehavior: Clip.none,
+                children: <Widget>[
+                  Positioned(
+                    left: 0,
+                    right: 0,
+                    bottom: _capsuleBottom,
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: <Widget>[
+                        _overlaySwitcher(
+                          motion: motion,
+                          child: primary == null
+                              ? const SizedBox.shrink(
+                                  key: ValueKey<String>(
+                                    'reading-capsule-empty',
+                                  ),
+                                )
+                              : _buildCapsule(context, theme, primary),
+                        ),
+                      ],
+                    ),
+                  ),
+                  AnimatedPositioned(
+                    duration:
+                        motion.reduceMotion ? Duration.zero : motion.base,
+                    curve: motion.geometryCurve,
+                    right: _backButtonMargin,
+                    bottom: backBottom,
+                    child: motion.reduceMotion
+                        ? (showBackToLatest
+                            ? _backToLatestButton()
+                            : const SizedBox.shrink())
+                        : _overlaySwitcher(
+                            motion: motion,
+                            reduceMotion: false,
+                            alignment: Alignment.bottomRight,
+                            child: showBackToLatest
+                                ? _backToLatestButton()
+                                : const SizedBox.shrink(
+                                    key: ValueKey<String>(
+                                      'reading-back-to-latest-empty',
+                                    ),
+                                  ),
+                          ),
+                  ),
+                ],
+              ),
+            );
+          },
+        ),
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
     final contract.TranscriptUiState state = _last;
     final ThemeData theme = Theme.of(context);
-    final EchoMotion motion = _motion;
     final bool hasPartial =
         state.livePartialText != null && state.livePartialText!.isNotEmpty;
     final bool playbackActive = widget.playbackPositionMs != null;
@@ -1626,18 +1414,19 @@ class _TranscriptReaderState extends State<TranscriptReader> {
         state.isFreeReading && _hasContent && !playbackActive;
     final contract.SegmentView? primary =
         _primaryId == null || (playbackActive && _capsuleSuspended)
-        ? null
-        : _viewById(_primaryId!);
+            ? null
+            : _viewById(_primaryId!);
     _reportCapsuleVisibility(primary != null);
-
     return Stack(
       children: <Widget>[
         Positioned.fill(
           child: Listener(
             onPointerDown: _handlePointerDown,
             onPointerMove: _handlePointerMove,
-            onPointerUp: _handlePointerUp,
-            onPointerCancel: _handlePointerCancel,
+            onPointerUp: (PointerUpEvent event) =>
+                _releasePointer(event.pointer),
+            onPointerCancel: (PointerCancelEvent event) =>
+                _releasePointer(event.pointer),
             child: MouseRegion(
               onHover: _handleHover,
               onExit: _handleHoverExit,
@@ -1646,8 +1435,8 @@ class _TranscriptReaderState extends State<TranscriptReader> {
                 onTapUp: _handleTapUp,
                 onLongPressStart: _handleLongPressStart,
                 onLongPressMoveUpdate: _handleLongPressMove,
-                onLongPressEnd: _handleLongPressEnd,
-                onLongPressCancel: _handleLongPressCancel,
+                onLongPressEnd: (LongPressEndDetails _) => _endDragSelection(),
+                onLongPressCancel: _endDragSelection,
                 child: NotificationListener<ScrollNotification>(
                   onNotification: _handleScrollNotification,
                   child: Scrollbar(
@@ -1657,12 +1446,10 @@ class _TranscriptReaderState extends State<TranscriptReader> {
                       controller: _scroll,
                       padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
                       itemCount: _flows.length + (hasPartial ? 1 : 0),
-                      itemBuilder: (BuildContext context, int index) {
-                        if (index < _flows.length) {
-                          return _buildFlow(context, _flows[index]);
-                        }
-                        return _buildPartial(context, state);
-                      },
+                      itemBuilder: (BuildContext context, int index) =>
+                          index < _flows.length
+                              ? _buildFlow(context, _flows[index])
+                              : _buildPartial(context, state),
                     ),
                   ),
                 ),
@@ -1670,122 +1457,18 @@ class _TranscriptReaderState extends State<TranscriptReader> {
             ),
           ),
         ),
-        Positioned(
-          left: 0,
-          right: 0,
-          bottom: 0,
-          child: SafeArea(
-            top: false,
-            child: LayoutBuilder(
-              builder: (BuildContext context, BoxConstraints constraints) {
-                final double width = constraints.maxWidth;
-                final double capsuleWidth = primary == null
-                    ? 0
-                    : _capsuleWidth(primary);
-                final double capsuleRight = width / 2 + capsuleWidth / 2;
-                final double backLeft =
-                    width - _backButtonMargin - _controlSize;
-                const double gap = FloatingCapsuleMetrics.stackGap;
-                final bool conflict =
-                    primary != null &&
-                    showBackToLatest &&
-                    capsuleRight + gap > backLeft;
-                final double capsuleHeight = FloatingCapsuleMetrics.height;
-                final double backBottom = conflict
-                    ? _capsuleBottom + capsuleHeight + gap
-                    : _capsuleBottom;
-                final double overlayHeight =
-                    _capsuleBottom +
-                    capsuleHeight +
-                    (conflict ? gap + _controlSize : 0);
-                return SizedBox(
-                  height: overlayHeight,
-                  width: width,
-                  child: Stack(
-                    clipBehavior: Clip.none,
-                    children: <Widget>[
-                      // 选段胶囊固定在底部 12，不因回底按钮出现而移动。
-                      Positioned(
-                        left: 0,
-                        right: 0,
-                        bottom: _capsuleBottom,
-                        child: Row(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: <Widget>[
-                            AnimatedSwitcher(
-                              duration: motion.fade,
-                              switchInCurve: motion.fadeCurve,
-                              switchOutCurve: motion.fadeCurve,
-                              transitionBuilder: (
-                                Widget child,
-                                Animation<double> animation,
-                              ) => _CapsuleSwitcherTransition(
-                                animation: animation,
-                                reduceMotion: motion.reduceMotion,
-                                child: child,
-                              ),
-                              child: primary == null
-                                  ? const SizedBox.shrink(
-                                      key: ValueKey<String>(
-                                        'reading-capsule-empty',
-                                      ),
-                                    )
-                                  : _buildCapsule(context, theme, primary),
-                            ),
-                          ],
-                        ),
-                      ),
-                      // 回底默认右下同层；与胶囊冲突时上移到胶囊上边 + 间距。
-                      // 出现/退出由 AnimatedSwitcher 缓动；退出期间立即关闭命中
-                      // 与语义，减少动态效果时即时切换。
-                      AnimatedPositioned(
-                        duration: motion.reduceMotion
-                            ? Duration.zero
-                            : motion.base,
-                        curve: motion.geometryCurve,
-                        right: _backButtonMargin,
-                        bottom: backBottom,
-                        child: motion.reduceMotion
-                            ? (showBackToLatest
-                                ? _backToLatestButton()
-                                : const SizedBox.shrink())
-                            : AnimatedSwitcher(
-                                duration: motion.fade,
-                                switchInCurve: motion.fadeCurve,
-                                switchOutCurve: motion.fadeCurve,
-                                transitionBuilder: (
-                                  Widget child,
-                                  Animation<double> animation,
-                                ) =>
-                                    _CapsuleSwitcherTransition(
-                                  animation: animation,
-                                  reduceMotion: false,
-                                  alignment: Alignment.bottomRight,
-                                  child: child,
-                                ),
-                                child: showBackToLatest
-                                    ? _backToLatestButton()
-                                    : const SizedBox.shrink(
-                                        key: ValueKey<String>(
-                                          'reading-back-to-latest-empty',
-                                        ),
-                                      ),
-                              ),
-                      ),
-                    ],
-                  ),
-                );
-              },
-            ),
-          ),
+        _buildBottomOverlay(
+          context,
+          theme,
+          _motion,
+          primary,
+          showBackToLatest,
         ),
       ],
     );
   }
 }
 
-/// 胶囊出现/退出的淡入与轻缩放：退出阶段立即停止命中与语义，避免点击到
-/// 已在淡出的旧胶囊；减少动态效果时只做即时切换。
 final class _CapsuleSwitcherTransition extends StatelessWidget {
   const _CapsuleSwitcherTransition({
     required this.animation,
@@ -1832,9 +1515,7 @@ final class _CapsuleSwitcherTransition extends StatelessWidget {
   }
 }
 
-/// 段背景绘制器：按每段在段落里的文字盒子画圆角半透明背景。
-///
-/// 公开字段仅用于测试检查选中/悬停状态，不改变绘制语义。
+/// 段背景绘制器：按每段在段落里的文字盒画圆角半透明背景。
 final class SegmentBackgroundPainter extends CustomPainter {
   SegmentBackgroundPainter({
     required this.paragraphKey,
@@ -1857,8 +1538,6 @@ final class SegmentBackgroundPainter extends CustomPainter {
   final Set<String> selected;
   final String? pressedId;
   final String? hoveredId;
-
-  /// 当前播放位置命中的段 ID；与选中、处理状态分别叠加，互不吞并。
   final String? playbackId;
   final Color playbackColor;
   final Color selectionColor;
@@ -1870,61 +1549,42 @@ final class SegmentBackgroundPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    final RenderObject? object = paragraphKey.currentContext
-        ?.findRenderObject();
-    if (object is! RenderParagraph || !object.attached) {
-      return;
-    }
+    final RenderObject? object =
+        paragraphKey.currentContext?.findRenderObject();
+    if (object is! RenderParagraph || !object.attached) return;
     final Paint fillPaint = Paint()..style = PaintingStyle.fill;
     for (final contract.SegmentView segment in flow.segments) {
       final int? start = flow.starts[segment.segment.id];
       final int length = segment.visibleText.length;
-      if (start == null || length <= 0) {
-        continue;
-      }
+      if (start == null || length <= 0) continue;
       final bool isSelected = selected.contains(segment.segment.id);
       final bool isPlaying = playbackId == segment.segment.id;
       final bool isPressed = !isSelected && pressedId == segment.segment.id;
       final bool isHovered =
           !isSelected && !isPressed && hoveredId == segment.segment.id;
-      final int? failure = flow.failures[segment.segment.id];
-      Color? statusFill;
-      if (failure == 0) {
-        // 处理失败：主题错误红做底色，不再描边。
-        statusFill = errorColor.withValues(alpha: 0.24);
-      } else if (failure == 1) {
-        // 重新识别失败：可重试警告色。
-        statusFill = warningColor.withValues(alpha: 0.22);
-      } else if (failure == 2) {
-        // 重新识别中：中性进度色，不当作失败。
-        statusFill = progressColor.withValues(alpha: 0.30);
-      }
-      final Color? feedbackFill = isPressed
-          ? pressColor
-          : isHovered
-          ? hoverColor
-          : null;
+      final Color? statusFill = switch (flow.failures[segment.segment.id]) {
+        0 => errorColor.withValues(alpha: 0.24),
+        1 => warningColor.withValues(alpha: 0.22),
+        2 => progressColor.withValues(alpha: 0.30),
+        _ => null,
+      };
+      final Color? feedbackFill =
+          isPressed ? pressColor : (isHovered ? hoverColor : null);
       if (statusFill == null &&
           feedbackFill == null &&
           !isSelected &&
           !isPlaying) {
-        // 普通 idle 不绘制任何背景。
         continue;
       }
       final List<Rect> lines = _lineRects(object, start, length);
-      if (lines.isEmpty) {
-        continue;
-      }
+      if (lines.isEmpty) continue;
       final Path shape = _buildShape(lines);
-      if (shape.getBounds().isEmpty) {
-        continue;
-      }
+      if (shape.getBounds().isEmpty) continue;
       if (statusFill != null) {
         fillPaint.color = statusFill;
         canvas.drawPath(shape, fillPaint);
       }
       if (isPlaying) {
-        // 播放高亮叠在处理状态之上、选择色之下；三种颜色与强度互不相同。
         fillPaint.color = playbackColor;
         canvas.drawPath(shape, fillPaint);
       }
@@ -1933,18 +1593,13 @@ final class SegmentBackgroundPainter extends CustomPainter {
         canvas.drawPath(shape, fillPaint);
       }
       if (isSelected) {
-        // 选中色叠在状态底色之上：既有更明显的选择色，失败/处理中仍可辨别。
         fillPaint.color = selectionColor;
         canvas.drawPath(shape, fillPaint);
       }
     }
   }
 
-  /// 同段按文字行取盒体，同一行的多个片段（双向文字等）合并为一个行矩形。
-  ///
-  /// 多行段的首行只把左侧收在文字起点、末行只把右侧收在文字终点，避免盖住
-  /// 同一行前后相邻段的文字；首行右侧与中间行都取整行内容宽度，末行左侧与
-  /// 中间行取内容左边界，于是共享边在轮廓里是直线。单行段两侧都收在文字上。
+  /// 同段按文字行取盒体，同一行多个片段合并；多行首末行按文字收边。
   static List<Rect> _lineRects(
     RenderParagraph paragraph,
     int start,
@@ -1955,9 +1610,7 @@ final class SegmentBackgroundPainter extends CustomPainter {
       boxHeightStyle: ui.BoxHeightStyle.includeLineSpacingMiddle,
       boxWidthStyle: ui.BoxWidthStyle.tight,
     );
-    if (raw.isEmpty) {
-      return const <Rect>[];
-    }
+    if (raw.isEmpty) return const <Rect>[];
     final List<Rect> sorted = <Rect>[
       for (final TextBox box in raw) box.toRect(),
     ]..sort((Rect a, Rect b) {
@@ -1973,28 +1626,22 @@ final class SegmentBackgroundPainter extends CustomPainter {
       }
     }
     if (lines.length > 1) {
-      final double contentLeft = 0;
-      final double contentRight = paragraph.size.width;
+      final double width = paragraph.size.width;
       final int last = lines.length - 1;
       lines[0] = Rect.fromLTRB(
         lines[0].left,
         lines[0].top + 1.5,
-        contentRight,
+        width,
         lines[0].bottom - 1.5,
       );
       lines[last] = Rect.fromLTRB(
-        contentLeft,
+        0,
         lines[last].top,
         lines[last].right,
         lines[last].bottom,
       );
-      for (int index = 1; index < last; index++) {
-        lines[index] = Rect.fromLTRB(
-          contentLeft,
-          lines[index].top,
-          contentRight,
-          lines[index].bottom,
-        );
+      for (int i = 1; i < last; i++) {
+        lines[i] = Rect.fromLTRB(0, lines[i].top, width, lines[i].bottom);
       }
     }
     return lines;
@@ -2005,76 +1652,63 @@ final class SegmentBackgroundPainter extends CustomPainter {
     RenderParagraph paragraph,
     int start,
     int length,
-  ) => _lineRects(paragraph, start, length);
+  ) =>
+      _lineRects(paragraph, start, length);
 
   @visibleForTesting
   static Path debugShape(List<Rect> lines) => _buildShape(lines);
 
-  /// 把同段所有行盒连成一条连续轮廓：只在最外侧四角收 4px 圆角。
-  ///
-  /// 行与行共享水平切线，中段左右边形成直线，既没有逐行圆角也没有接缝；
-  /// 首行左侧与末行右侧不横向扩张，避免覆盖不属于该段的相邻文字。
+  /// 同段所有行盒连成一条连续轮廓，只在最外侧四角收 4px 圆角。
   static Path _buildShape(List<Rect> lines) {
     final int count = lines.length;
-    if (count == 0) {
-      return Path();
-    }
+    if (count == 0) return Path();
     const double edgeInset = 1.5;
     const double horizontalPad = 3.5;
     const double cornerRadius = 4;
-
-    final List<double> tops = List<double>.filled(count, 0);
-    final List<double> bottoms = List<double>.filled(count, 0);
-    for (int index = 0; index < count; index++) {
-      tops[index] = lines[index].top;
-      bottoms[index] = lines[index].bottom;
-    }
-    for (int index = 0; index < count - 1; index++) {
-      final double cut = (bottoms[index] + tops[index + 1]) / 2;
-      bottoms[index] = cut;
-      tops[index + 1] = cut;
+    final List<double> tops = <double>[
+      for (final Rect line in lines) line.top,
+    ];
+    final List<double> bottoms = <double>[
+      for (final Rect line in lines) line.bottom,
+    ];
+    for (int i = 0; i < count - 1; i++) {
+      final double cut = (bottoms[i] + tops[i + 1]) / 2;
+      bottoms[i] = cut;
+      tops[i + 1] = cut;
     }
     tops[0] += edgeInset;
     bottoms[count - 1] -= edgeInset;
-    if (bottoms[count - 1] <= tops[0]) {
-      return Path();
-    }
-
-    final List<double> lefts = List<double>.filled(count, 0);
-    final List<double> rights = List<double>.filled(count, 0);
-    for (int index = 0; index < count; index++) {
-      final double leftPad = index == 0 ? 0 : horizontalPad;
-      final double rightPad = index == count - 1 ? 0 : horizontalPad;
-      lefts[index] = lines[index].left - leftPad;
-      rights[index] = lines[index].right + rightPad;
-    }
-
-    // 顺时针轮廓：左上 → 右上 → 逐行沿右侧向下 → 右下 → 逐行沿左侧向上。
+    if (bottoms[count - 1] <= tops[0]) return Path();
+    final List<double> lefts = <double>[
+      for (int i = 0; i < count; i++)
+        lines[i].left - (i == 0 ? 0 : horizontalPad),
+    ];
+    final List<double> rights = <double>[
+      for (int i = 0; i < count; i++)
+        lines[i].right + (i == count - 1 ? 0 : horizontalPad),
+    ];
     final List<Offset> points = <Offset>[
       Offset(lefts[0], tops[0]),
       Offset(rights[0], tops[0]),
     ];
-    for (int index = 0; index < count; index++) {
-      if (index > 0 && (rights[index] - rights[index - 1]).abs() > 0.01) {
-        points.add(Offset(rights[index], tops[index]));
+    for (int i = 0; i < count; i++) {
+      if (i > 0 && (rights[i] - rights[i - 1]).abs() > 0.01) {
+        points.add(Offset(rights[i], tops[i]));
       }
-      points.add(Offset(rights[index], bottoms[index]));
+      points.add(Offset(rights[i], bottoms[i]));
     }
     final int bottomRight = points.length - 1;
     points.add(Offset(lefts[count - 1], bottoms[count - 1]));
     final int bottomLeft = points.length - 1;
     points.add(Offset(lefts[count - 1], tops[count - 1]));
-    for (int index = count - 2; index >= 0; index--) {
-      if ((lefts[index] - lefts[index + 1]).abs() > 0.01) {
-        points.add(Offset(lefts[index], tops[index + 1]));
+    for (int i = count - 2; i >= 0; i--) {
+      if ((lefts[i] - lefts[i + 1]).abs() > 0.01) {
+        points.add(Offset(lefts[i], tops[i + 1]));
       }
-      points.add(Offset(lefts[index], tops[index]));
+      points.add(Offset(lefts[i], tops[i]));
     }
-    // 最后一点回到左上角，与起点重合，交给闭合处理。
     points.removeLast();
-    if (points.length < 3) {
-      return Path();
-    }
+    if (points.length < 3) return Path();
     return _roundedOutline(
       points,
       <int>{0, 1, bottomRight, bottomLeft},
@@ -2082,7 +1716,6 @@ final class SegmentBackgroundPainter extends CustomPainter {
     );
   }
 
-  /// 只给 [rounded] 指定的顶点做圆角，其余顶点保持直角。
   static Path _roundedOutline(
     List<Offset> points,
     Set<int> rounded,
@@ -2090,23 +1723,21 @@ final class SegmentBackgroundPainter extends CustomPainter {
   ) {
     final int count = points.length;
     final Path path = Path();
-    for (int index = 0; index < count; index++) {
-      final Offset current = points[index];
-      final Offset previous = points[(index - 1 + count) % count];
-      final Offset next = points[(index + 1) % count];
-      if (rounded.contains(index)) {
+    for (int i = 0; i < count; i++) {
+      final Offset current = points[i];
+      final Offset previous = points[(i - 1 + count) % count];
+      final Offset next = points[(i + 1) % count];
+      if (rounded.contains(i)) {
         final Offset incoming = previous - current;
         final Offset outgoing = next - current;
         final double incomingLength = incoming.distance;
         final double outgoingLength = outgoing.distance;
         if (incomingLength > 0.01 && outgoingLength > 0.01) {
-          final double corner = math.min(
-            radius,
-            math.min(incomingLength, outgoingLength) / 2,
-          );
+          final double corner =
+              math.min(radius, math.min(incomingLength, outgoingLength) / 2);
           final Offset start = current + incoming / incomingLength * corner;
           final Offset end = current + outgoing / outgoingLength * corner;
-          if (index == 0) {
+          if (i == 0) {
             path.moveTo(start.dx, start.dy);
           } else {
             path.lineTo(start.dx, start.dy);
@@ -2115,7 +1746,7 @@ final class SegmentBackgroundPainter extends CustomPainter {
           continue;
         }
       }
-      if (index == 0) {
+      if (i == 0) {
         path.moveTo(current.dx, current.dy);
       } else {
         path.lineTo(current.dx, current.dy);
@@ -2126,22 +1757,21 @@ final class SegmentBackgroundPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(covariant SegmentBackgroundPainter oldDelegate) =>
-      oldDelegate.flow != flow ||
-      !setEquals(oldDelegate.selected, selected) ||
-      oldDelegate.pressedId != pressedId ||
-      oldDelegate.hoveredId != hoveredId ||
-      oldDelegate.playbackId != playbackId ||
-      oldDelegate.playbackColor != playbackColor ||
-      oldDelegate.selectionColor != selectionColor ||
-      oldDelegate.pressColor != pressColor ||
-      oldDelegate.hoverColor != hoverColor ||
-      oldDelegate.errorColor != errorColor ||
-      oldDelegate.warningColor != warningColor ||
-      oldDelegate.progressColor != progressColor;
+  bool shouldRepaint(covariant SegmentBackgroundPainter old) =>
+      old.flow != flow ||
+      !setEquals(old.selected, selected) ||
+      old.pressedId != pressedId ||
+      old.hoveredId != hoveredId ||
+      old.playbackId != playbackId ||
+      old.playbackColor != playbackColor ||
+      old.selectionColor != selectionColor ||
+      old.pressColor != pressColor ||
+      old.hoverColor != hoverColor ||
+      old.errorColor != errorColor ||
+      old.warningColor != warningColor ||
+      old.progressColor != progressColor;
 }
 
-/// 阅读位置锚点：段 ID 与它到视口顶部的距离。
 final class _ReaderAnchor {
   const _ReaderAnchor(this.segmentId, this.offset);
 
