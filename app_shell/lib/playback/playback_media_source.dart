@@ -1,7 +1,5 @@
 /// 从原生录音目录取得真实媒体路径并生成播放计划。
-///
-/// 原生 `recordings.list` 仍是唯一权威；本模块不接收 Flutter 传入路径，也不反写索引。
-/// 播放位置使用原生块的 `capturedStartMs/capturedEndMs`（不含暂停间隙）。
+/// 原生 `recordings.list` 是唯一权威；本模块不接收 Flutter 传入路径，也不反写索引。
 library;
 
 import 'package:flutter/services.dart';
@@ -34,9 +32,6 @@ final class PlaybackSourceException implements Exception {
 }
 
 /// 生产实现：读取 `recordings.list`，过滤会话/块并裁剪到请求区间。
-///
-/// 目录访问、可播块转换与计划校验集中在这里：任何调用方（回听控制器、
-/// `SessionOperations`）都拿到同一份 [PlaybackSourceException] 稳定错误码。
 final class NativePlaybackMediaSource implements PlaybackMediaSource {
   NativePlaybackMediaSource({PlatformInvoker? invoker})
     : _invoker = invoker ?? MethodChannelPlatformInvoker();
@@ -52,12 +47,11 @@ final class NativePlaybackMediaSource implements PlaybackMediaSource {
   }) async {
     final RecordingCatalog catalog;
     try {
-      final Object? raw = await _invoker.invoke(PlatformMethods.recordingsList);
-      catalog = RecordingCatalog.parse(raw);
-    } on PlaybackSourceException {
-      rethrow;
+      catalog = RecordingCatalog.parse(
+        await _invoker.invoke(PlatformMethods.recordingsList),
+      );
     } on PlatformException catch (error) {
-      // 原生错误码原样透传（如 RECORDINGS_UNAVAILABLE），不再包成通用字符串。
+      // 原生错误码原样透传（如 RECORDINGS_UNAVAILABLE）。
       throw PlaybackSourceException(error.code, error.message ?? '读取录音目录失败');
     } on MissingPluginException {
       throw const PlaybackSourceException(
@@ -82,7 +76,7 @@ final class NativePlaybackMediaSource implements PlaybackMediaSource {
         '未知录音会话，无法播放',
       );
     }
-    // 录音/停止中不能回听；暂停态由上层决定（可听已封存块），这里不改既有语义。
+    // 录音/停止中不能回听；暂停态由上层决定（可听已封存块）。
     if (entry.state == SessionState.recording ||
         entry.state == SessionState.stopping) {
       throw const PlaybackSourceException(
@@ -135,22 +129,18 @@ final class NativePlaybackMediaSource implements PlaybackMediaSource {
     RecordingChunk chunk,
     int index,
     String sessionId,
-  ) {
-    final ChunkState state =
-        chunk.state == ChunkState.sealed && chunk.path == null
+  ) => AudioChunkRecord(
+    id: chunk.chunkId,
+    sessionId: sessionId,
+    chunkSeq: index,
+    state: chunk.state == ChunkState.sealed && chunk.path == null
         ? ChunkState.corrupt
-        : chunk.state;
-    return AudioChunkRecord(
-      id: chunk.chunkId,
-      sessionId: sessionId,
-      chunkSeq: index,
-      state: state,
-      createdAtUtcMs: 0,
-      tempPath: '',
-      finalPath: chunk.path,
-      capturedStartMs: chunk.capturedStartMs,
-      capturedEndMs: chunk.capturedEndMs,
-      checksum: chunk.checksum,
-    );
-  }
+        : chunk.state,
+    createdAtUtcMs: 0,
+    tempPath: '',
+    finalPath: chunk.path,
+    capturedStartMs: chunk.capturedStartMs,
+    capturedEndMs: chunk.capturedEndMs,
+    checksum: chunk.checksum,
+  );
 }

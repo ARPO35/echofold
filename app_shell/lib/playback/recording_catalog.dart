@@ -1,8 +1,5 @@
 /// 原生录音目录的只读 DTO 与严格解析。
-///
-/// 原生 `FileSessionStore` / `FileChunkRepository` 是录音权威；这里只按
-/// `recordings.list` 契约投影会话与块，不接收、不反写路径。字段缺失或类型不符
-/// 一律抛 [FormatException]，避免把坏数据当成可播放/可导出。
+/// 字段缺失或类型不符一律抛 [FormatException]，避免把坏数据当成可播放/可导出。
 library;
 
 import '../domain/models.dart';
@@ -20,7 +17,6 @@ final class RecordingChunk {
   });
 
   final String chunkId;
-
   /// 只有已封存且文件仍存在的块才有绝对路径；其余为 null。
   final String? path;
   final ChunkState state;
@@ -28,9 +24,6 @@ final class RecordingChunk {
   final int? capturedEndMs;
   final int? bytes;
   final String? checksum;
-
-  /// 原生已验证可播放：密封且给出路径。
-  bool get playable => state == ChunkState.sealed && path != null;
 
   /// 严格解析一个块；未知状态或缺少标识即异常。
   static RecordingChunk parse(Object? raw) {
@@ -64,11 +57,9 @@ final class RecordingCatalogEntry {
   });
 
   final String sessionId;
-
   /// 原生 `SessionStatus` 原值；[state] 负责严格映射。
   final String status;
   final int createdAtUtcMs;
-
   /// 原生索引报告的有效采集音频总长（不含暂停间隙）。
   final int capturedMs;
   final List<RecordingChunk> chunks;
@@ -81,22 +72,15 @@ final class RecordingCatalogEntry {
       state == SessionState.paused ||
       state == SessionState.stopping;
 
-  int get audioBytes =>
-      chunks.fold(0, (int sum, RecordingChunk chunk) => sum + (chunk.bytes ?? 0));
-
-  RecordingChunk? chunkById(String id) {
-    for (final RecordingChunk chunk in chunks) {
-      if (chunk.chunkId == id) return chunk;
-    }
-    return null;
-  }
+  int get audioBytes => chunks.fold(
+    0,
+    (int sum, RecordingChunk chunk) => sum + (chunk.bytes ?? 0),
+  );
 
   static RecordingCatalogEntry parse(Object? raw) {
     final Map<Object?, Object?> map = _asMap(raw, 'session');
     final Object? chunksRaw = map['chunks'];
-    if (chunksRaw is! List) {
-      throw const FormatException('会话 chunks 必须是数组');
-    }
+    if (chunksRaw is! List) throw const FormatException('会话 chunks 必须是数组');
     return RecordingCatalogEntry(
       sessionId: _requireString(map, 'sessionId'),
       status: _requireString(map, 'status'),
@@ -154,9 +138,7 @@ final class RecordingCatalog {
 }
 
 Map<Object?, Object?> _asMap(Object? raw, String label) {
-  if (raw is! Map) {
-    throw FormatException('$label 必须是对象');
-  }
+  if (raw is! Map) throw FormatException('$label 必须是对象');
   return raw;
 }
 
@@ -171,25 +153,19 @@ String _requireString(Map<Object?, Object?> map, String key) {
 String? _optionalString(Map<Object?, Object?> map, String key) {
   final Object? value = map[key];
   if (value == null) return null;
-  if (value is! String) {
-    throw FormatException('$key 必须是字符串或 null');
-  }
+  if (value is! String) throw FormatException('$key 必须是字符串或 null');
   return value;
 }
 
 int _requireInt(Map<Object?, Object?> map, String key) {
   final Object? value = map[key];
-  if (value is! int) {
-    throw FormatException('$key 必须是整数');
-  }
+  if (value is! int) throw FormatException('$key 必须是整数');
   return value;
 }
 
 int? _optionalInt(Map<Object?, Object?> map, String key) {
   final Object? value = map[key];
   if (value == null) return null;
-  if (value is! int) {
-    throw FormatException('$key 必须是整数或 null');
-  }
+  if (value is! int) throw FormatException('$key 必须是整数或 null');
   return value;
 }

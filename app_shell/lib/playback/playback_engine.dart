@@ -1,8 +1,5 @@
-/// 回听音频引擎边界。
-///
-/// 生产实现用 just_audio（Android ExoPlayer）。普通倍速走 ExoPlayer 的
-/// `PlaybackParameters(speed)`，pitch 保持 1.0，因此 1/1.5/2/3x 只改变时长不改变音高；
-/// 真搓碟的变频/倒放由原生 PCM 通路单独负责，二者互斥。
+/// 回听音频引擎边界：普通倍速走 just_audio（ExoPlayer）保音高；
+/// 真搓碟的变频/倒放由原生 PCM 通路负责，二者互斥。
 library;
 
 import 'dart:async';
@@ -15,9 +12,8 @@ import 'playback_timeline.dart';
 
 /// 已加载的播放计划与时间轴。
 final class LoadedPlayback {
-  const LoadedPlayback(this.plan, this.timeline);
+  const LoadedPlayback(this.timeline);
 
-  final PlaybackPlan plan;
   final PlaybackTimeline timeline;
 }
 
@@ -26,14 +22,12 @@ abstract interface class PlaybackAudioEngine {
   /// 原录音绝对毫秒位置流；只在播放/seek 时推送，不按帧轮询。
   Stream<int> get positionSessionMs;
 
-  /// 播放态流。
   Stream<bool> get playing;
 
   int get positionMs;
 
   bool get isPlaying;
 
-  /// 载入计划并把位置放到 [initialSessionMs]；不自动播放。
   Future<LoadedPlayback> load(
     PlaybackPlan plan, {
     required int initialSessionMs,
@@ -70,6 +64,9 @@ final class JustAudioPlaybackEngine implements PlaybackAudioEngine {
   bool _sessionConfigured = false;
   int _reportedSessionMs = 0;
 
+  /// just_audio 在 completed 时仍报告 playing=true；单独跟踪完成态，避免 EOF 呈现成播放中。
+  bool _completed = false;
+
   @override
   Stream<int> get positionSessionMs => _positionController.stream;
 
@@ -80,7 +77,7 @@ final class JustAudioPlaybackEngine implements PlaybackAudioEngine {
   int get positionMs => _reportedSessionMs;
 
   @override
-  bool get isPlaying => _player.playing;
+  bool get isPlaying => _player.playing && !_completed;
 
   @override
   Future<LoadedPlayback> load(
@@ -124,11 +121,14 @@ final class JustAudioPlaybackEngine implements PlaybackAudioEngine {
     }
     _reportedSessionMs = location.sessionMs;
     _positionController.add(_reportedSessionMs);
-    return LoadedPlayback(plan, timeline);
+    return LoadedPlayback(timeline);
   }
 
   @override
-  Future<void> play() => _player.play();
+  Future<void> play() {
+    _completed = false;
+    return _player.play();
+  }
 
   @override
   Future<void> pause() => _player.pause();
@@ -171,7 +171,7 @@ final class JustAudioPlaybackEngine implements PlaybackAudioEngine {
     await _player.dispose();
   }
 
-  /// 串行化会替换播放源的载入/卸载：退出或换会话时旧载入绝不能覆盖新会话。
+  /// 串行化会替换播放源的载入/卸载：旧载入绝不能覆盖新会话。
   Future<T> _enqueue<T>(Future<T> Function() action) {
     final Completer<T> completer = Completer<T>();
     _operations = _operations.then((_) async {
@@ -188,41 +188,40 @@ final class JustAudioPlaybackEngine implements PlaybackAudioEngine {
     for (final StreamSubscription<Object?> subscription in _subscriptions) {
       unawaited(subscription.cancel());
     }
-    _subscriptions.clear();
-    _subscriptions.add(_player.positionStream.listen(_onPosition));
-    _subscriptions.add(
-      _player.currentIndexStream.listen((int? index) {
-        if (index != null) _currentIndex = index;
-      }),
-    );
-    _subscriptions.add(
-      _player.playerStateStream.listen((PlayerState state) {
-        _playingController.add(state.playing);
-        if (state.processingState == ProcessingState.completed) {
-          final PlaybackTimeline? timeline = _timeline;
-          if (timeline != null && !timeline.isEmpty) {
-            _reportedSessionMs = timeline.lastPlayableMs;
-            _positionController.add(_reportedSessionMs);
+    _subscriptions
+      ..clear()
+      ..add(_player.positionStream.listen(_onPosition))
+      ..add(
+        _player.currentIndexStream.listen((int? index) {
+          if (index != null) _currentIndex = index;
+        }),
+      )
+      ..add(
+        _player.playerStateStream.listen((PlayerState state) {
+          _playingController.add(state.playing);
+          if (state.processingState == ProcessingState.completed) {
+            final PlaybackTimeline? timeline = _timeline;
+            if (timeline != null && !timeline.isEmpty) {
+              _reportedSessionMs = timeline.lastPlayableMs;
+              _positionController.add(_reportedSessionMs);
+            }
           }
-        }
-      }),
-    );
+        }),
+      );
   }
 
   void _onPosition(Duration position) {
     final PlaybackTimeline? timeline = _timeline;
     if (timeline == null || timeline.isEmpty) return;
-    final int index = _currentIndex;
     final List<PlaybackClip> clips = timeline.plan.clips;
-    if (index < 0 || index >= clips.length) return;
-    final PlaybackClip clip = clips[index];
+    if (_currentIndex < 0 || _currentIndex >= clips.length) return;
+    final PlaybackClip clip = clips[_currentIndex];
     final int within = position.inMilliseconds.clamp(0, clip.durationMs);
     final int sessionMs = (clip.sessionStartMs + within).clamp(
       clip.sessionStartMs,
       clip.sessionEndMs,
     );
-    // 跨块瞬间可能先收到新块 position=0 而后才更新 currentIndex；按旧块换算会得到
-    // 文件本地起点。播放中大幅回退一律忽略，等索引追上后再接受新位置。
+    // 跨块瞬间可能先收到新块 position=0 而后才更新 currentIndex；播放中大幅回退忽略。
     if (_player.playing && sessionMs < _reportedSessionMs - 400) return;
     if (sessionMs == _reportedSessionMs) return;
     _reportedSessionMs = sessionMs;

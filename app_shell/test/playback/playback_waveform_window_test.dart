@@ -58,7 +58,7 @@ final class _FakeEngine implements PlaybackAudioEngine {
   }) async {
     final PlaybackTimeline timeline = PlaybackTimeline(plan);
     position = timeline.locate(initialSessionMs).sessionMs;
-    return LoadedPlayback(plan, timeline);
+    return LoadedPlayback(timeline);
   }
 
   @override

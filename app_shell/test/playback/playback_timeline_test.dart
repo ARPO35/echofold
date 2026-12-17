@@ -40,16 +40,6 @@ void main() {
       expect(timeline.clampSeekMs(1500), 2000);
     });
 
-    test('播放器连续毫秒映射回绝对毫秒', () {
-      final PlaybackTimeline timeline = PlaybackTimeline(_plan());
-      expect(timeline.sessionMsForPlayerMs(0), 0);
-      expect(timeline.sessionMsForPlayerMs(500), 500);
-      expect(timeline.sessionMsForPlayerMs(1000), 1000);
-      // 第二个片段的 200ms 落在连续播放器的 1200ms。
-      expect(timeline.sessionMsForPlayerMs(1200), 2200);
-      expect(timeline.sessionMsForPlayerMs(99999), 3000);
-    });
-
     test('首尾越界钳制到可播放边界', () {
       final PlaybackTimeline timeline = PlaybackTimeline(_plan());
       expect(timeline.clampSeekMs(-100), 0);

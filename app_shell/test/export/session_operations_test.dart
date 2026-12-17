@@ -8,9 +8,6 @@ import 'package:echofold_app/diagnostics/platform_invoker.dart';
 import 'package:echofold_app/export/export_destination.dart';
 import 'package:echofold_app/export/session_operations.dart';
 import 'package:echofold_app/native/asr_event.dart';
-import 'package:echofold_app/playback/playback_driver.dart';
-import 'package:echofold_app/playback/playback_planner.dart';
-import 'package:echofold_app/playback/session_playback_service.dart';
 import 'package:echofold_app/playback/recording_catalog.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -80,28 +77,11 @@ final class _FakeSaver implements ExportDestinationSaver {
   }
 }
 
-final class _FakeDriver implements PlaybackDriver {
-  final List<PlaybackPlan> plans = <PlaybackPlan>[];
-  bool disposed = false;
-
-  @override
-  Future<void> play(PlaybackPlan plan) async => plans.add(plan);
-
-  @override
-  Future<void> stop() async {}
-
-  @override
-  Future<void> dispose() async {
-    disposed = true;
-  }
-}
-
 void main() {
   late EchoDatabase database;
   late TranscriptStore store;
   late _FakeInvoker invoker;
   late _FakeSaver saver;
-  late _FakeDriver driver;
   late Directory tempDir;
   late SessionOperations operations;
 
@@ -110,19 +90,15 @@ void main() {
     store = TranscriptStore(database);
     invoker = _FakeInvoker();
     saver = _FakeSaver();
-    driver = _FakeDriver();
     tempDir = await Directory.systemTemp.createTemp('echofold-export-test');
     operations = SessionOperations(
       database: database,
       invoker: invoker,
-      playback: driver,
       saver: saver,
       tempDirectory: () async => tempDir,
       nowUtc: () => DateTime.fromMillisecondsSinceEpoch(1762800000000, isUtc: true),
       newExportId: () => '123e4567-e89b-42d3-a456-426614174000',
     );
-    invoker.handlers['recording.snapshot'] =
-        () async => <String, Object?>{'sessionId': null, 'status': 'IDLE'};
   });
 
   tearDown(() async {
@@ -157,37 +133,18 @@ void main() {
 
   Map<Object?, Object?> catalog({
     List<String> deleted = const <String>[],
-    String status = 'IDLE',
-    List<Map<String, Object?>> chunks = const <Map<String, Object?>>[],
   }) =>
       <Object?, Object?>{
         'sessions': <Object?>[
           <Object?, Object?>{
             'sessionId': 's1',
-            'status': status,
+            'status': 'IDLE',
             'createdAtUtcMs': 1762800000000,
             'capturedMs': 120000,
-            'chunks': chunks,
+            'chunks': const <Object?>[],
           },
         ],
         'deletedSessionIds': deleted,
-      };
-
-  Map<String, Object?> sealedChunk(
-    String chunkId, {
-    int start = 0,
-    int end = 60000,
-    String path = '/data/chunk.m4a',
-    String state = 'SEALED',
-  }) =>
-      <String, Object?>{
-        'chunkId': chunkId,
-        'path': state == 'SEALED' ? path : null,
-        'state': state,
-        'capturedStartMs': start,
-        'capturedEndMs': end,
-        'bytes': 1024,
-        'checksum': 'sum',
       };
 
   group('loadSessions', () {
@@ -335,184 +292,6 @@ void main() {
           .getSingle()
           .then((row) => row.read<int>('n'));
       expect(sessions, 0);
-    });
-  });
-
-  group('dispose', () {
-    test('释放注入的播放驱动', () async {
-      await operations.dispose();
-      expect(driver.disposed, isTrue);
-    });
-
-    test('dispose 后迟到的回听请求以 PLAYBACK_FAILED 失败且不复活播放器', () async {
-      await store.append(finalEvent());
-      invoker.handlers['recordings.list'] = () async => catalog(
-            chunks: <Map<String, Object?>>[
-              sealedChunk('c0', start: 0, end: 60000, path: '/data/c0.m4a'),
-              sealedChunk('c1', start: 60000, end: 120000, path: '/data/c1.m4a'),
-            ],
-          );
-      final SessionOperations lazy = SessionOperations(
-        database: database,
-        invoker: invoker,
-        saver: saver,
-        tempDirectory: () async => tempDir,
-      );
-      await lazy.dispose();
-
-      await expectLater(
-        lazy.playSegment('s1', 'f1'),
-        throwsA(isA<PlaybackException>()
-            .having((PlaybackException error) => error.code, 'code', 'PLAYBACK_FAILED')
-            .having(
-              (PlaybackException error) => error.message,
-              'message',
-              contains('播放器已释放'),
-            )),
-      );
-    });
-  });
-
-  group('playSegment', () {
-    test('跨暂停的两个密封块只含实际音频片段，不含暂停静音', () async {
-      await store.append(finalEvent());
-      invoker.handlers['recordings.list'] = () async => catalog(
-            chunks: <Map<String, Object?>>[
-              sealedChunk('c0', start: 0, end: 60000, path: '/data/c0.m4a'),
-              sealedChunk('c1', start: 60000, end: 120000, path: '/data/c1.m4a'),
-            ],
-          );
-
-      final PlaybackRun run = await operations.playSegment('s1', 'f1');
-
-      expect(run.complete, isTrue);
-      expect(run.unavailable, isEmpty);
-      final PlaybackPlan plan = driver.plans.single;
-      expect(plan.clips, hasLength(2));
-      expect(plan.clips[0].path, '/data/c0.m4a');
-      expect(plan.clips[0].startMs, 0);
-      expect(plan.clips[0].endMs, 60000);
-      expect(plan.clips[1].path, '/data/c1.m4a');
-      expect(plan.clips[1].startMs, 0);
-      expect(plan.clips[1].endMs, 60000);
-      expect(plan.totalDurationMs, 120000);
-    });
-
-    test('录音进行中拒绝回听且不启动播放', () async {
-      await store.append(finalEvent());
-      invoker.handlers['recording.snapshot'] = () async => <String, Object?>{
-            'sessionId': 's1',
-            'status': 'RECORDING',
-          };
-
-      await expectLater(
-        operations.playSegment('s1', 'f1'),
-        throwsA(isA<PlaybackException>().having(
-          (PlaybackException error) => error.code,
-          'code',
-          'SESSION_ACTIVE',
-        )),
-      );
-      expect(driver.plans, isEmpty);
-    });
-
-    test('段不存在时不访问原生目录', () async {
-      await expectLater(
-        operations.playSegment('s1', 'missing'),
-        throwsA(isA<PlaybackException>().having(
-          (PlaybackException error) => error.code,
-          'code',
-          'SEGMENT_NOT_FOUND',
-        )),
-      );
-      expect(invoker.calls, isEmpty);
-    });
-
-    test('无密封块或缺路径时报明确错误', () async {
-      await store.append(finalEvent());
-      invoker.handlers['recordings.list'] = () async => catalog(
-            chunks: <Map<String, Object?>>[sealedChunk('c0', state: 'OPEN')],
-          );
-      await expectLater(
-        operations.playSegment('s1', 'f1'),
-        throwsA(isA<PlaybackException>().having(
-          (PlaybackException error) => error.code,
-          'code',
-          'NO_AUDIO',
-        )),
-      );
-
-      invoker.handlers['recordings.list'] = () async => catalog(
-            chunks: <Map<String, Object?>>[
-              <String, Object?>{
-                'chunkId': 'c0',
-                'path': null,
-                'state': 'SEALED',
-                'capturedStartMs': 0,
-                'capturedEndMs': 60000,
-                'bytes': 1024,
-                'checksum': 'sum',
-              },
-            ],
-          );
-      await expectLater(
-        operations.playSegment('s1', 'f1'),
-        throwsA(isA<PlaybackException>().having(
-          (PlaybackException error) => error.code,
-          'code',
-          'NO_AUDIO',
-        )),
-      );
-      expect(driver.plans, isEmpty);
-    });
-
-    test('部分块损坏时仍播放可验证片段并报告缺口', () async {
-      await store.append(finalEvent());
-      invoker.handlers['recordings.list'] = () async => catalog(
-            chunks: <Map<String, Object?>>[
-              sealedChunk('c0', start: 0, end: 60000, path: '/data/c0.m4a'),
-              sealedChunk('c1', start: 60000, end: 120000, state: 'CORRUPT'),
-            ],
-          );
-
-      final PlaybackRun run = await operations.playSegment('s1', 'f1');
-      expect(run.complete, isFalse);
-      expect(run.unavailable, hasLength(1));
-      expect(run.unavailable.single.startMs, 60000);
-      expect(run.unavailable.single.endMs, 120000);
-      expect(driver.plans.single.clips, hasLength(1));
-    });
-
-    test('目录缺少会话时报会话不存在', () async {
-      await store.append(finalEvent());
-      invoker.handlers['recordings.list'] =
-          () async => <Object?, Object?>{'sessions': <Object?>[], 'deletedSessionIds': <Object?>[]};
-      await expectLater(
-        operations.playSegment('s1', 'f1'),
-        throwsA(isA<PlaybackException>().having(
-          (PlaybackException error) => error.code,
-          'code',
-          'SESSION_NOT_FOUND',
-        )),
-      );
-    });
-
-    test('快照通道不可用时目录内的暂停会话仍拒绝回听', () async {
-      await store.append(finalEvent());
-      // 移除快照处理器：fake invoker 抛 MissingPluginException，走目录兜底。
-      invoker.handlers.remove('recording.snapshot');
-      invoker.handlers['recordings.list'] =
-          () async => catalog(status: 'PAUSED');
-
-      await expectLater(
-        operations.playSegment('s1', 'f1'),
-        throwsA(isA<PlaybackException>().having(
-          (PlaybackException error) => error.code,
-          'code',
-          'SESSION_ACTIVE',
-        )),
-      );
-      expect(driver.plans, isEmpty);
     });
   });
 

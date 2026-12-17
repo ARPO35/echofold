@@ -44,7 +44,6 @@ void main() {
     expect(entry.chunks.single.path, '/data/c0.m4a');
     expect(entry.chunks.single.bytes, 1024);
     expect(entry.audioBytes, 1024);
-    expect(entry.chunkById('c0')!.playable, isTrue);
     expect(catalog.deletedSessionIds, <String>['gone']);
   });
 
@@ -63,7 +62,7 @@ void main() {
     expect(catalog.byId('missing'), isNull);
   });
 
-  test('未密封块必须没有路径也不可播放', () {
+  test('未密封块必须没有路径', () {
     final RecordingCatalog catalog = RecordingCatalog.parse(<Object?, Object?>{
       'sessions': <Object?>[
         session(
@@ -84,7 +83,7 @@ void main() {
     });
     final RecordingChunk chunk = catalog.sessions.single.chunks.single;
     expect(chunk.state, ChunkState.open);
-    expect(chunk.playable, isFalse);
+    expect(chunk.path, isNull);
     expect(chunk.capturedStartMs, isNull);
     expect(chunk.bytes, isNull);
   });

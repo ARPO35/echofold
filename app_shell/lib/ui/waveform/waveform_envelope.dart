@@ -1,8 +1,6 @@
 /// 录音与回放共用的双边连续振幅包络几何与固定渐隐绘制。
-///
-/// 两处波形都使用同一条映射：`x = anchor + (capturedEndMs - positionMs) * pixelsPerMs`。
-/// 录音把锚点放在最右侧（最新采集点），回放把锚点放在播放光标；路径只按采样时间
-/// 建一次几何，滚动/搓碟时仅平移画布，因此不会逐帧重建曲线或出现像素跳动。
+/// 映射：`x = anchor + (capturedEndMs - positionMs) * pixelsPerMs`；
+/// 路径只按采样时间建一次几何，滚动/搓碟时仅平移画布。
 library;
 
 import 'dart:math' as math;
@@ -12,11 +10,7 @@ import 'dart:ui';
 import '../../app/app_contract.dart';
 
 /// 构造围绕中线、上下镜像的平滑振幅包络。
-///
-/// 横坐标为 `(capturedEndMs - originMs) * pixelsPerMs`，由调用方平移到屏幕。
-/// - [maxGapMs] > 0 时，相邻样本间隔超过它即断开子路径，保留真实音频缺口；
-///   为 0 时整段连续（录音实时波形没有缺口）。
-/// - [minTickPx] > 0 时，长度为 1 的孤立片段画成最小竖条，避免短录音/单点消失。
+/// maxGapMs > 0 时相邻样本间隔超过它即断开子路径；minTickPx > 0 时孤立片段画成竖条。
 Path buildAmplitudeEnvelope(
   List<AmplitudePoint> points, {
   required double pixelsPerMs,
@@ -41,7 +35,7 @@ Path buildAmplitudeEnvelope(
 
   final int origin = originMs ?? points[start].capturedEndMs;
   final double halfHeight = height / 2;
-  // 每个节点依次保存 x、上边界 y、出段控制点二 y；按需复用，不逐点分配。
+  // 每个节点依次保存 x、上边界 y、出/入段控制点 y；按需复用，不逐点分配。
   final Float64List nodes = Float64List((end - start) * 4);
   int count = 0;
   int? lastTimeMs;
@@ -65,7 +59,7 @@ Path buildAmplitudeEnvelope(
     final double x = (timeMs - origin) * pixelsPerMs;
     if (!x.isFinite) return path;
     final double level = _amplitudeLevel(point);
-    // 列表已按采样时间排序；相同时刻覆盖节点，避免除以零。
+    // 相同时刻覆盖节点，避免除以零。
     if (count > 0 && x == nodes[(count - 1) * 4]) count--;
     final int index = count * 4;
     nodes[index] = x;
@@ -88,17 +82,14 @@ double _amplitudeLevel(AmplitudePoint point) {
   return ((db + 60) / 60).clamp(0.0, 1.0);
 }
 
-/// 固定水平渐隐的包络/基线画笔。
-///
-/// 渐变只随画布尺寸与颜色重建；每帧仅平移路径并裁切成固定画布渐隐，两侧淡出不会
-/// 随采样滚动。双写 [Paint.color] 的透明度用来整体调制强调/冻结。
+/// 固定水平渐隐的包络/基线画笔；每帧仅平移路径并裁切成固定画布渐隐。
 final class WaveformEnvelopePainter {
   WaveformEnvelopePainter({
     required this.color,
     required Size size,
     this.baselineColor,
     this.baselineAlpha = 0.16,
-    this.fadeStops = const <double>[0, 0.2, 0.8, 1],
+    List<double> fadeStops = const <double>[0, 0.2, 0.8, 1],
   }) : baseline = Paint()..strokeWidth = 1,
        envelope = Paint()..style = PaintingStyle.fill {
     if (size.width.isFinite &&
@@ -122,13 +113,10 @@ final class WaveformEnvelopePainter {
   final Color color;
   final Color? baselineColor;
   final double baselineAlpha;
-  final List<double> fadeStops;
   final Paint baseline;
   final Paint envelope;
 
   /// 绘制 [path]；屏幕坐标由 `anchorX + (originMs - positionMs) * pixelsPerMs` 平移得到。
-  ///
-  /// [path] 必须由 [buildAmplitudeEnvelope] 以 [originMs] 为原点生成。
   void paint(
     Canvas canvas,
     Size size, {
@@ -145,8 +133,7 @@ final class WaveformEnvelopePainter {
     );
     canvas.drawLine(Offset(0, mid), Offset(size.width, mid), baseline);
     if (!pixelsPerMs.isFinite || pixelsPerMs <= 0) return;
-    final double translation =
-        anchorX + (originMs - positionMs) * pixelsPerMs;
+    final double translation = anchorX + (originMs - positionMs) * pixelsPerMs;
     if (!translation.isFinite) return;
     // 先按平移后的坐标裁切路径，再恢复画布坐标填充，使渐变固定在画布两侧。
     canvas.save();
@@ -166,24 +153,24 @@ void _emitEnvelopeRun(Path path, Float64List nodes, int count, double height) {
     final int index = i * 4;
     final double startY = nodes[index + 1];
     final double endY = nodes[index + 5];
-    final double thirdWidth = (nodes[index + 4] - nodes[index]) / 3;
+    final double third = (nodes[index + 4] - nodes[index]) / 3;
     final double endSlope = _slope(nodes, i + 1, count);
     final double low = math.min(startY, endY);
     final double high = math.max(startY, endY);
-    // 显式限制控制点，利用 Bézier 凸包性质保证每段不超过端点范围。
-    nodes[index + 2] = (startY + startSlope * thirdWidth).clamp(low, high);
-    nodes[index + 3] = (endY - endSlope * thirdWidth).clamp(low, high);
+    // 限制控制点，利用 Bézier 凸包性质保证每段不超过端点范围。
+    nodes[index + 2] = (startY + startSlope * third).clamp(low, high);
+    nodes[index + 3] = (endY - endSlope * third).clamp(low, high);
     startSlope = endSlope;
   }
 
   path.moveTo(nodes[0], nodes[1]);
   for (int i = 0; i < count - 1; i++) {
     final int index = i * 4;
-    final double thirdWidth = (nodes[index + 4] - nodes[index]) / 3;
+    final double third = (nodes[index + 4] - nodes[index]) / 3;
     path.cubicTo(
-      nodes[index] + thirdWidth,
+      nodes[index] + third,
       nodes[index + 2],
-      nodes[index + 4] - thirdWidth,
+      nodes[index + 4] - third,
       nodes[index + 3],
       nodes[index + 4],
       nodes[index + 5],
@@ -193,12 +180,12 @@ void _emitEnvelopeRun(Path path, Float64List nodes, int count, double height) {
   path.lineTo(nodes[last], height - nodes[last + 1]);
   for (int i = count - 2; i >= 0; i--) {
     final int index = i * 4;
-    final double thirdWidth = (nodes[index + 4] - nodes[index]) / 3;
-    // 复用上边界的控制点，以逆序镜像，保证两侧完全对称。
+    final double third = (nodes[index + 4] - nodes[index]) / 3;
+    // 复用上边界控制点，以逆序镜像，保证两侧完全对称。
     path.cubicTo(
-      nodes[index + 4] - thirdWidth,
+      nodes[index + 4] - third,
       height - nodes[index + 3],
-      nodes[index] + thirdWidth,
+      nodes[index] + third,
       height - nodes[index + 2],
       nodes[index],
       height - nodes[index + 1],
@@ -207,15 +194,9 @@ void _emitEnvelopeRun(Path path, Float64List nodes, int count, double height) {
   path.close();
 }
 
-void _emitTick(
-  Path path,
-  Float64List nodes,
-  double halfHeight,
-  double width,
-) {
+void _emitTick(Path path, Float64List nodes, double halfHeight, double width) {
   final double x = nodes[0];
-  final double upper = nodes[1];
-  final double amplitude = halfHeight - upper;
+  final double amplitude = halfHeight - nodes[1];
   final double halfWidth = width / 2;
   path.addRect(
     Rect.fromLTRB(
