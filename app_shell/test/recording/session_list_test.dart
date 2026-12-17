@@ -68,7 +68,6 @@ void main() {
         body: SessionListPanel(
           app: app,
           admin: app,
-          active: true,
           onOpenSession: opened.add,
         ),
       ),

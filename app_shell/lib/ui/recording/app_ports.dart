@@ -1,7 +1,4 @@
 /// 应用装配端口：把生产服务收敛成可注入的窄接口。
-///
-/// 生产实现直接转调 `SessionOperations`、`SemanticProcessor` 与
-/// `DiagnosticsService`；测试注入记录器/假数据，不复制业务逻辑。
 library;
 
 import '../../diagnostics/diagnostics_service.dart';
@@ -10,11 +7,9 @@ import '../../export/session_operations.dart' as export_ops;
 import '../../intelligence/semantic_processor.dart';
 import '../../playback/recording_catalog.dart';
 
-/// 会话目录、回听、导出与删除。
+/// 会话目录、导出与删除。
 abstract interface class RecordingCatalogPort {
   Future<List<RecordingCatalogEntry>> loadSessions();
-
-  Future<export_ops.PlaybackRun> playSegment(String sessionId, String segmentId);
 
   Future<export_ops.ExportResult> exportSession({
     required String sessionId,
@@ -22,14 +17,9 @@ abstract interface class RecordingCatalogPort {
     bool allowReencode,
   });
 
-  Future<void> cancelExport();
-
   Future<void> deleteSession(String sessionId);
-
-  Future<void> dispose();
 }
 
-/// 生产会话操作适配器。
 final class SessionOperationsPort implements RecordingCatalogPort {
   SessionOperationsPort(this.operations);
 
@@ -37,10 +27,6 @@ final class SessionOperationsPort implements RecordingCatalogPort {
 
   @override
   Future<List<RecordingCatalogEntry>> loadSessions() => operations.loadSessions();
-
-  @override
-  Future<export_ops.PlaybackRun> playSegment(String sessionId, String segmentId) =>
-      operations.playSegment(sessionId, segmentId);
 
   @override
   Future<export_ops.ExportResult> exportSession({
@@ -55,14 +41,7 @@ final class SessionOperationsPort implements RecordingCatalogPort {
       );
 
   @override
-  Future<void> cancelExport() => operations.cancelExport();
-
-  @override
-  Future<void> deleteSession(String sessionId) =>
-      operations.deleteSession(sessionId);
-
-  @override
-  Future<void> dispose() => operations.dispose();
+  Future<void> deleteSession(String sessionId) => operations.deleteSession(sessionId);
 }
 
 /// 分层任务调度的窄接口。
@@ -71,7 +50,6 @@ abstract interface class SemanticProcessingPort {
 
   Future<void> flush(String sessionId, {required int throughCapturedMs});
 
-  /// 手动生成标题：返回 null 表示已提交成功，否则为可见失败原因。
   Future<String?> generateTitle(String sessionId);
 
   Future<void> retry(String sessionId, String segmentId);
@@ -81,7 +59,6 @@ abstract interface class SemanticProcessingPort {
   Future<void> dispose();
 }
 
-/// 生产处理器适配器。
 final class SemanticProcessorPort implements SemanticProcessingPort {
   SemanticProcessorPort(this.processor);
 
@@ -95,12 +72,10 @@ final class SemanticProcessorPort implements SemanticProcessingPort {
       processor.flush(sessionId, throughCapturedMs: throughCapturedMs);
 
   @override
-  Future<String?> generateTitle(String sessionId) =>
-      processor.generateTitle(sessionId);
+  Future<String?> generateTitle(String sessionId) => processor.generateTitle(sessionId);
 
   @override
-  Future<void> retry(String sessionId, String segmentId) =>
-      processor.retry(sessionId, segmentId);
+  Future<void> retry(String sessionId, String segmentId) => processor.retry(sessionId, segmentId);
 
   @override
   void setAsrOverloaded(bool value) => processor.setAsrOverloaded(value);
@@ -118,7 +93,6 @@ abstract interface class DiagnosticsPort {
   Future<String> json();
 }
 
-/// 生产诊断适配器。
 final class DiagnosticsServicePort implements DiagnosticsPort {
   DiagnosticsServicePort(this.service);
 

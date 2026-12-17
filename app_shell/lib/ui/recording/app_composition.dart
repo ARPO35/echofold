@@ -1,7 +1,4 @@
 /// 生产装配：在应用生命周期内只构造一组数据库、处理器、播放/导出、设置与控制器。
-///
-/// 页面重建、切换底部页签、回到前台都不会重新创建这些实例；测试可以绕过本工厂，
-/// 直接注入内存数据库和假平台。
 library;
 
 import '../../data/echo_database.dart';
@@ -35,31 +32,20 @@ RecordingAppController buildProductionAppController({
   final RecordingController recording = recordingController ?? RecordingController();
   final AsrEventBridge bridge = asrBridge ?? AsrEventBridge();
   final SemanticStore semanticStore = SemanticStore(db);
-  final LlmSettings settings =
-      LlmSettings(db, secretStore ?? SecureStorageSecretStore());
-  final SemanticProcessor semanticProcessor = processor ??
-      SemanticProcessor(store: semanticStore, settings: settings);
+  final LlmSettings settings = LlmSettings(db, secretStore ?? SecureStorageSecretStore());
+  final SemanticProcessor semanticProcessor = processor ?? SemanticProcessor(store: semanticStore, settings: settings);
   final SemanticProcessorPort processing = SemanticProcessorPort(semanticProcessor);
   final SessionOperations operations = sessionOperations ??
-      SessionOperations(
-        database: db,
-        invoker: MethodChannelPlatformInvoker(),
-      );
+      SessionOperations(database: db, invoker: MethodChannelPlatformInvoker());
   final DiagnosticsService diagnostics = diagnosticsService ??
-      DiagnosticsService(
-        database: db,
-        invoker: MethodChannelPlatformInvoker(),
-      );
+      DiagnosticsService(database: db, invoker: MethodChannelPlatformInvoker());
   final TranscriptController transcript = TranscriptController(
     bridge: bridge,
     store: TranscriptStore(db),
     onOverload: processing.setAsrOverloaded,
   );
-  // UI 偏好与回听控制器共享同一实例；搓碟缓动开关按运行时值透传给播放模块。
   final AppSettings appSettings = AppSettings(db);
-  final PlaybackController playback = PlaybackController(
-    scratchEnabled: appSettings.scrubEasingListenable,
-  );
+  final PlaybackController playback = PlaybackController(scratchSettings: appSettings.scratchConfigListenable);
   return RecordingAppController(
     database: db,
     recording: recording,
@@ -71,12 +57,10 @@ RecordingAppController buildProductionAppController({
     diagnosticsPort: DiagnosticsServicePort(diagnostics),
     appSettings: appSettings,
     playback: playback,
-    bridge: bridge,
     ownsDatabase: database == null,
     ownsRecording: recordingController == null,
     ownsTranscript: true,
     ownsSettings: true,
     ownsProcessing: processor == null,
-    ownsOperations: sessionOperations == null,
   );
 }

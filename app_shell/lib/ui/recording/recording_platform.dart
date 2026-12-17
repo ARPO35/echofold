@@ -23,12 +23,9 @@ final class ChannelRecordingPlatform implements RecordingPlatform {
       const EventChannel(amplitudeEventsChannel).receiveBroadcastStream();
 
   @override
-  Future<Map<Object?, Object?>> invoke(
-    String method, [
-    Map<String, Object?>? arguments,
-  ]) async {
-    final Object? result = await const MethodChannel(platformMethodsChannel)
-        .invokeMethod<Object?>(method, arguments);
+  Future<Map<Object?, Object?>> invoke(String method, [Map<String, Object?>? arguments]) async {
+    final Object? result =
+        await const MethodChannel(platformMethodsChannel).invokeMethod<Object?>(method, arguments);
     if (result is! Map) {
       throw PlatformException(
         code: 'INVALID_RESPONSE',

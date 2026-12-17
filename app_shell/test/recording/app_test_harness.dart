@@ -17,7 +17,6 @@ import 'package:echofold_app/intelligence/secret_store.dart';
 import 'package:echofold_app/native/asr_event_bridge.dart';
 import 'package:echofold_app/playback/playback_controller.dart';
 import 'package:echofold_app/playback/recording_catalog.dart';
-import 'package:echofold_app/playback/session_playback_service.dart' show PlaybackException;
 import 'package:echofold_app/ui/recording/app_ports.dart';
 import 'package:echofold_app/ui/recording/recording_app_controller.dart';
 import 'package:echofold_app/ui/recording/recording_controller.dart';
@@ -61,7 +60,7 @@ final class FakeSemanticProcessing implements SemanticProcessingPort {
   Future<void> dispose() async => disposed = true;
 }
 
-/// 会话目录/回听/导出假实现。
+/// 会话目录/导出假实现。
 final class FakeCatalogPort implements RecordingCatalogPort {
   List<RecordingCatalogEntry> catalog = <RecordingCatalogEntry>[];
   Object? loadError;
@@ -72,20 +71,12 @@ final class FakeCatalogPort implements RecordingCatalogPort {
       exports = <({String sessionId, export_ops.ExportFormat format, bool allowReencode})>[];
   Object? exportError;
   export_ops.ExportResult? exportResult;
-  final List<String> played = <String>[];
-  bool disposed = false;
 
   @override
   Future<List<RecordingCatalogEntry>> loadSessions() async {
     loads++;
     if (loadError case final Object error) throw error;
     return List<RecordingCatalogEntry>.unmodifiable(catalog);
-  }
-
-  @override
-  Future<export_ops.PlaybackRun> playSegment(String sessionId, String segmentId) async {
-    played.add('$sessionId:$segmentId');
-    throw const PlaybackException('NO_AUDIO', '测试没有音频块');
   }
 
   @override
@@ -105,17 +96,11 @@ final class FakeCatalogPort implements RecordingCatalogPort {
   }
 
   @override
-  Future<void> cancelExport() async {}
-
-  @override
   Future<void> deleteSession(String sessionId) async {
     if (deleteError case final Object error) throw error;
     deleted.add(sessionId);
     catalog = catalog.where((RecordingCatalogEntry entry) => entry.sessionId != sessionId).toList();
   }
-
-  @override
-  Future<void> dispose() async => disposed = true;
 }
 
 /// 固定诊断快照；可断言脱敏摘要实际读取。
