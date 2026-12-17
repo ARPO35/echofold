@@ -1,12 +1,11 @@
 package com.echofold.asr.model
 
+import com.echofold.core.model.CanonicalJson
 import kotlinx.serialization.json.JsonObject
 
 /**
- * 公钥轮换的过渡声明：由**旧受信密钥**签名，授权新密钥在更高签名代数上继续签发清单。
- *
- * 声明本身不含签名值参与编码；签名覆盖 [canonicalBytes]（固定 schema 串 + 排序键）。
- * 只有旧钥签名可被内置受信密钥验证时，新钥才会被本次清单验签临时采信。
+ * 公钥轮换的过渡声明：由旧受信密钥签名，授权新密钥在更高签名代数上继续签发清单。
+ * 签名覆盖 [canonicalBytes]；只有旧钥签名可验证时，新钥才会被本次清单验签临时采信。
  */
 data class KeyTransitionDeclaration(
     val fromKeyId: String,
@@ -27,17 +26,15 @@ data class KeyTransitionDeclaration(
     }
 
     /** 签名覆盖的规范 JSON 字节。 */
-    fun canonicalBytes(): ByteArray =
-        CanonicalJson
-            .jsonObject(
-                listOf(
-                    "fromKeyId" to CanonicalJson.quote(fromKeyId),
-                    "schema" to CanonicalJson.quote(SCHEMA),
-                    "toGeneration" to CanonicalJson.number(toGeneration),
-                    "toKeyId" to CanonicalJson.quote(toKeyId),
-                    "toPublicKey" to CanonicalJson.quote(toPublicKeyBase64),
-                ),
-            ).toByteArray(Charsets.UTF_8)
+    fun canonicalBytes(): ByteArray = CanonicalJson.jsonObject(
+        listOf(
+            "fromKeyId" to CanonicalJson.quote(fromKeyId),
+            "schema" to CanonicalJson.quote(SCHEMA),
+            "toGeneration" to CanonicalJson.number(toGeneration),
+            "toKeyId" to CanonicalJson.quote(toKeyId),
+            "toPublicKey" to CanonicalJson.quote(toPublicKeyBase64),
+        ),
+    ).toByteArray(Charsets.UTF_8)
 
     companion object {
         /** 参与签名覆盖的 schema 串，避免与其他签名文档混淆。 */
@@ -45,10 +42,8 @@ data class KeyTransitionDeclaration(
 
         private val KEYS = setOf("fromKeyId", "toKeyId", "toPublicKey", "toGeneration", "signature")
 
-        /** 严格解析过渡声明对象。 */
         fun parse(obj: JsonObject): KeyTransitionDeclaration {
-            StrictJson.requireAllowedKeys(obj, KEYS, "keyTransition")
-            StrictJson.requireKeys(obj, KEYS, "keyTransition")
+            StrictJson.requireExactKeys(obj, KEYS, "keyTransition")
             return try {
                 KeyTransitionDeclaration(
                     fromKeyId = StrictJson.string(obj, "fromKeyId", "keyTransition"),

@@ -1,5 +1,6 @@
 package com.echofold.asr.model
 
+import com.echofold.core.model.CanonicalJson
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -15,25 +16,21 @@ class ManifestFormatException(message: String, cause: Throwable? = null) : Illeg
 private const val DETACHED_ALGORITHM = "Ed25519"
 private const val DETACHED_SIGNATURE_BYTES = 64
 
-/**
- * 分离签名：签名值不参与载荷编码，覆盖范围固定为 [ModelManifest] 的规范 JSON 字节。
- */
+/** 分离签名：签名值不参与载荷编码，覆盖范围固定为 [ModelManifest] 的规范 JSON 字节。 */
 data class DetachedSignature(
     val keyId: String,
     val algorithm: String,
-    /** Base64 编码的 Ed25519 签名（必须为 64 字节原始签名）。 */
     val valueBase64: String,
 ) {
     init {
         require(keyId.isNotBlank()) { "签名 keyId 不能为空白字符串" }
         require(algorithm == DETACHED_ALGORITHM) { "不支持的签名算法：$algorithm" }
         require(valueBase64.isNotBlank()) { "签名值不能为空白字符串" }
-        val decoded =
-            try {
-                java.util.Base64.getDecoder().decode(valueBase64)
-            } catch (e: IllegalArgumentException) {
-                throw IllegalArgumentException("签名值不是合法 Base64", e)
-            }
+        val decoded = try {
+            java.util.Base64.getDecoder().decode(valueBase64)
+        } catch (e: IllegalArgumentException) {
+            throw IllegalArgumentException("签名值不是合法 Base64", e)
+        }
         require(decoded.size == DETACHED_SIGNATURE_BYTES) {
             "Ed25519 签名必须为 $DETACHED_SIGNATURE_BYTES 字节：${decoded.size}"
         }
@@ -49,50 +46,32 @@ data class DetachedSignature(
 data class SignedManifest(
     val manifest: ModelManifest,
     val signature: DetachedSignature,
-    /** 可选：由旧受信密钥签发的密钥过渡声明，允许本次清单由新密钥签名。 */
     val keyTransition: KeyTransitionDeclaration? = null,
 )
 
-/**
- * 清单 JSON 的严格解析与规范编码。
- *
- * 解析规则：只接受明确白名单字段，未知字段、缺失字段、类型不符（例如把数字写成字符串）
- * 一律抛 [ManifestFormatException]，不做“尽量读懂”的兼容。
- */
+/** 清单 JSON 的严格解析与规范编码：只接受白名单字段，未知/缺失/类型不符一律拒绝。 */
 object ManifestJson {
-    private val PAYLOAD_KEYS =
-        setOf(
-            "modelId",
-            "version",
-            "signatureGeneration",
-            "channel",
-            "runtimeMinVersion",
-            "abi",
-            "url",
-            "sha256",
-            "compressedSize",
-            "extractedSize",
-            "license",
-            "capabilities",
-        )
+    private val PAYLOAD_KEYS = setOf(
+        "modelId", "version", "signatureGeneration", "channel", "runtimeMinVersion", "abi",
+        "url", "sha256", "compressedSize", "extractedSize", "license", "capabilities",
+    )
     private val ENVELOPE_KEYS = setOf("manifest", "signature", "keyTransition")
     private val SIGNATURE_KEYS = setOf("keyId", "algorithm", "value")
 
-    /** 解析完整信封。 */
     fun parseEnvelope(text: String): SignedManifest {
         val root = parseObject(text, "清单信封")
         StrictJson.requireAllowedKeys(root, ENVELOPE_KEYS, "清单信封")
         StrictJson.requireKeys(root, setOf("manifest", "signature"), "清单信封")
         val manifest = parseManifestObject(StrictJson.objectAt(root, "manifest", "清单信封"))
         val signature = parseSignature(StrictJson.objectAt(root, "signature", "清单信封"))
-        val transition = root["keyTransition"]?.let { KeyTransitionDeclaration.parse(StrictJson.objectOf(it, "keyTransition")) }
+        val transition = root["keyTransition"]?.let {
+            KeyTransitionDeclaration.parse(StrictJson.objectOf(it, "keyTransition"))
+        }
         return SignedManifest(manifest, signature, transition)
     }
 
-    /** 解析清单载荷对象（不含签名）。 */
     fun parseManifestObject(obj: JsonObject): ModelManifest {
-        StrictJson.requireAllowedKeys(obj, PAYLOAD_KEYS, "清单载荷")
-        StrictJson.requireKeys(obj, PAYLOAD_KEYS, "清单载荷")
+        StrictJson.requireExactKeys(obj, PAYLOAD_KEYS, "清单载荷")
         return try {
             ModelManifest(
                 modelId = StrictJson.string(obj, "modelId", "清单载荷"),
@@ -114,47 +93,44 @@ object ManifestJson {
     }
 
     /** 清单载荷对象（持久化快照与测试构造共用）。 */
-    fun toJsonObject(manifest: ModelManifest): JsonObject =
-        buildJsonObject {
-            put("modelId", JsonPrimitive(manifest.modelId))
-            put("version", JsonPrimitive(manifest.version))
-            put("signatureGeneration", JsonPrimitive(manifest.signatureGeneration))
-            put("channel", JsonPrimitive(manifest.channel.name))
-            put("runtimeMinVersion", JsonPrimitive(manifest.runtimeMinVersion))
-            put("abi", buildJsonArray { manifest.abi.forEach { add(JsonPrimitive(it)) } })
-            put("url", JsonPrimitive(manifest.url))
-            put("sha256", JsonPrimitive(manifest.sha256))
-            put("compressedSize", JsonPrimitive(manifest.compressedSize))
-            put("extractedSize", JsonPrimitive(manifest.extractedSize))
-            put("license", JsonPrimitive(manifest.license))
-            put("capabilities", buildJsonArray { manifest.capabilities.forEach { add(JsonPrimitive(it)) } })
-        }
+    fun toJsonObject(manifest: ModelManifest): JsonObject = buildJsonObject {
+        put("modelId", JsonPrimitive(manifest.modelId))
+        put("version", JsonPrimitive(manifest.version))
+        put("signatureGeneration", JsonPrimitive(manifest.signatureGeneration))
+        put("channel", JsonPrimitive(manifest.channel.name))
+        put("runtimeMinVersion", JsonPrimitive(manifest.runtimeMinVersion))
+        put("abi", buildJsonArray { manifest.abi.forEach { add(JsonPrimitive(it)) } })
+        put("url", JsonPrimitive(manifest.url))
+        put("sha256", JsonPrimitive(manifest.sha256))
+        put("compressedSize", JsonPrimitive(manifest.compressedSize))
+        put("extractedSize", JsonPrimitive(manifest.extractedSize))
+        put("license", JsonPrimitive(manifest.license))
+        put("capabilities", buildJsonArray { manifest.capabilities.forEach { add(JsonPrimitive(it)) } })
+    }
 
     /** 签名覆盖的规范 JSON 文本：键按字典序、无空白、数组顺序保留。 */
-    fun canonicalPayloadJson(manifest: ModelManifest): String =
-        CanonicalJson.jsonObject(
-            listOf(
-                "abi" to CanonicalJson.stringArray(manifest.abi),
-                "capabilities" to CanonicalJson.stringArray(manifest.capabilities),
-                "channel" to CanonicalJson.quote(manifest.channel.name),
-                "compressedSize" to CanonicalJson.number(manifest.compressedSize),
-                "extractedSize" to CanonicalJson.number(manifest.extractedSize),
-                "license" to CanonicalJson.quote(manifest.license),
-                "modelId" to CanonicalJson.quote(manifest.modelId),
-                "runtimeMinVersion" to CanonicalJson.quote(manifest.runtimeMinVersion),
-                "sha256" to CanonicalJson.quote(manifest.sha256),
-                "signatureGeneration" to CanonicalJson.number(manifest.signatureGeneration),
-                "url" to CanonicalJson.quote(manifest.url),
-                "version" to CanonicalJson.quote(manifest.version),
-            ),
-        )
+    fun canonicalPayloadJson(manifest: ModelManifest): String = CanonicalJson.jsonObject(
+        listOf(
+            "abi" to CanonicalJson.stringArray(manifest.abi),
+            "capabilities" to CanonicalJson.stringArray(manifest.capabilities),
+            "channel" to CanonicalJson.quote(manifest.channel.name),
+            "compressedSize" to CanonicalJson.number(manifest.compressedSize),
+            "extractedSize" to CanonicalJson.number(manifest.extractedSize),
+            "license" to CanonicalJson.quote(manifest.license),
+            "modelId" to CanonicalJson.quote(manifest.modelId),
+            "runtimeMinVersion" to CanonicalJson.quote(manifest.runtimeMinVersion),
+            "sha256" to CanonicalJson.quote(manifest.sha256),
+            "signatureGeneration" to CanonicalJson.number(manifest.signatureGeneration),
+            "url" to CanonicalJson.quote(manifest.url),
+            "version" to CanonicalJson.quote(manifest.version),
+        ),
+    )
 
-    /** 签名覆盖的 UTF-8 字节。 */
-    fun canonicalPayloadBytes(manifest: ModelManifest): ByteArray = canonicalPayloadJson(manifest).toByteArray(Charsets.UTF_8)
+    fun canonicalPayloadBytes(manifest: ModelManifest): ByteArray =
+        canonicalPayloadJson(manifest).toByteArray(Charsets.UTF_8)
 
     private fun parseSignature(obj: JsonObject): DetachedSignature {
-        StrictJson.requireAllowedKeys(obj, SIGNATURE_KEYS, "signature")
-        StrictJson.requireKeys(obj, SIGNATURE_KEYS, "signature")
+        StrictJson.requireExactKeys(obj, SIGNATURE_KEYS, "signature")
         return try {
             DetachedSignature(
                 keyId = StrictJson.string(obj, "keyId", "signature"),
@@ -167,19 +143,16 @@ object ManifestJson {
     }
 
     private fun parseObject(text: String, context: String): JsonObject {
-        val element =
-            try {
-                Json.parseToJsonElement(text)
-            } catch (e: Exception) {
-                throw ManifestFormatException("$context 不是合法 JSON", e)
-            }
+        val element = try {
+            Json.parseToJsonElement(text)
+        } catch (e: Exception) {
+            throw ManifestFormatException("$context 不是合法 JSON", e)
+        }
         return StrictJson.objectOf(element, context)
     }
 }
 
-/**
- * 严格 JSON 读取助手；所有错误都带路径与上下文，便于定位清单问题。
- */
+/** 严格 JSON 读取助手；错误带路径与上下文。 */
 internal object StrictJson {
     fun objectOf(element: JsonElement, context: String): JsonObject =
         element as? JsonObject ?: throw ManifestFormatException("$context 必须是 JSON 对象")
@@ -197,6 +170,11 @@ internal object StrictJson {
     fun requireKeys(obj: JsonObject, required: Set<String>, context: String) {
         val missing = required - obj.keys
         if (missing.isNotEmpty()) throw ManifestFormatException("$context 缺少字段：${missing.sorted()}")
+    }
+
+    fun requireExactKeys(obj: JsonObject, keys: Set<String>, context: String) {
+        requireAllowedKeys(obj, keys, context)
+        requireKeys(obj, keys, context)
     }
 
     fun string(obj: JsonObject, key: String, context: String): String {

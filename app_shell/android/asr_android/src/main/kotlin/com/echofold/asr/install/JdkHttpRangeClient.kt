@@ -1,19 +1,17 @@
 package com.echofold.asr.install
 
+import com.echofold.asr.internal.hasWebHost
+import com.echofold.asr.internal.isHttpsScheme
+import com.echofold.asr.internal.parseUriOrThrow
 import java.io.ByteArrayInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URI
-import java.net.URISyntaxException
 
 /**
- * 基于 [HttpURLConnection] 的 Range 下载实现（Android/JVM 均可用）。
- *
- * 关键约束：
- * - 只接受 HTTPS；构造 [HttpRequest] 时已校验，这里再防御一次；
- * - `instanceFollowRedirects = false`，重定向交给安装器逐跳校验；
- * - 不自动解压（`Accept-Encoding: identity`），保证 Range 偏移与压缩工件字节一一对应。
+ * 基于 [HttpURLConnection] 的 Range 下载实现（Android/JVM 均可用）：
+ * 只接受 HTTPS、禁用自动重定向、`Accept-Encoding: identity` 保证偏移对应原始字节。
  */
 class JdkHttpRangeClient(
     private val connectTimeoutMs: Int = 15_000,
@@ -27,31 +25,33 @@ class JdkHttpRangeClient(
 
     override fun open(request: HttpRequest): HttpExchange {
         val uri = parseHttps(request.url)
-        val connection =
-            try {
-                uri.toURL().openConnection() as HttpURLConnection
-            } catch (e: IOException) {
-                throw IOException("无法打开连接：${request.url}", e)
-            }
+        val connection = try {
+            uri.toURL().openConnection() as HttpURLConnection
+        } catch (e: IOException) {
+            throw IOException("无法打开连接：${request.url}", e)
+        }
         connection.instanceFollowRedirects = false
         connection.connectTimeout = connectTimeoutMs
         connection.readTimeout = readTimeoutMs
         connection.requestMethod = "GET"
         connection.setRequestProperty("User-Agent", userAgent)
         connection.setRequestProperty("Accept-Encoding", "identity")
-        for ((name, value) in request.headers) {
-            connection.setRequestProperty(name, value)
-        }
+        for ((name, value) in request.headers) connection.setRequestProperty(name, value)
         request.range?.let { connection.setRequestProperty("Range", it.headerValue()) }
         try {
             connection.connect()
             val status = connection.responseCode
-            val location = connection.getHeaderField("Location")
-            val contentRange = connection.getHeaderField("Content-Range")?.let { ContentRange.parse(it) }
-            val contentLength = connection.getHeaderField("Content-Length")?.toLongOrNull()
-            val etag = connection.getHeaderField("ETag")
-            val body = readBody(connection, status)
-            return JdkHttpExchange(connection, status, location, contentRange, contentLength, etag, body)
+            val body = if (status in 200..299) connection.inputStream
+            else connection.errorStream ?: ByteArrayInputStream(ByteArray(0))
+            return JdkHttpExchange(
+                connection = connection,
+                statusCode = status,
+                location = connection.getHeaderField("Location"),
+                contentRange = connection.getHeaderField("Content-Range")?.let { ContentRange.parse(it) },
+                contentLength = connection.getHeaderField("Content-Length")?.toLongOrNull(),
+                etag = connection.getHeaderField("ETag"),
+                body = body,
+            )
         } catch (e: IOException) {
             connection.disconnect()
             throw e
@@ -59,22 +59,10 @@ class JdkHttpRangeClient(
     }
 
     private fun parseHttps(url: String): URI {
-        val uri =
-            try {
-                URI(url)
-            } catch (e: URISyntaxException) {
-                throw IllegalArgumentException("URL 非法：$url", e)
-            }
-        require(uri.scheme.equals("https", ignoreCase = true)) { "只允许 HTTPS 请求：$url" }
-        require(!uri.host.isNullOrBlank()) { "URL 缺少主机：$url" }
+        val uri = parseUriOrThrow(url) { e -> throw IllegalArgumentException("URL 非法：$url", e) }
+        require(uri.isHttpsScheme()) { "只允许 HTTPS 请求：$url" }
+        require(uri.hasWebHost()) { "URL 缺少主机：$url" }
         return uri
-    }
-
-    private fun readBody(connection: HttpURLConnection, status: Int): InputStream {
-        if (status in 200..299) {
-            return connection.inputStream
-        }
-        return connection.errorStream ?: ByteArrayInputStream(ByteArray(0))
     }
 
     private class JdkHttpExchange(

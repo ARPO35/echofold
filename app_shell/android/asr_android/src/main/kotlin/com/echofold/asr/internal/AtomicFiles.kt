@@ -3,18 +3,14 @@ package com.echofold.asr.internal
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.UUID
 
-/**
- * 同卷原子文件操作。
- *
- * 持久化状态（安装索引、租约、已接受代数）必须“写临时文件 → fsync → 改名”，
- * 崩溃后才能只看到旧值或新值，而不是半个 JSON。
- */
+/** 同卷原子文件操作：临时文件 → fsync → 改名，崩溃后不会看到半个 JSON。 */
 object AtomicFiles {
     /** 以 UTF-8 原子写入文本文件。 */
     @Throws(IOException::class)
@@ -36,37 +32,46 @@ object AtomicFiles {
         }
     }
 
-    /** 文件级原子改名；同卷改名是原子的，跨卷实现会退化为复制（由调用方保证同卷）。 */
+    /** 文件级原子改名；同卷改名是原子的，跨卷实现退化为复制（由调用方保证同卷）。 */
     @Throws(IOException::class)
     fun moveAtomically(source: File, target: File, replaceExisting: Boolean) {
-        val options =
-            if (replaceExisting) {
-                arrayOf(StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-            } else {
-                arrayOf(StandardCopyOption.ATOMIC_MOVE)
-            }
+        val options = if (replaceExisting) {
+            arrayOf(StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        } else {
+            arrayOf(StandardCopyOption.ATOMIC_MOVE)
+        }
         try {
             Files.move(source.toPath(), target.toPath(), *options)
         } catch (e: AtomicMoveNotSupportedException) {
-            val fallback =
-                if (replaceExisting) {
-                    arrayOf(StandardCopyOption.REPLACE_EXISTING)
-                } else {
-                    emptyArray()
-                }
+            val fallback = if (replaceExisting) arrayOf(StandardCopyOption.REPLACE_EXISTING) else emptyArray()
             Files.move(source.toPath(), target.toPath(), *fallback)
         }
     }
 
     /** 目录原子改名；目标必须不存在。 */
     @Throws(IOException::class)
-    fun moveDirectoryAtomically(source: File, target: File) {
-        try {
-            Files.move(source.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE)
-        } catch (e: AtomicMoveNotSupportedException) {
-            Files.move(source.toPath(), target.toPath())
-        }
+    fun moveDirectoryAtomically(source: File, target: File) = moveAtomically(source, target, replaceExisting = false)
+}
+
+/** 复制输入流到目标文件并 flush + fsync；[onBytes] 每写入一块后收到累计写入字节数。 */
+@Throws(IOException::class)
+internal fun copyToFileAndSync(
+    input: InputStream,
+    output: FileOutputStream,
+    onBytes: (Long) -> Unit = {},
+): Long {
+    val buffer = ByteArray(64 * 1024)
+    var written = 0L
+    while (true) {
+        val read = input.read(buffer)
+        if (read < 0) break
+        output.write(buffer, 0, read)
+        written += read
+        onBytes(written)
     }
+    output.flush()
+    output.fd.sync()
+    return written
 }
 
 /** 计算文件 SHA-256，输出 64 位小写十六进制。 */
@@ -81,13 +86,5 @@ fun File.sha256Hex(): String {
             digest.update(buffer, 0, read)
         }
     }
-    val bytes = digest.digest()
-    val builder = StringBuilder(bytes.size * 2)
-    for (byte in bytes) {
-        val value = byte.toInt() and 0xFF
-        builder.append(HEX[value shr 4]).append(HEX[value and 0xF])
-    }
-    return builder.toString()
+    return digest.digest().joinToString("") { "%02x".format(it) }
 }
-
-private const val HEX = "0123456789abcdef"

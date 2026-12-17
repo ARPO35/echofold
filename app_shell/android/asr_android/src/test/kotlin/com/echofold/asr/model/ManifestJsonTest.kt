@@ -71,7 +71,6 @@ class ManifestJsonTest {
                 "\"sha256\":\"${"a".repeat(64)}\",\"signatureGeneration\":1," +
                 "\"url\":\"https://models.echofold.example/x-asr-480ms-int8.zip\",\"version\":\"1.0.0\"}"
         assertEquals(expected, ManifestJson.canonicalPayloadJson(manifest))
-        assertTrue(manifest.canonicalJson().startsWith("{\"abi\":"))
     }
 
     @Test

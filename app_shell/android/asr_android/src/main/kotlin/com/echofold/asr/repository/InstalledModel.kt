@@ -10,10 +10,8 @@ enum class InstallationState {
 }
 
 /**
- * 一份已安装模型。
- *
- * 身份（`modelId/version/sha256`）来自受信清单或手动导入时记录的清单，运行期不再重新解析远端；
- * [directoryPath] 是安装完成后的最终目录，安装器只在 SHA-256 与解压大小校验通过后原子改名到这里。
+ * 一份已安装模型。身份（`modelId/version/sha256`）来自安装时记录的清单；
+ * [directoryPath] 是校验通过后原子改名到的最终目录。
  */
 data class InstalledModel(
     val installationId: String,
@@ -40,12 +38,7 @@ data class InstalledModel(
     val runtimeMinVersion: String get() = manifest.runtimeMinVersion
 }
 
-/**
- * 安装索引。
- *
- * [selectedInstallationId] 是当前默认模型；[previousInstallationId] 仅用于显式回滚，
- * 不参与自动选择。
- */
+/** 安装索引；[previousInstallationId] 仅用于显式回滚，不参与自动选择。 */
 data class ModelIndex(
     val selectedInstallationId: String? = null,
     val previousInstallationId: String? = null,
@@ -58,10 +51,9 @@ data class ModelIndex(
         previousInstallationId?.let { require(it in ids) { "previousInstallationId 不在安装列表中：$it" } }
     }
 
-    /** 查找安装。 */
-    fun find(installationId: String): InstalledModel? = installations.firstOrNull { it.installationId == installationId }
+    fun find(installationId: String): InstalledModel? =
+        installations.firstOrNull { it.installationId == installationId }
 
-    /** 当前默认安装。 */
     fun selected(): InstalledModel? = selectedInstallationId?.let { find(it) }
 }
 

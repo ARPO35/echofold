@@ -1,11 +1,17 @@
 package com.echofold.asr.install
 
 import com.echofold.asr.internal.AtomicFiles
+import com.echofold.asr.internal.copyToFileAndSync
+import com.echofold.asr.internal.hasWebHost
+import com.echofold.asr.internal.isHttpsScheme
+import com.echofold.asr.internal.parseUriOrThrow
+import com.echofold.asr.internal.parseUrlOrigin
+import com.echofold.asr.internal.requireRuntimeCompatible
 import com.echofold.asr.internal.sha256Hex
+import com.echofold.asr.internal.supportsDeviceAbi
 import com.echofold.asr.model.ModelChannel
 import com.echofold.asr.model.ModelManifest
 import com.echofold.asr.model.ModelSource
-import com.echofold.asr.model.VersionNumber
 import com.echofold.asr.repository.InstalledModel
 import com.echofold.asr.repository.ModelSnapshot
 import com.echofold.asr.repository.ModelSnapshotJson
@@ -15,7 +21,6 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.net.URI
-import java.net.URISyntaxException
 import java.util.UUID
 
 /** 下载进度回调；`totalBytes` 为清单声明大小。 */
@@ -24,15 +29,9 @@ fun interface DownloadProgress {
 }
 
 /**
- * 模型安装器。
- *
- * 安全边界：
- * - 只接受经过 [com.echofold.asr.trust.ManifestVerifier] 校验的清单（REMOTE）或经用户确认的
- *   MANUAL 导入；
- * - 逐跳校验重定向（最多 [redirectLimit] 次），拒绝 HTTPS 降级，跨源不转发 `Authorization`；
- * - 下载写入 `.part` 临时文件并支持 Range 续传；
- * - 只有完整文件 SHA-256 与解压总大小都匹配时才从 staging 目录原子改名为最终安装目录；
- * - 任何失败都不会触碰当前安装，也不会留下半装目录。
+ * 模型安装器。只接受验签器校验的 REMOTE 清单或经用户确认的 MANUAL 导入；
+ * 逐跳校验重定向（拒绝 HTTPS 降级、跨源不转发 Authorization），支持 Range 续传，
+ * 只有 SHA-256 与解压总大小都匹配时才从 staging 原子改名到最终安装目录。
  */
 class ModelInstaller(
     private val rootDir: File,
@@ -87,10 +86,7 @@ class ModelInstaller(
         return installed
     }
 
-    /**
-     * 手动导入：归档已经由用户确认，SHA-256 与清单一致（由验签器保证）；安装目录最终标记
-     * [ModelSource.MANUAL]，不得被描述为受信远程来源。
-     */
+    /** 手动导入：归档已由用户确认且 SHA-256 与清单一致；结果来源固定为 MANUAL。 */
     fun importManual(verified: VerifiedManifest, archive: File): InstalledModel {
         if (verified.source != ModelSource.MANUAL || !verified.userConfirmed) {
             throw ModelInstallException("手动导入需要 MANUAL 来源与用户确认")
@@ -103,7 +99,9 @@ class ModelInstaller(
         requireCompatible(manifest)
         val actualSize = archive.length()
         if (actualSize != manifest.compressedSize) {
-            throw ModelInstallException("手动导入文件大小 $actualSize 与清单 compressedSize ${manifest.compressedSize} 不一致")
+            throw ModelInstallException(
+                "手动导入文件大小 $actualSize 与清单 compressedSize ${manifest.compressedSize} 不一致",
+            )
         }
         val actualSha = archive.sha256Hex()
         if (actualSha != manifest.sha256) {
@@ -114,9 +112,6 @@ class ModelInstaller(
         existingInstallation(target, installationId, manifest)?.let { return it }
         return installFromArchive(archive, manifest, installationId, ModelSource.MANUAL, userConfirmed = true)
     }
-
-    /** 根目录（调试/迁移用）。 */
-    fun rootDirectory(): File = rootDir
 
     private fun installFromArchive(
         archive: File,
@@ -131,7 +126,9 @@ class ModelInstaller(
         try {
             val extracted = ZipModelArchive.extract(archive, staging)
             if (extracted != manifest.extractedSize) {
-                throw ModelInstallException("解压总大小 $extracted 与清单 extractedSize ${manifest.extractedSize} 不一致")
+                throw ModelInstallException(
+                    "解压总大小 $extracted 与清单 extractedSize ${manifest.extractedSize} 不一致",
+                )
             }
             val snapshot = ModelSnapshot(installationId, manifest, source, userConfirmed, clock())
             ModelSnapshotJson.write(staging, snapshot)
@@ -155,15 +152,18 @@ class ModelInstaller(
         }
     }
 
-    private fun existingInstallation(target: File, installationId: String, manifest: ModelManifest): InstalledModel? {
+    private fun existingInstallation(
+        target: File,
+        installationId: String,
+        manifest: ModelManifest,
+    ): InstalledModel? {
         if (!target.exists()) return null
         if (!target.isDirectory) throw ModelInstallException("安装目标已存在且不是目录：$target")
-        val snapshot =
-            try {
-                ModelSnapshotJson.read(target)
-            } catch (e: IllegalStateException) {
-                throw ModelInstallException("安装目录快照损坏：$target", e)
-            } ?: throw ModelInstallException("安装目录已存在但缺少清单快照：$target")
+        val snapshot = try {
+            ModelSnapshotJson.read(target)
+        } catch (e: IllegalStateException) {
+            throw ModelInstallException("安装目录快照损坏：$target", e)
+        } ?: throw ModelInstallException("安装目录已存在但缺少清单快照：$target")
         if (snapshot.installationId != installationId || snapshot.manifest.sha256 != manifest.sha256) {
             throw ModelInstallException("安装目录快照与清单不一致：$target")
         }
@@ -171,18 +171,17 @@ class ModelInstaller(
     }
 
     private fun requireCompatible(manifest: ModelManifest) {
-        if (deviceAbi !in manifest.abi) {
+        if (!manifest.abi.supportsDeviceAbi(deviceAbi)) {
             throw ModelInstallException("模型 ABI 不兼容：清单支持 ${manifest.abi}，设备 $deviceAbi")
         }
-        val runtimeCompatible =
-            try {
-                VersionNumber.atLeast(runtimeVersion, manifest.runtimeMinVersion)
-            } catch (e: IllegalArgumentException) {
-                throw ModelInstallException("运行时版本号非法：$runtimeVersion", e)
-            }
-        if (!runtimeCompatible) {
-            throw ModelInstallException("运行时版本过低：$runtimeVersion < ${manifest.runtimeMinVersion}")
-        }
+        requireRuntimeCompatible(
+            runtimeVersion,
+            manifest.runtimeMinVersion,
+            onInvalid = { e -> throw ModelInstallException("运行时版本号非法：$runtimeVersion", e) },
+            onTooLow = {
+                throw ModelInstallException("运行时版本过低：$runtimeVersion < ${manifest.runtimeMinVersion}")
+            },
+        )
     }
 
     private fun download(
@@ -196,20 +195,15 @@ class ModelInstaller(
             throw ModelInstallException("无法创建下载目录：$parent")
         }
         if (partFile.isFile && partFile.length() >= manifest.compressedSize) return
-        val originalOrigin = Origin.parse(manifest.url)
+        val originalOrigin = parseUrlOrigin(manifest.url)
             ?: throw ModelInstallException("清单 URL 非法：${manifest.url}")
         var currentUrl = manifest.url
         var redirects = 0
         while (true) {
             requireHttps(currentUrl)
-            val currentOrigin = Origin.parse(currentUrl)
+            val currentOrigin = parseUrlOrigin(currentUrl)
                 ?: throw ModelInstallException("重定向后的 URL 非法：$currentUrl")
             val existing = if (partFile.isFile) partFile.length() else 0L
-            if (existing > manifest.compressedSize) {
-                partFile.delete()
-                continue
-            }
-            if (existing >= manifest.compressedSize) return
             val headers = LinkedHashMap<String, String>()
             // 跨源重定向不转发凭据；同源（https + host + 端口）才附带。
             if (authorization != null && currentOrigin == originalOrigin) {
@@ -220,12 +214,11 @@ class ModelInstaller(
                 headers = headers,
                 range = if (existing > 0L) ByteRange(existing) else null,
             )
-            val exchange =
-                try {
-                    httpClient.open(request)
-                } catch (e: IOException) {
-                    throw ModelInstallException("下载请求失败：$currentUrl（已下载 $existing 字节，可续传）", e)
-                }
+            val exchange = try {
+                httpClient.open(request)
+            } catch (e: IOException) {
+                throw ModelInstallException("下载请求失败：$currentUrl（已下载 $existing 字节，可续传）", e)
+            }
             try {
                 val status = exchange.statusCode
                 if (status in 300..399) {
@@ -241,7 +234,10 @@ class ModelInstaller(
                     continue
                 }
                 when (status) {
-                    200 -> writeBody(exchange.body, partFile, append = false, startOffset = 0L, totalBytes = manifest.compressedSize, onProgress = onProgress, sourceUrl = currentUrl)
+                    200 -> writeBody(
+                        exchange.body, partFile, append = false, startOffset = 0L,
+                        totalBytes = manifest.compressedSize, onProgress = onProgress, sourceUrl = currentUrl,
+                    )
                     206 -> {
                         val contentRange = exchange.contentRange
                             ?: throw ModelInstallException("服务器返回 206 但缺少合法 Content-Range：$currentUrl")
@@ -257,13 +253,8 @@ class ModelInstaller(
                             )
                         }
                         writeBody(
-                            exchange.body,
-                            partFile,
-                            append = true,
-                            startOffset = existing,
-                            totalBytes = manifest.compressedSize,
-                            onProgress = onProgress,
-                            sourceUrl = currentUrl,
+                            exchange.body, partFile, append = true, startOffset = existing,
+                            totalBytes = manifest.compressedSize, onProgress = onProgress, sourceUrl = currentUrl,
                         )
                     }
                     else -> throw ModelInstallException("下载返回 HTTP $status：$currentUrl")
@@ -271,8 +262,8 @@ class ModelInstaller(
             } finally {
                 try {
                     exchange.close()
-                } catch (e: IOException) {
-                    // 关闭失败不影响已写入的数据；不覆盖主流程结果。
+                } catch (_: IOException) {
+                    // 关闭失败不影响已写入的数据。
                 }
             }
             return
@@ -290,17 +281,9 @@ class ModelInstaller(
     ) {
         try {
             FileOutputStream(partFile, append).use { output ->
-                val buffer = ByteArray(BUFFER_BYTES)
-                var offset = startOffset
-                while (true) {
-                    val read = input.read(buffer)
-                    if (read < 0) break
-                    output.write(buffer, 0, read)
-                    offset += read
-                    onProgress?.onProgress(offset, totalBytes)
+                copyToFileAndSync(input, output) { written ->
+                    onProgress?.onProgress(startOffset + written, totalBytes)
                 }
-                output.flush()
-                output.fd.sync()
             }
         } catch (e: IOException) {
             throw ModelInstallException("写入下载文件失败：$sourceUrl", e)
@@ -308,61 +291,32 @@ class ModelInstaller(
     }
 
     private fun requireHttps(url: String) {
-        val uri =
-            try {
-                URI(url)
-            } catch (e: URISyntaxException) {
-                throw ModelInstallException("模型 URL 非法：$url", e)
-            }
-        if (!uri.scheme.equals("https", ignoreCase = true)) {
-            throw ModelInstallException("只允许 HTTPS 下载：$url")
-        }
-        if (uri.host.isNullOrBlank()) throw ModelInstallException("模型 URL 缺少主机：$url")
+        val uri = parseUriOrThrow(url) { e -> throw ModelInstallException("模型 URL 非法：$url", e) }
+        if (!uri.isHttpsScheme()) throw ModelInstallException("只允许 HTTPS 下载：$url")
+        if (!uri.hasWebHost()) throw ModelInstallException("模型 URL 缺少主机：$url")
     }
 
     private fun resolveRedirect(currentUrl: String, location: String): String {
-        val resolved =
-            try {
-                URI(currentUrl).resolve(location)
-            } catch (e: Exception) {
-                throw ModelInstallException("重定向地址非法：$location", e)
-            }
-        if (resolved.scheme == null || resolved.host.isNullOrBlank()) {
+        val resolved = try {
+            URI(currentUrl).resolve(location)
+        } catch (e: Exception) {
+            throw ModelInstallException("重定向地址非法：$location", e)
+        }
+        if (resolved.scheme == null || !resolved.hasWebHost()) {
             throw ModelInstallException("重定向地址必须是绝对 URL：$location")
         }
         return resolved.toString()
     }
 
     private fun modelsDir(): File = File(rootDir, MODELS_DIR)
-
     private fun stagingDir(): File = File(rootDir, STAGING_DIR)
-
     private fun downloadsDir(): File = File(rootDir, DOWNLOADS_DIR)
 
-    private data class Origin(val scheme: String, val host: String, val port: Int) {
-        companion object {
-            fun parse(url: String): Origin? =
-                try {
-                    val uri = URI(url)
-                    val scheme = uri.scheme?.lowercase() ?: return null
-                    val host = uri.host?.lowercase() ?: return null
-                    val port = if (uri.port != -1) uri.port else if (scheme == "https") 443 else 80
-                    Origin(scheme, host, port)
-                } catch (e: URISyntaxException) {
-                    null
-                }
-        }
-    }
-
     companion object {
-        /** 默认最多跟随的重定向跳数。 */
         const val DEFAULT_REDIRECT_LIMIT = 5
-
         const val MODELS_DIR = "models"
         const val STAGING_DIR = "staging"
         const val DOWNLOADS_DIR = "downloads"
-
         private const val AUTHORIZATION = "Authorization"
-        private const val BUFFER_BYTES = 64 * 1024
     }
 }

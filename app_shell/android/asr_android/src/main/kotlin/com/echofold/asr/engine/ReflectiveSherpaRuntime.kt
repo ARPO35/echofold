@@ -6,12 +6,9 @@ import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Method
 
 /**
- * 反射适配 sherpa-onnx Android AAR。
- *
- * 运行时通过反射调用官方 1.13.6 Kotlin API：`FeatureConfig`、`OnlineTransducerModelConfig`、
- * `OnlineModelConfig`、`OnlineRecognizerConfig`、`OnlineRecognizer`、`OnlineStream`。
- * 配置对象使用公开无参构造器后设置属性；必需 setter 或方法缺失时抛 [AsrEngineException]。
- * 该适配未在真机验证（见交付报告）。
+ * 反射适配 sherpa-onnx Android AAR 的官方 1.13.6 Kotlin API：
+ * `FeatureConfig`、`OnlineTransducerModelConfig`、`OnlineModelConfig`、
+ * `OnlineRecognizerConfig`、`OnlineRecognizer`、`OnlineStream`。
  */
 class ReflectiveSherpaRuntime(
     private val classLoader: ClassLoader =
@@ -19,38 +16,43 @@ class ReflectiveSherpaRuntime(
 ) : SherpaRuntime {
     override fun createRecognizer(paths: SherpaModelPaths, threads: Int, provider: String): SherpaRecognizer {
         try {
-            val featureConfig = newConfig(FEATURE_CONFIG)
-            setRequired(featureConfig, "setSampleRate", SAMPLE_RATE)
-            setRequired(featureConfig, "setFeatureDim", FEATURE_DIM)
-
-            val transducer = newConfig(TRANSDUCER_CONFIG)
-            setRequired(transducer, "setEncoder", paths.encoder.absolutePath)
-            setRequired(transducer, "setDecoder", paths.decoder.absolutePath)
-            setRequired(transducer, "setJoiner", paths.joiner.absolutePath)
-
-            val modelConfig = newConfig(MODEL_CONFIG)
-            setRequired(modelConfig, "setTransducer", transducer)
-            setRequired(modelConfig, "setTokens", paths.tokens.absolutePath)
-            setRequired(modelConfig, "setNumThreads", threads)
-            setRequired(modelConfig, "setProvider", provider)
-            setRequired(modelConfig, "setDebug", false)
-
-            val recognizerConfig = newConfig(RECOGNIZER_CONFIG)
-            setRequired(recognizerConfig, "setFeatConfig", featureConfig)
-            setRequired(recognizerConfig, "setModelConfig", modelConfig)
-            setRequired(recognizerConfig, "setDecodingMethod", "greedy_search")
-            setRequired(recognizerConfig, "setEnableEndpoint", true)
-
+            val featureConfig = configured(
+                FEATURE_CONFIG,
+                "setSampleRate" to SAMPLE_RATE,
+                "setFeatureDim" to FEATURE_DIM,
+            )
+            val transducer = configured(
+                TRANSDUCER_CONFIG,
+                "setEncoder" to paths.encoder.absolutePath,
+                "setDecoder" to paths.decoder.absolutePath,
+                "setJoiner" to paths.joiner.absolutePath,
+            )
+            val modelConfig = configured(
+                MODEL_CONFIG,
+                "setTransducer" to transducer,
+                "setTokens" to paths.tokens.absolutePath,
+                "setNumThreads" to threads,
+                "setProvider" to provider,
+                "setDebug" to false,
+            )
+            val recognizerConfig = configured(
+                RECOGNIZER_CONFIG,
+                "setFeatConfig" to featureConfig,
+                "setModelConfig" to modelConfig,
+                "setDecodingMethod" to "greedy_search",
+                "setEnableEndpoint" to true,
+            )
             val recognizerClass = loadClass(RECOGNIZER)
-            val constructor =
-                recognizerClass.constructors.firstOrNull {
-                    it.parameterCount == 2 &&
-                        it.parameterTypes[0].name == "android.content.res.AssetManager" &&
-                        it.parameterTypes[1].isAssignableFrom(recognizerConfig.javaClass)
-                } ?: throw AsrEngineException("sherpa-onnx OnlineRecognizer 缺少 AssetManager/config 构造器")
+            val constructor = recognizerClass.constructors.firstOrNull {
+                it.parameterCount == 2 &&
+                    it.parameterTypes[0].name == "android.content.res.AssetManager" &&
+                    it.parameterTypes[1].isAssignableFrom(recognizerConfig.javaClass)
+            } ?: throw AsrEngineException("sherpa-onnx OnlineRecognizer 缺少 AssetManager/config 构造器")
             val recognizer = newInstance(constructor, arrayOf(null, recognizerConfig))
             try {
-                val stream = invokeRequired(recognizer, "createStream", arrayOf(""), "OnlineRecognizer.createStream(String)")
+                val stream = invokeRequired(
+                    recognizer, "createStream", arrayOf(""), "OnlineRecognizer.createStream(String)",
+                )
                 return try {
                     ReflectiveSherpaRecognizer(recognizer, stream)
                 } catch (e: Throwable) {
@@ -73,10 +75,10 @@ class ReflectiveSherpaRuntime(
         }
     }
 
-    private fun newConfig(className: String): Any {
-        val clazz = loadClass(className)
-        val constructor = clazz.getConstructor()
-        return newInstance(constructor, emptyArray())
+    private fun configured(className: String, vararg properties: Pair<String, Any>): Any {
+        val target = newInstance(loadClass(className).getConstructor(), emptyArray())
+        for ((setter, value) in properties) setRequired(target, setter, value)
+        return target
     }
 
     private fun setRequired(target: Any, setter: String, value: Any) {
@@ -85,13 +87,10 @@ class ReflectiveSherpaRuntime(
         }
     }
 
-
-    /** @return 是否找到并执行了 setter */
     private fun setProperty(target: Any, setter: String, value: Any): Boolean {
-        val method =
-            target.javaClass.methods.firstOrNull {
-                it.name == setter && it.parameterCount == 1 && accepts(it.parameterTypes[0], value)
-            } ?: return false
+        val method = target.javaClass.methods.firstOrNull {
+            it.name == setter && it.parameterCount == 1 && accepts(it.parameterTypes[0], value)
+        } ?: return false
         try {
             method.invoke(target, value)
         } catch (e: InvocationTargetException) {
@@ -102,11 +101,11 @@ class ReflectiveSherpaRuntime(
         return true
     }
 
-    private fun accepts(parameterType: Class<*>, value: Any): Boolean {
-        if (value is Int) return parameterType == Int::class.javaPrimitiveType || parameterType == Int::class.javaObjectType
-        if (value is Boolean) return parameterType == Boolean::class.javaPrimitiveType || parameterType == Boolean::class.javaObjectType
-        if (value is String) return parameterType.isAssignableFrom(String::class.java)
-        return parameterType.isAssignableFrom(value.javaClass)
+    private fun accepts(parameterType: Class<*>, value: Any): Boolean = when (value) {
+        is Int -> parameterType == Int::class.javaPrimitiveType || parameterType == Int::class.javaObjectType
+        is Boolean -> parameterType == Boolean::class.javaPrimitiveType || parameterType == Boolean::class.javaObjectType
+        is String -> parameterType.isAssignableFrom(String::class.java)
+        else -> parameterType.isAssignableFrom(value.javaClass)
     }
 
     private fun newInstance(constructor: Constructor<*>, arguments: Array<Any?>): Any {
@@ -114,7 +113,10 @@ class ReflectiveSherpaRuntime(
         return try {
             constructor.newInstance(*arguments)
         } catch (e: InvocationTargetException) {
-            throw AsrEngineException("sherpa-onnx ${constructor.declaringClass.simpleName} 构造失败：${describe(e)}", e)
+            throw AsrEngineException(
+                "sherpa-onnx ${constructor.declaringClass.simpleName} 构造失败：${describe(e)}",
+                e,
+            )
         }
     }
 
@@ -131,7 +133,8 @@ class ReflectiveSherpaRuntime(
         if (method.parameterCount != arguments.size) return false
         return method.parameterTypes.indices.all { index ->
             val argument = arguments[index]
-            if (argument == null) !method.parameterTypes[index].isPrimitive else accepts(method.parameterTypes[index], argument)
+            if (argument == null) !method.parameterTypes[index].isPrimitive
+            else accepts(method.parameterTypes[index], argument)
         }
     }
 
@@ -152,14 +155,25 @@ class ReflectiveSherpaRuntime(
     }
 
     private fun releaseResource(target: Any) {
-        val method = target.javaClass.methods.firstOrNull { it.name == "release" && it.parameterCount == 0 } ?: return
+        val method = target.javaClass.methods.firstOrNull { it.name == "release" && it.parameterCount == 0 }
+            ?: return
         try {
             method.isAccessible = true
             method.invoke(target)
         } catch (_: Exception) {
-            // 初始化失败时尽力释放 native 资源，保留原始异常作为诊断依据。
+            // 初始化失败时尽力释放 native 资源，保留原始异常。
         }
     }
+
+    private fun requiredMethod(
+        target: Any,
+        name: String,
+        description: String,
+        arity: Int,
+        predicate: (Method) -> Boolean = { true },
+    ): Method = target.javaClass.methods.firstOrNull {
+        it.name == name && it.parameterCount == arity && predicate(it)
+    } ?: throw AsrEngineException("sherpa-onnx $description")
 
     /** 绑定单个 OnlineStream 的识别器。 */
     private inner class ReflectiveSherpaRecognizer(
@@ -167,23 +181,16 @@ class ReflectiveSherpaRuntime(
         private val stream: Any,
     ) : SherpaRecognizer {
         private val streamClass: Class<*> = stream.javaClass
-        private val acceptWaveformMethod: Method =
-            stream.javaClass.methods.firstOrNull {
-                it.name == "acceptWaveform" && it.parameterCount == 2 && it.parameterTypes[0] == FloatArray::class.java
-            } ?: throw AsrEngineException("sherpa-onnx OnlineStream 缺少 acceptWaveform(FloatArray, Int)")
-        private val isReadyMethod: Method = recognizer.javaClass.methods.firstOrNull { it.name == "isReady" && it.parameterCount == 1 }
-            ?: throw AsrEngineException("sherpa-onnx OnlineRecognizer 缺少 isReady")
-        private val isEndpointMethod: Method =
-            recognizer.javaClass.methods.firstOrNull { it.name == "isEndpoint" && it.parameterCount == 1 }
-                ?: throw AsrEngineException("sherpa-onnx OnlineRecognizer 缺少 isEndpoint")
-        private val getResultMethod: Method =
-            recognizer.javaClass.methods.firstOrNull { it.name == "getResult" && it.parameterCount == 1 }
-                ?: throw AsrEngineException("sherpa-onnx OnlineRecognizer 缺少 getResult")
-        private val resetMethod: Method = recognizer.javaClass.methods.firstOrNull { it.name == "reset" && it.parameterCount == 1 }
-            ?: throw AsrEngineException("sherpa-onnx OnlineRecognizer 缺少 reset")
-        private val decodeMethod: Method = recognizer.javaClass.methods.firstOrNull {
-            it.name == "decode" && it.parameterCount == 1 && it.parameterTypes[0].isAssignableFrom(streamClass)
-        } ?: throw AsrEngineException("sherpa-onnx OnlineRecognizer 缺少 decode(OnlineStream)")
+        private val acceptWaveformMethod = requiredMethod(
+            stream, "acceptWaveform", "OnlineStream 缺少 acceptWaveform(FloatArray, Int)", 2,
+        ) { it.parameterTypes[0] == FloatArray::class.java }
+        private val isReadyMethod = requiredMethod(recognizer, "isReady", "OnlineRecognizer 缺少 isReady", 1)
+        private val isEndpointMethod = requiredMethod(recognizer, "isEndpoint", "OnlineRecognizer 缺少 isEndpoint", 1)
+        private val getResultMethod = requiredMethod(recognizer, "getResult", "OnlineRecognizer 缺少 getResult", 1)
+        private val resetMethod = requiredMethod(recognizer, "reset", "OnlineRecognizer 缺少 reset", 1)
+        private val decodeMethod = requiredMethod(
+            recognizer, "decode", "OnlineRecognizer 缺少 decode(OnlineStream)", 1,
+        ) { it.parameterTypes[0].isAssignableFrom(streamClass) }
         private val resultTextMethod: Method? =
             getResultMethod.returnType.methods.firstOrNull { it.name == "getText" && it.parameterCount == 0 }
         private var closed = false
@@ -231,7 +238,6 @@ class ReflectiveSherpaRuntime(
                 }
             }
         }
-
 
         private fun ensureOpen() {
             if (closed) throw AsrEngineException("sherpa-onnx 识别器已关闭")
