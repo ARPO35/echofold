@@ -1,8 +1,4 @@
 /// 分层语义任务的持久化存储：待批来源、队列、批提交与依赖失效。
-///
-/// 全部方法挂在同一个 [EchoDatabase] 上，和证据、版本共用事务；调度者只通过本类读写，
-/// 不直接等待 HTTP。有效性判定复用 [SemanticProjection]：按存储的有序来源逐项比较当前
-/// 有效上游，不另造哈希。
 library;
 
 import 'dart:async';
@@ -17,11 +13,6 @@ import 'echo_database.dart';
 import 'semantic_projection.dart';
 
 /// 单个会话在一次调度规划内的只读快照。
-///
-/// 同一 [snapshot] 支撑各层待批来源、标题资格、GAP/序数分组与说话人身份来源；
-/// 待批来源按层惰性计算并缓存。只在一次规划轮内使用，不得跨轮保留。
-/// 本对象不参与写协议：入队/领取仍按原持久规则记录来源，来源是否仍有效由
-/// 提交与下游失效路径按数据库当前状态重新校验。
 final class SemanticPlanSnapshot {
   SemanticPlanSnapshot._(this.snapshot, this._pendingFor);
 
@@ -32,7 +23,6 @@ final class SemanticPlanSnapshot {
 
   String get sessionId => snapshot.sessionId;
 
-  /// 该层当前可进入请求的待批来源；同一快照内只计算一次。
   List<SemanticInput> pending(ProcessingStage stage) =>
       _pendingByStage.putIfAbsent(stage, () => _pendingFor(stage));
 }
@@ -44,23 +34,16 @@ final class SemanticStore {
   final EchoDatabase database;
   final SemanticProjection projection;
 
-  /// 同一会话同时排队 + 运行中的任务上限。
   static const int queueCapacity = 32;
 
-  /// 影响调度的已提交变化；订阅者据此重新计算待批来源。
   Stream<void> get changes => database.semanticChanges;
 
-  /// 当前会话该层尚未成功处理、可进入请求的有效输入，按 ordinal 排列。
   Future<List<SemanticInput>> pending(
     String sessionId,
     ProcessingStage layer,
-  ) async {
-    final SemanticSnapshot snapshot = await projection.load(sessionId);
-    return _pending(snapshot, layer);
-  }
+  ) async =>
+      _pending(await projection.load(sessionId), layer);
 
-  /// 读取一次规划用的会话快照：投影只加载一次，各层待批、标题资格、分组与
-  /// 身份来源共用；调用方不得跨轮缓存。
   Future<SemanticPlanSnapshot> planSnapshot(String sessionId) async {
     final SemanticSnapshot snapshot = await projection.load(sessionId);
     return SemanticPlanSnapshot._(
@@ -86,9 +69,8 @@ final class SemanticStore {
       final int readyAt = batch.inputs
           .map((SemanticInput input) => input.readyAtUtcMs)
           .reduce(min);
-      final int capturedThrough = batch.inputs
-          .map((SemanticInput input) => input.capturedEndMs)
-          .reduce(max);
+      final int capturedThrough =
+          batch.inputs.map((SemanticInput input) => input.capturedEndMs).reduce(max);
       await database.customStatement(
         'INSERT INTO jobs (id, idempotency_key, session_id, target_id, layer, state, '
         'source_versions, source_set_hash, prompt_version, model, created_at_utc, '
@@ -110,17 +92,13 @@ final class SemanticStore {
           batch.model,
           now,
           now,
-          jsonEncode(
-            batch.inputs.map((SemanticInput input) => input.toJson()).toList(),
-          ),
+          jsonEncode(batch.inputs.map((SemanticInput input) => input.toJson()).toList()),
           capturedThrough,
           batch.endpointIdentity,
           batch.userInitiated ? 1 : 0,
-          jsonEncode(
-            batch.identityDependencies
-                .map((SourceVersionRef ref) => ref.toJson())
-                .toList(),
-          ),
+          jsonEncode(batch.identityDependencies
+              .map((SourceVersionRef ref) => ref.toJson())
+              .toList()),
           readyAt,
         ],
       );
@@ -130,47 +108,31 @@ final class SemanticStore {
     return stored;
   }
 
-  /// 原子领取最早就绪的任务：QUEUED → RUNNING；无任务返回 `null`。
-  Future<SemanticBatch?> claimNext() async {
-    final SemanticBatch? batch = await database.transaction(() async {
-      final QueryRow? row = await database.customSelect(
-        "SELECT * FROM jobs WHERE state = 'QUEUED' "
-        'ORDER BY ready_at_utc, '
-        "CASE WHEN layer = ${ProcessingStage.title.persistedLayer} THEN 0 ELSE 1 END, "
-        'created_at_utc, layer, id LIMIT 1',
-      ).getSingleOrNull();
-      if (row == null) return null;
-      final int now = DateTime.now().millisecondsSinceEpoch;
-      final int updated = await database.customUpdate(
-        "UPDATE jobs SET state = 'RUNNING', updated_at_utc = ? "
-        "WHERE id = ? AND state = 'QUEUED'",
-        variables: <Variable<Object>>[
-          Variable<int>(now),
-          Variable<String>(row.read<String>('id')),
-        ],
+  Future<SemanticBatch?> claimNext() => _claim(
+        () => database.customSelect(
+          "SELECT * FROM jobs WHERE state = 'QUEUED' ORDER BY ready_at_utc, "
+          "CASE WHEN layer = ${ProcessingStage.title.persistedLayer} THEN 0 ELSE 1 END, "
+          'created_at_utc, layer, id LIMIT 1',
+        ).getSingleOrNull(),
       );
-      if (updated == 0) return null;
-      return _batchFromRow(row);
-    });
-    if (batch != null) database.notifySemanticChange();
-    return batch;
-  }
 
-  /// 原子领取指定幂等键的 QUEUED 任务；只用于用户显式触发、需要立即执行并回报结果的路径。
-  Future<SemanticBatch?> claimByKey(String idempotencyKey) async {
-    final int now = DateTime.now().millisecondsSinceEpoch;
+  Future<SemanticBatch?> claimByKey(String idempotencyKey) => _claim(
+        () => database.customSelect(
+          "SELECT * FROM jobs WHERE id = ? AND state = 'QUEUED'",
+          variables: <Variable<Object>>[Variable<String>(idempotencyKey)],
+        ).getSingleOrNull(),
+      );
+
+  Future<SemanticBatch?> _claim(Future<QueryRow?> Function() find) async {
     final SemanticBatch? batch = await database.transaction(() async {
-      final QueryRow? row = await database.customSelect(
-        "SELECT * FROM jobs WHERE id = ? AND state = 'QUEUED'",
-        variables: <Variable<Object>>[Variable<String>(idempotencyKey)],
-      ).getSingleOrNull();
+      final QueryRow? row = await find();
       if (row == null) return null;
       final int updated = await database.customUpdate(
         "UPDATE jobs SET state = 'RUNNING', updated_at_utc = ? "
         "WHERE id = ? AND state = 'QUEUED'",
         variables: <Variable<Object>>[
-          Variable<int>(now),
-          Variable<String>(idempotencyKey),
+          Variable<int>(DateTime.now().millisecondsSinceEpoch),
+          Variable<String>(row.read<String>('id')),
         ],
       );
       if (updated == 0) return null;
@@ -204,11 +166,8 @@ final class SemanticStore {
       for (int index = 0; index < outputs.length; index++) {
         final SemanticOutput output = outputs[index];
         final bool isTitle = batch.layer == ProcessingStage.title;
-        final String artifactId = isTitle
-            ? 'art:${batch.idempotencyKey}'
-            : 'art:${batch.idempotencyKey}:${output.segmentId}';
-        // 逐段产物的来源只记录该段自己的上游 + 身份版本；标题记录整批来源。
-        // 这样阅读投影可以逐项比较每段当前上游，而不被同批其他段污染。
+        final String artifactId =
+            isTitle ? 'art:${batch.idempotencyKey}' : 'art:${batch.idempotencyKey}:${output.segmentId}';
         final SourceSet artifactSources = isTitle
             ? batch.sourceSet
             : SourceSet(<SourceVersionRef>[
@@ -231,23 +190,14 @@ final class SemanticStore {
             batch.promptVersion,
             batch.model,
             now,
-            jsonEncode(
-              output.citations
-                  .map((SemanticCitation citation) => citation.toJson())
-                  .toList(),
-            ),
+            jsonEncode(_artifactCitations(batch, output)
+                .map((ArtifactCitation citation) => citation.toJson())
+                .toList()),
           ],
         );
-        if (isTitle) {
-          await _writeTitle(batch, artifactId, output.text, now);
-        }
+        if (isTitle) await _writeTitle(batch, artifactId, output.text, now);
       }
-      await _closeJob(
-        batch.idempotencyKey,
-        JobState.succeeded,
-        null,
-        updatedAtUtcMs: now,
-      );
+      await _closeJob(batch.idempotencyKey, JobState.succeeded, null, updatedAtUtcMs: now);
       return true;
     });
     await _revalidate(batch.sessionId);
@@ -258,7 +208,6 @@ final class SemanticStore {
     return accepted;
   }
 
-  /// 终态失败；不循环重排，只有显式重试或来源/配置身份变化才会再次安排。
   Future<void> fail(SemanticBatch batch, String category) async {
     await database.transaction(() async {
       await _closeJob(
@@ -271,37 +220,25 @@ final class SemanticStore {
     database.notifySemanticChange();
   }
 
-  /// 崩溃恢复：未提交的 RUNNING 任务回到待调度（可重建 batch）。
+  /// 崩溃恢复：未提交的 RUNNING 任务回到待调度。
   Future<void> recoverJobs() async {
-    final int now = DateTime.now().millisecondsSinceEpoch;
     await database.customUpdate(
       "UPDATE jobs SET state = 'QUEUED', updated_at_utc = ? WHERE state = 'RUNNING'",
-      variables: <Variable<Object>>[Variable<int>(now)],
+      variables: <Variable<Object>>[
+        Variable<int>(DateTime.now().millisecondsSinceEpoch),
+      ],
     );
     database.notifySemanticChange();
   }
 
-  /// 有有效待处理输入或未终态任务的会话。
   Future<List<String>> schedulableSessions() async {
-    final Set<String> sessions = await _activeSemanticSessions();
-    for (final String sessionId in await _segmentSessions()) {
-      if (sessions.contains(sessionId)) continue;
-      final SemanticSnapshot snapshot = await projection.load(sessionId);
-      for (final ProcessingStage stage in ProcessingStage.values) {
-        if (_pending(snapshot, stage).isNotEmpty) {
-          sessions.add(sessionId);
-          break;
-        }
-      }
-    }
-    final List<String> result = sessions.toList()..sort();
-    return result;
+    final List<String> sessions = <String>[];
+    await forEachSchedulablePlan((SemanticPlanSnapshot plan) async {
+      sessions.add(plan.sessionId);
+    });
+    return sessions;
   }
 
-  /// 逐个会话读取只读规划快照并交给 [visit]；同一时刻最多持有一份快照。
-  ///
-  /// 有活动任务的会话总会访问；其余会话只有存在任一层待批来源时才访问。
-  /// 按会话 ID 排序以保证调度顺序稳定；只在单轮内使用，不跨轮缓存。
   Future<void> forEachSchedulablePlan(
     Future<void> Function(SemanticPlanSnapshot plan) visit,
   ) async {
@@ -324,8 +261,6 @@ final class SemanticStore {
     }
   }
 
-  /// 沿来源依赖重新校验整会话：无效产物 STALE、失效任务作废、相关标题清除。
-  /// 供人工编辑、重识别与说话人修订在提交后调用。
   Future<void> invalidateDependents(String sessionId) async {
     await _revalidate(sessionId);
     database.notifySemanticChange();
@@ -340,7 +275,7 @@ final class SemanticStore {
         variables: <Variable<Object>>[Variable<String>(sessionId)],
       ).get();
       for (final QueryRow row in rows) {
-        final List<SemanticInput> inputs = _parseInputs(row.read<String>('inputs'));
+        final List<SemanticInput> inputs = decodeInputs(row.read<String>('inputs'));
         if (!inputs.any((SemanticInput input) => input.segmentId == segmentId)) {
           continue;
         }
@@ -367,9 +302,7 @@ final class SemanticStore {
         'FROM segments WHERE id = ?',
         variables: <Variable<Object>>[Variable<String>(segmentId)],
       ).getSingleOrNull();
-      if (segment == null) {
-        throw StateError('未知转写段：$segmentId');
-      }
+      if (segment == null) throw StateError('未知转写段：$segmentId');
       final QueryRow count = await database.customSelect(
         "SELECT COUNT(*) AS n FROM versions WHERE segment_id = ? AND kind = 'USER'",
         variables: <Variable<Object>>[Variable<String>(segmentId)],
@@ -441,73 +374,49 @@ final class SemanticStore {
     database.notifySemanticChange();
   }
 
-  // ---- 内部 ----
+  Future<Set<String>> _activeSemanticSessions() => _querySessionIds(
+        "SELECT DISTINCT session_id AS id FROM jobs WHERE state IN ('QUEUED', 'RUNNING')",
+      );
 
-  /// 排队或运行中的任务所属会话；这些会话即使暂无新待批来源也要继续调度。
-  Future<Set<String>> _activeSemanticSessions() async {
-    final Set<String> sessions = <String>{};
-    final List<QueryRow> rows = await database.customSelect(
-      "SELECT DISTINCT session_id AS id FROM jobs WHERE state IN ('QUEUED', 'RUNNING')",
-    ).get();
-    for (final QueryRow row in rows) {
-      sessions.add(row.read<String>('id'));
-    }
-    return sessions;
-  }
+  Future<Set<String>> _segmentSessions() =>
+      _querySessionIds('SELECT DISTINCT session_id AS id FROM segments');
 
-  /// 有段记录的会话；是否真正可调度由调用方按待批来源判断。
-  Future<Set<String>> _segmentSessions() async {
-    final Set<String> sessions = <String>{};
-    final List<QueryRow> rows = await database.customSelect(
-      'SELECT DISTINCT session_id AS id FROM segments',
-    ).get();
-    for (final QueryRow row in rows) {
-      sessions.add(row.read<String>('id'));
-    }
-    return sessions;
-  }
+  Future<Set<String>> _querySessionIds(String sql) async => <String>{
+        for (final QueryRow row in await database.customSelect(sql).get())
+          row.read<String>('id'),
+      };
 
-  /// 可进入请求的有效输入；不考虑任务占位（供 commit 复核）。
+  static (SourceVersionRef?, String?, int?) _upstreamOf(
+    SemanticChain chain,
+    ProcessingStage layer,
+  ) =>
+      switch (layer) {
+        ProcessingStage.l1 => (chain.l0Source, chain.l0Text, chain.l0ReadyAtUtcMs),
+        ProcessingStage.l2 => (chain.l1Source, chain.l1Text, chain.l1ReadyAtUtcMs),
+        ProcessingStage.l3 => (chain.l2Source, chain.l2Text, chain.l2ReadyAtUtcMs),
+        ProcessingStage.title => (chain.l1Source, chain.l1Text, chain.l1ReadyAtUtcMs),
+      };
+
   List<SemanticInput> _eligible(SemanticSnapshot snapshot, ProcessingStage layer) {
-    switch (layer) {
-      case ProcessingStage.title:
-        final List<SemanticInput> titleInputs = <SemanticInput>[];
-        for (final SemanticChain chain in snapshot.chains) {
-          if (chain.l1Source == null || chain.l1Text == null) continue;
-          titleInputs.add(_input(chain, chain.l1Source!, chain.l1Text!, chain.l1ReadyAtUtcMs));
-        }
-        return titleInputs;
-      case ProcessingStage.l1:
-        final List<SemanticInput> l1Inputs = <SemanticInput>[];
-        for (final SemanticChain chain in snapshot.chains) {
-          if (chain.l1Text != null) continue;
-          final SourceVersionRef? source = chain.l0Source;
-          final String? text = chain.l0Text;
-          if (source == null || text == null || text.trim().isEmpty) continue;
-          l1Inputs.add(_input(chain, source, text, chain.l0ReadyAtUtcMs));
-        }
-        return l1Inputs;
-      case ProcessingStage.l2:
-        final List<SemanticInput> l2Inputs = <SemanticInput>[];
-        for (final SemanticChain chain in snapshot.chains) {
-          if (chain.l2Text != null) continue;
-          final SourceVersionRef? source = chain.l1Source;
-          final String? text = chain.l1Text;
-          if (source == null || text == null || text.trim().isEmpty) continue;
-          l2Inputs.add(_input(chain, source, text, chain.l1ReadyAtUtcMs));
-        }
-        return l2Inputs;
-      case ProcessingStage.l3:
-        final List<SemanticInput> l3Inputs = <SemanticInput>[];
-        for (final SemanticChain chain in snapshot.chains) {
-          if (chain.l3Text != null) continue;
-          final SourceVersionRef? source = chain.l2Source;
-          final String? text = chain.l2Text;
-          if (source == null || text == null || text.trim().isEmpty) continue;
-          l3Inputs.add(_input(chain, source, text, chain.l2ReadyAtUtcMs));
-        }
-        return l3Inputs;
+    final List<SemanticInput> inputs = <SemanticInput>[];
+    for (final SemanticChain chain in snapshot.chains) {
+      final bool hasExisting = switch (layer) {
+        ProcessingStage.l1 => chain.l1Text != null,
+        ProcessingStage.l2 => chain.l2Text != null,
+        ProcessingStage.l3 => chain.l3Text != null,
+        ProcessingStage.title => false,
+      };
+      if (hasExisting) continue;
+      final (SourceVersionRef? source, String? text, int? readyAtUtcMs) =
+          _upstreamOf(chain, layer);
+      if (source == null ||
+          text == null ||
+          (layer != ProcessingStage.title && text.trim().isEmpty)) {
+        continue;
+      }
+      inputs.add(_input(chain, source, text, readyAtUtcMs));
     }
+    return inputs;
   }
 
   SemanticInput _input(
@@ -537,7 +446,8 @@ final class SemanticStore {
     final List<SemanticInput> inputs = _eligible(snapshot, layer);
     final List<SemanticInput> open = <SemanticInput>[];
     for (final SemanticInput input in inputs) {
-      if (_blockedByJobs(snapshot, layer, <SourceVersionRef>[input.source], <SemanticInput>[input])) {
+      if (_blockedByJobs(snapshot, layer, <SourceVersionRef>[input.source],
+          <SemanticInput>[input])) {
         continue;
       }
       open.add(input);
@@ -545,12 +455,6 @@ final class SemanticStore {
     return open;
   }
 
-  /// 已排队/在跑，或有源未变的终态失败（等待显式重试）时，该输入不再重复安排。
-  ///
-  /// 标题任务覆盖整批 L1 来源，仍按整批 [matchesSources] 比较；其他层的任务可能
-  /// 分组覆盖多个段，[job.sourceVersions] 含整组输入来源，不能拿单个输入的核心
-  /// 来源去整批匹配。改为逐段对齐：任务里同 segmentId 的输入来源必须完全相等，
-  /// 且来源集尾部的身份依赖仍是当前说话人版本。
   bool _blockedByJobs(
     SemanticSnapshot snapshot,
     ProcessingStage stage,
@@ -573,22 +477,27 @@ final class SemanticStore {
           }
         }
         if (!sameSources) continue;
-        bool sameIdentity = true;
-        for (final SourceVersionRef dependency
-            in job.sourceVersions.skip(job.inputs.length)) {
-          if (snapshot.speakerVersions[dependency.sourceId] != dependency.versionId) {
-            sameIdentity = false;
-            break;
-          }
+        if (!_identityCurrent(snapshot, job.sourceVersions.skip(job.inputs.length))) {
+          continue;
         }
-        if (!sameIdentity) continue;
       }
       if (job.isActive || job.isFailed) return true;
     }
     return false;
   }
 
-  /// 任务内覆盖 [segmentId] 的输入；分组任务按段对齐时使用。
+  static bool _identityCurrent(
+    SemanticSnapshot snapshot,
+    Iterable<SourceVersionRef> dependencies,
+  ) {
+    for (final SourceVersionRef dependency in dependencies) {
+      if (snapshot.speakerVersions[dependency.sourceId] != dependency.versionId) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   SemanticInput? _jobInputOf(SemanticJobRecord job, String segmentId) {
     for (final SemanticInput input in job.inputs) {
       if (input.segmentId == segmentId) return input;
@@ -596,32 +505,53 @@ final class SemanticStore {
     return null;
   }
 
+  static SourceVersionRef? _upstreamSource(
+    SemanticChain chain,
+    ProcessingStage stage,
+  ) =>
+      _upstreamOf(chain, stage).$1;
+
+  static bool _orderedL1Matches(
+    List<SourceVersionRef> ordered,
+    List<SemanticInput> inputs, {
+    required bool exact,
+  }) {
+    if (exact ? inputs.length != ordered.length : inputs.length > ordered.length) {
+      return false;
+    }
+    for (int index = 0; index < inputs.length; index++) {
+      if (inputs[index].segmentId != ordered[index].sourceId) return false;
+    }
+    return true;
+  }
+
   bool _inputsStillCurrent(SemanticSnapshot snapshot, SemanticBatch batch) {
-    if (batch.layer == ProcessingStage.title) {
-      final List<SourceVersionRef> ordered = snapshot.effectiveL1Sources;
-      if (batch.inputs.length > ordered.length) return false;
-      for (int index = 0; index < batch.inputs.length; index++) {
-        if (batch.inputs[index].segmentId != ordered[index].sourceId) return false;
-      }
+    if (batch.layer == ProcessingStage.title &&
+        !_orderedL1Matches(snapshot.effectiveL1Sources, batch.inputs, exact: false)) {
+      return false;
     }
     for (final SemanticInput input in batch.inputs) {
       final SemanticChain? chain = _chainOf(snapshot, input.segmentId);
       if (chain == null) return false;
-      final SourceVersionRef? current = switch (batch.layer) {
-        ProcessingStage.l1 => chain.l0Source,
-        ProcessingStage.l2 => chain.l1Source,
-        ProcessingStage.l3 => chain.l2Source,
-        ProcessingStage.title => chain.l1Source,
-      };
-      if (current != input.source) return false;
+      if (_upstreamSource(chain, batch.layer) != input.source) return false;
     }
-    for (final SourceVersionRef dependency in batch.identityDependencies) {
-      if (snapshot.speakerVersions[dependency.sourceId] != dependency.versionId) {
-        return false;
-      }
-    }
-    return true;
+    return _identityCurrent(snapshot, batch.identityDependencies);
   }
+
+  /// 把批内 sourceIndex 引用解析为持久化来源身份与正文范围。
+  static List<ArtifactCitation> _artifactCitations(
+    SemanticBatch batch,
+    SemanticOutput output,
+  ) =>
+      <ArtifactCitation>[
+        for (final SemanticCitation citation in output.citations)
+          ArtifactCitation(
+            sourceId: batch.inputs[citation.sourceIndex].source.sourceId,
+            versionId: batch.inputs[citation.sourceIndex].source.versionId,
+            startChar: citation.start,
+            endChar: citation.end,
+          ),
+      ];
 
   bool _outputsValid(SemanticBatch batch, List<SemanticOutput> outputs) {
     if (batch.layer == ProcessingStage.title) {
@@ -656,31 +586,28 @@ final class SemanticStore {
     String artifactId,
     String text,
     int generatedAtUtcMs,
-  ) async {
-    await database.customStatement(
-      'INSERT INTO titles (session_id, placeholder, latest_title, '
-      'latest_version_id, source_versions, source_set_hash, generated_at_utc) '
-      "VALUES (?, (SELECT COALESCE(placeholder_title, '录音') FROM sessions WHERE id = ?), "
-      '?, ?, ?, ?, ?) '
-      'ON CONFLICT(session_id) DO UPDATE SET '
-      'latest_title = excluded.latest_title, '
-      'latest_version_id = excluded.latest_version_id, '
-      'source_versions = excluded.source_versions, '
-      'source_set_hash = excluded.source_set_hash, '
-      'generated_at_utc = excluded.generated_at_utc',
-      <Object?>[
-        batch.sessionId,
-        batch.sessionId,
-        text,
-        artifactId,
-        jsonEncode(batch.sourceSet.toJson()),
-        batch.sourceSetHash,
-        generatedAtUtcMs,
-      ],
-    );
-  }
+  ) =>
+      database.customStatement(
+        'INSERT INTO titles (session_id, placeholder, latest_title, latest_version_id, '
+        'source_versions, source_set_hash, generated_at_utc) '
+        "VALUES (?, (SELECT COALESCE(placeholder_title, '录音') FROM sessions WHERE id = ?), "
+        '?, ?, ?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET '
+        'latest_title = excluded.latest_title, '
+        'latest_version_id = excluded.latest_version_id, '
+        'source_versions = excluded.source_versions, '
+        'source_set_hash = excluded.source_set_hash, '
+        'generated_at_utc = excluded.generated_at_utc',
+        <Object?>[
+          batch.sessionId,
+          batch.sessionId,
+          text,
+          artifactId,
+          jsonEncode(batch.sourceSet.toJson()),
+          batch.sourceSetHash,
+          generatedAtUtcMs,
+        ],
+      );
 
-  /// 逐项重新校验本会话产物与排队任务：来源不再一致的产物 STALE、任务 SUPERSEDED。
   Future<void> _revalidate(String sessionId) async {
     final SemanticSnapshot snapshot = await projection.load(sessionId);
     for (final SemanticArtifactRecord artifact in snapshot.artifacts) {
@@ -697,8 +624,8 @@ final class SemanticStore {
       if (artifact.layer == ProcessingStage.title.persistedLayer) {
         await database.customStatement(
           'UPDATE titles SET latest_title = NULL, latest_version_id = NULL, '
-          'source_versions = NULL, source_set_hash = NULL, '
-          'generated_at_utc = NULL WHERE session_id = ? AND latest_version_id = ?',
+          'source_versions = NULL, source_set_hash = NULL, generated_at_utc = NULL '
+          'WHERE session_id = ? AND latest_version_id = ?',
           <Object?>[sessionId, artifact.id],
         );
       }
@@ -711,54 +638,38 @@ final class SemanticStore {
     }
   }
 
-  /// 产物按层推导当前有效上游核心来源；空列表表示无法成立（应失效）。
   List<SourceVersionRef> _expectedCore(
     SemanticSnapshot snapshot,
     SemanticArtifactRecord artifact,
   ) {
-    if (artifact.layer == ProcessingStage.title.persistedLayer) {
-      return snapshot.effectiveL1Sources;
-    }
+    final ProcessingStage? stage = artifact.stage;
+    if (stage == null) return const <SourceVersionRef>[];
+    if (stage == ProcessingStage.title) return snapshot.effectiveL1Sources;
     final String? segmentId = artifact.segmentId;
     if (segmentId == null) return const <SourceVersionRef>[];
     final SemanticChain? chain = _chainOf(snapshot, segmentId);
     if (chain == null) return const <SourceVersionRef>[];
-    final SourceVersionRef? source;
-    if (artifact.layer == ProcessingStage.l1.persistedLayer) {
-      source = chain.l0Source;
-    } else if (artifact.layer == ProcessingStage.l2.persistedLayer) {
-      source = chain.l1Source;
-    } else if (artifact.layer == ProcessingStage.l3.persistedLayer) {
-      source = chain.l2Source;
-    } else {
-      source = null;
-    }
+    final SourceVersionRef? source = _upstreamSource(chain, stage);
     return source == null ? const <SourceVersionRef>[] : <SourceVersionRef>[source];
   }
 
   bool _jobStillCurrent(SemanticSnapshot snapshot, SemanticJobRecord job) {
     if (job.inputs.isEmpty) return false;
-    if (job.stage == ProcessingStage.title) {
+    final ProcessingStage? stage = job.stage;
+    if (stage == ProcessingStage.title) {
       final List<SourceVersionRef> core = snapshot.effectiveL1Sources;
       if (core.isEmpty) return false;
-      if (job.inputs.length != core.length) return false;
-      for (int index = 0; index < core.length; index++) {
-        if (job.inputs[index].segmentId != core[index].sourceId) return false;
-      }
+      if (!_orderedL1Matches(core, job.inputs, exact: true)) return false;
       return matchesSources(job.sourceVersions, core, snapshot.speakerVersions);
     }
+    if (stage == null) return false;
     final List<SourceVersionRef> core = <SourceVersionRef>[];
     for (final SemanticInput input in job.inputs) {
       final SemanticChain? chain = _chainOf(snapshot, input.segmentId);
       if (chain == null) return false;
-      final SourceVersionRef? current = switch (job.stage) {
-        ProcessingStage.l1 => chain.l0Source,
-        ProcessingStage.l2 => chain.l1Source,
-        ProcessingStage.l3 => chain.l2Source,
-        ProcessingStage.title || null => null,
-      };
-      if (current != input.source) return false;
-      core.add(current!);
+      final SourceVersionRef? current = _upstreamSource(chain, stage);
+      if (current == null || current != input.source) return false;
+      core.add(current);
     }
     return matchesSources(job.sourceVersions, core, snapshot.speakerVersions);
   }
@@ -788,26 +699,19 @@ final class SemanticStore {
       );
 
   SemanticBatch _batchFromRow(QueryRow row) {
-    final ProcessingStage? stage = ProcessingStage.fromPersistedLayer(row.read<int>('layer'));
-    if (stage == null) {
-      throw StateError('任务层号非法：${row.read<int>('layer')}');
-    }
+    final ProcessingStage? stage =
+        ProcessingStage.fromPersistedLayer(row.read<int>('layer'));
+    if (stage == null) throw StateError('任务层号非法：${row.read<int>('layer')}');
     return SemanticBatch(
       sessionId: row.read<String>('session_id'),
       layer: stage,
-      inputs: _parseInputs(row.read<String>('inputs')),
+      inputs: decodeInputs(row.read<String>('inputs')),
       model: row.read<String>('model'),
       promptVersion: row.read<String>('prompt_version'),
       idempotencyKey: row.read<String>('idempotency_key'),
       userInitiated: row.read<bool>('user_initiated'),
       endpointIdentity: row.read<String>('endpoint_identity'),
-      identityDependencies: _parseSourceRefs(row.read<String>('identity_dependencies')),
+      identityDependencies: decodeSourceRefs(row.read<String>('identity_dependencies')),
     );
   }
-
-  static List<SemanticInput> _parseInputs(String json) =>
-      (jsonDecode(json) as List).map(SemanticInput.fromJson).toList(growable: false);
-
-  static List<SourceVersionRef> _parseSourceRefs(String json) =>
-      (jsonDecode(json) as List).map(SourceVersionRef.fromJson).toList(growable: false);
 }

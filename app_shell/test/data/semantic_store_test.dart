@@ -10,6 +10,7 @@ import 'package:echofold_app/data/semantic_store.dart';
 import 'package:echofold_app/data/transcript_store.dart';
 import 'package:echofold_app/domain/models.dart';
 import 'package:echofold_app/domain/semantic_processing.dart';
+import 'package:echofold_app/export/session_export_loader.dart';
 import 'package:echofold_app/native/asr_event.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -291,9 +292,26 @@ void main() {
     expect(
       jsonDecode(artifact.read<String>('citations')),
       <Object?>[
-        <String, Object?>{'sourceIndex': 0, 'start': 0, 'end': 3},
+        <String, Object?>{
+          'sourceId': 'f1',
+          'versionId': 'art:kL1:f1',
+          'startChar': 0,
+          'endChar': 3,
+        },
       ],
+      reason: '引用必须按输入来源解析为持久化 ArtifactCitation',
     );
+    final exported = await SessionExportLoader(database).load('s');
+    final List<SemanticArtifact> exportedL2 = <SemanticArtifact>[
+      for (final SemanticArtifact item in exported.artifactsOf('f1'))
+        if (item.layer == SemanticLayer.l2) item,
+    ];
+    expect(exportedL2, hasLength(1));
+    final ArtifactCitation citation = exportedL2.single.citations.single;
+    expect(citation.sourceId, 'f1');
+    expect(citation.versionId, 'art:kL1:f1');
+    expect(citation.startChar, 0);
+    expect(citation.endChar, 3);
 
     expect(
       await process(
@@ -638,6 +656,28 @@ void main() {
       'SELECT latest_title, latest_version_id FROM titles',
     ).getSingle();
     expect(row.read<String>('latest_title'), '会话标题');
+    final QueryRow titleArtifact = await database.customSelect(
+      "SELECT citations FROM artifacts WHERE id = 'art:title'",
+    ).getSingle();
+    expect(
+      jsonDecode(titleArtifact.read<String>('citations')),
+      <Object?>[
+        <String, Object?>{
+          'sourceId': 'f2',
+          'versionId': 'art:l1:f2',
+          'startChar': 0,
+          'endChar': 1,
+        },
+      ],
+      reason: '标题引用同样按输入来源解析',
+    );
+    final exported = await SessionExportLoader(database).load('s');
+    final ArtifactCitation titleCitation =
+        exported.titleArtifact!.citations.single;
+    expect(titleCitation.sourceId, 'f2');
+    expect(titleCitation.versionId, 'art:l1:f2');
+    expect(titleCitation.startChar, 0);
+    expect(titleCitation.endChar, 1);
 
     // 新标题只更新内容。
     await transcript.append(finalEvent(seq: 3, finalId: 'f3', text: '第三段。', start: 2000, end: 3000));
