@@ -1,8 +1,4 @@
 /// OpenAI 兼容 BYOK 客户端：HTTPS 根校验、受限重定向、有界重试与脱敏失败。
-///
-/// 本文件是唯一允许接触网络与 API Key 的位置：用户填写的 URL 是 **API 根**，
-/// 请求路径由本文件拼接，绝不额外补 `/v1`；任何失败都只带类别、状态码和脱敏文案，
-/// 不含 Key、Authorization、完整地址或正文。
 library;
 
 import 'dart:async';
@@ -10,7 +6,6 @@ import 'dart:convert';
 
 import 'package:dio/dio.dart';
 
-/// 请求失败类别；[LlmFailure.message] 只用于界面提示，不含敏感内容。
 enum LlmFailureCode {
   httpsRequired,
   redirectCrossOrigin,
@@ -25,7 +20,7 @@ enum LlmFailureCode {
   invalidResponse,
 }
 
-/// 端点失败；调用方按 [code] 决定是否可重试、是否显示手输入口。
+/// 端点失败；[message] 只用于界面提示，不含敏感内容。
 final class LlmFailure implements Exception {
   const LlmFailure(this.code, this.message, {this.statusCode});
 
@@ -38,7 +33,6 @@ final class LlmFailure implements Exception {
       'LlmFailure(${code.name}${statusCode == null ? '' : ', $statusCode'}): $message';
 }
 
-/// 一次聊天消息；只由提示词合同构造，正文不写日志。
 final class ChatMessage {
   const ChatMessage({required this.role, required this.content});
 
@@ -51,7 +45,6 @@ final class ChatMessage {
       };
 }
 
-/// 可注入的 HTTP 请求；不含默认头，头由 [LlmClient] 按目标装配。
 final class LlmHttpRequest {
   const LlmHttpRequest({
     required this.method,
@@ -66,7 +59,6 @@ final class LlmHttpRequest {
   final String? body;
 }
 
-/// 可注入的 HTTP 响应。
 final class LlmHttpResponse {
   const LlmHttpResponse({
     required this.statusCode,
@@ -89,7 +81,6 @@ final class TransportFailure implements Exception {
   String toString() => 'TransportFailure(timeout: $timeout)';
 }
 
-/// HTTP 传输抽象；测试注入内存实现，生产使用 [DioHttpTransport]。
 abstract interface class HttpTransport {
   Future<LlmHttpResponse> send(LlmHttpRequest request);
 }
@@ -116,21 +107,15 @@ final class DioHttpTransport implements HttpTransport {
       final Response<dynamic> response = await _dio.request<dynamic>(
         request.uri.toString(),
         data: request.body,
-        options: Options(
-          method: request.method,
-          headers: request.headers,
-          followRedirects: false,
-          validateStatus: (int? _) => true,
-          responseType: ResponseType.plain,
-          receiveTimeout: LlmClient.receiveTimeout,
-        ),
+        options: Options(method: request.method, headers: request.headers),
       );
       return LlmHttpResponse(
         statusCode: response.statusCode ?? 0,
         headers: <String, String>{
           for (final MapEntry<String, List<String>> entry
               in response.headers.map.entries)
-            if (entry.value.isNotEmpty) entry.key.toLowerCase(): entry.value.first,
+            if (entry.value.isNotEmpty)
+              entry.key.toLowerCase(): entry.value.first,
         },
         body: response.data is String ? response.data! as String : '',
       );
@@ -145,14 +130,11 @@ final class DioHttpTransport implements HttpTransport {
 }
 
 /// 规范 API 根：HTTPS、无 userinfo/查询/片段，路径去掉尾部斜杠。
-///
-/// [identity] 用于任务幂等材料与在途结果校验，不含任何秘密。
 final class ApiRoot {
   ApiRoot._(this.uri);
 
   final Uri uri;
 
-  /// 解析并规范化用户填写的端点；非法时抛出 [LlmFailure]。
   factory ApiRoot.parse(String raw) {
     final String trimmed = raw.trim();
     if (trimmed.isEmpty) {
@@ -166,16 +148,10 @@ final class ApiRoot {
       throw const LlmFailure(LlmFailureCode.httpsRequired, '端点必须是 HTTPS');
     }
     if (parsed.userInfo.isNotEmpty) {
-      throw const LlmFailure(
-        LlmFailureCode.httpsRequired,
-        '端点不能包含用户名或密码',
-      );
+      throw const LlmFailure(LlmFailureCode.httpsRequired, '端点不能包含用户名或密码');
     }
     if (parsed.hasQuery || parsed.hasFragment) {
-      throw const LlmFailure(
-        LlmFailureCode.httpsRequired,
-        '端点不能包含查询参数或片段',
-      );
+      throw const LlmFailure(LlmFailureCode.httpsRequired, '端点不能包含查询参数或片段');
     }
     if (parsed.hasPort && (parsed.port <= 0 || parsed.port > 65535)) {
       throw const LlmFailure(LlmFailureCode.httpsRequired, '端点端口非法');
@@ -195,16 +171,12 @@ final class ApiRoot {
     );
   }
 
-  /// 有效端口参与同源判断；HTTPS 未写明时为 443。
   int get port => uri.port;
 
-  /// 同源标识，含端口。
   String get origin => 'https://${uri.host}:$port';
 
-  /// 规范 API 根字符串；不追加 `/v1`。
   String get identity => '$origin${uri.path}';
 
-  /// 在根下拼接 `models` / `chat/completions` 等相对路径。
   Uri endpoint(String relativePath) => uri.replace(
         path: uri.path.isEmpty ? '/$relativePath' : '${uri.path}/$relativePath',
         query: null,
@@ -212,10 +184,7 @@ final class ApiRoot {
       );
 }
 
-/// 结构化聊天完成客户端。
-///
-/// 所有请求共享同一套来源校验、重定向限制与重试预算；[sleep] 与 [retryDelays]
-/// 可注入，测试不需要真实等待。
+/// 结构化聊天完成客户端；所有请求共享来源校验、重定向限制与重试预算。
 final class LlmClient {
   LlmClient({
     required this.transport,
@@ -228,8 +197,6 @@ final class LlmClient {
 
   static const Duration connectTimeout = Duration(seconds: 15);
   static const Duration receiveTimeout = Duration(seconds: 45);
-
-  /// 最多三次同源 HTTPS 跳转。
   static const int maxRedirects = 3;
 
   final HttpTransport transport;
@@ -250,14 +217,10 @@ final class LlmClient {
     );
     _throwForStatus(response);
     final Object? decoded = _decodeJson(response.body);
-    final Object? raw = decoded is Map
-        ? (decoded['data'] ?? decoded['models'])
-        : decoded;
+    final Object? raw =
+        decoded is Map ? (decoded['data'] ?? decoded['models']) : decoded;
     if (raw is! List) {
-      throw const LlmFailure(
-        LlmFailureCode.invalidResponse,
-        '模型列表格式不兼容',
-      );
+      throw const LlmFailure(LlmFailureCode.invalidResponse, '模型列表格式不兼容');
     }
     final List<String> ids = <String>[];
     for (final Object? item in raw) {
@@ -271,7 +234,6 @@ final class LlmClient {
     return ids;
   }
 
-  /// 请求一次聊天完成并返回 `choices[0]` 的文本内容。
   Future<String> complete({
     required ApiRoot root,
     required String apiKey,
@@ -316,26 +278,22 @@ final class LlmClient {
   Future<LlmHttpResponse> _sendWithRetries(LlmHttpRequest request) async {
     int attempt = 0;
     while (true) {
+      final bool canRetry = attempt < retryDelays.length;
       try {
         final LlmHttpResponse response = await transport.send(request);
-        if (_isRetryableStatus(response.statusCode) &&
-            attempt < retryDelays.length) {
-          await _sleep(retryDelays[attempt]);
-          attempt++;
-          continue;
+        if (!_isRetryableStatus(response.statusCode) || !canRetry) {
+          return response;
         }
-        return response;
       } on TransportFailure catch (failure) {
-        if (failure.timeout && attempt < retryDelays.length) {
-          await _sleep(retryDelays[attempt]);
-          attempt++;
-          continue;
+        if (!failure.timeout) {
+          throw const LlmFailure(LlmFailureCode.network, '网络不可用，未发送请求');
         }
-        throw LlmFailure(
-          failure.timeout ? LlmFailureCode.timeout : LlmFailureCode.network,
-          failure.timeout ? '端点响应超时' : '网络不可用，未发送请求',
-        );
+        if (!canRetry) {
+          throw const LlmFailure(LlmFailureCode.timeout, '端点响应超时');
+        }
       }
+      await _sleep(retryDelays[attempt]);
+      attempt++;
     }
   }
 
@@ -369,10 +327,7 @@ final class LlmClient {
       }
       final String? location = response.headers['location'];
       if (location == null || location.trim().isEmpty) {
-        throw const LlmFailure(
-          LlmFailureCode.invalidResponse,
-          '端点重定向缺少 Location',
-        );
+        throw const LlmFailure(LlmFailureCode.invalidResponse, '端点重定向缺少 Location');
       }
       final Uri next = uri.resolve(location.trim());
       _checkRedirect(root, next);
@@ -386,32 +341,21 @@ final class LlmClient {
 
   void _checkRedirect(ApiRoot root, Uri next) {
     if (next.scheme.toLowerCase() != 'https') {
-      throw const LlmFailure(
-        LlmFailureCode.httpsRequired,
-        '端点重定向到非 HTTPS，已拒绝',
-      );
+      throw const LlmFailure(LlmFailureCode.httpsRequired, '端点重定向到非 HTTPS，已拒绝');
     }
     if (next.userInfo.isNotEmpty) {
       throw const LlmFailure(
-        LlmFailureCode.redirectCrossOrigin,
-        '端点重定向包含凭据信息，已拒绝',
-      );
+          LlmFailureCode.redirectCrossOrigin, '端点重定向包含凭据信息，已拒绝');
     }
     if (next.host.toLowerCase() != root.uri.host || next.port != root.port) {
       throw const LlmFailure(
-        LlmFailureCode.redirectCrossOrigin,
-        '端点重定向到其他主机或端口，已拒绝',
-      );
+          LlmFailureCode.redirectCrossOrigin, '端点重定向到其他主机或端口，已拒绝');
     }
     final String base = root.uri.path;
     final String path = next.path;
-    final bool withinRoot =
-        base.isEmpty || path == base || path.startsWith('$base/');
-    if (!withinRoot) {
+    if (!(base.isEmpty || path == base || path.startsWith('$base/'))) {
       throw const LlmFailure(
-        LlmFailureCode.redirectCrossOrigin,
-        '端点重定向超出原 API 根，已拒绝',
-      );
+          LlmFailureCode.redirectCrossOrigin, '端点重定向超出原 API 根，已拒绝');
     }
   }
 
@@ -426,16 +370,14 @@ final class LlmClient {
     }
     if (status == 404) {
       throw const LlmFailure(
-        LlmFailureCode.notFound,
-        '端点不存在或不支持该接口（404）',
-        statusCode: 404,
-      );
+          LlmFailureCode.notFound, '端点不存在或不支持该接口（404）', statusCode: 404);
     }
     if (status == 429) {
       throw const LlmFailure(LlmFailureCode.rateLimited, '端点限流（429）', statusCode: 429);
     }
     if (status >= 500) {
-      throw LlmFailure(LlmFailureCode.serverError, '端点服务异常（$status）', statusCode: status);
+      throw LlmFailure(
+          LlmFailureCode.serverError, '端点服务异常（$status）', statusCode: status);
     }
     throw LlmFailure(LlmFailureCode.invalidResponse, '端点返回 $status', statusCode: status);
   }

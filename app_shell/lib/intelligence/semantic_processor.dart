@@ -1,8 +1,4 @@
 /// 分层语义调度：把已提交的有效来源攒成批、按阈值与水位派发、校验后原子提交。
-///
-/// 只持有 [SemanticStore] 与 [LlmSettings]：单调时钟与定时器可注入，网络经
-/// `settings.client`（可注入 transport），因此测试不需要真实时间或真实 Key。
-/// 单 worker 串行执行，所有入口都排进同一条串行链，避免并发放大请求。
 library;
 
 import 'dart:async';
@@ -24,13 +20,11 @@ import 'prompt_contract.dart';
 abstract interface class ProcessingClock {
   int nowUtcMs();
 
-  /// 安排一次唤醒；再次调用会取消上一次。
   void schedule(Duration delay, void Function() callback);
 
   void cancelSchedule();
 }
 
-/// 生产时钟：`Timer` 本身是单调推进的，不受系统墙钟跳变影响。
 final class SystemProcessingClock implements ProcessingClock {
   Timer? _timer;
 
@@ -64,17 +58,22 @@ final class SemanticProcessor {
     ProcessingClock? clock,
   }) : clock = clock ?? SystemProcessingClock();
 
-  /// 标题触发所需的稳定 L1 增量字数（严格大于）。
   static const int titleStableChars = 300;
-
-  /// 单个请求最多投递的正文源数量。
   static const int maxSourcesPerRequest = 16;
-
-  /// 单个请求最多投递的正文 UTF-16 单位数。
   static const int maxUnitsPerRequest = 6000;
-
-  /// L2 单段折叠单元的软上限；在自然标点处优先切分。
   static const int l2UnitChars = 500;
+
+  static const List<ProcessingStage> _planStages = <ProcessingStage>[
+    ProcessingStage.title,
+    ProcessingStage.l1,
+    ProcessingStage.l2,
+    ProcessingStage.l3,
+  ];
+  static const List<ProcessingStage> _delayStages = <ProcessingStage>[
+    ProcessingStage.l1,
+    ProcessingStage.l2,
+    ProcessingStage.l3,
+  ];
 
   final SemanticStore store;
   final LlmSettings settings;
@@ -88,7 +87,6 @@ final class SemanticProcessor {
   bool _userForced = false;
   bool _overloaded = false;
 
-  /// 启动：加载设置与恢复队列，安排应触发的任务；不请求模型列表。
   Future<void> start() async {
     if (_running || _disposed) return;
     await settings.load();
@@ -99,30 +97,18 @@ final class SemanticProcessor {
     _requestDrain();
   }
 
-  /// 暂停/停止冲刷：只处理 `capturedEndMs <= throughCapturedMs` 的输入及其下游，
-  /// 直到本次范围内的内容全部出队或终态；新到的更大水位 FINAL 不附带进来。
-  Future<void> flush(
-    String sessionId, {
-    required int throughCapturedMs,
-  }) =>
+  /// 只处理 `capturedEndMs <= throughCapturedMs` 的输入及其下游。
+  Future<void> flush(String sessionId, {required int throughCapturedMs}) =>
       _serialize(
-        () => _drain(
-          flushSession: sessionId,
-          flushThroughMs: throughCapturedMs,
-        ),
+        () => _drain(flushSession: sessionId, flushThroughMs: throughCapturedMs),
       );
 
-  /// 显式重试：只重置当前失败任务并触发一次扫描；不阻塞等待网络。
   Future<void> retry(String sessionId, String segmentId) async {
     await store.retryFailed(sessionId, segmentId);
     _requestDrain(userForced: true);
   }
 
-  /// 用户手动为指定历史会话生成/重新生成标题。
-  ///
-  /// 严格绑定该会话、沿用现有 BYOK/隐私门禁（启用、主机同意、Key、折叠模型），
-  /// 绕过自动任务的 300 字阈值，但不绕过来源/输出校验。返回 `null` 表示标题已
-  /// 提交，否则为可直接展示的失败原因；不伪造成功。
+  /// 用户手动为指定会话生成/重新生成标题；返回 null 表示已提交。
   Future<String?> generateTitle(String sessionId) {
     return _serialize(() async {
       if (_disposed) return '应用已关闭，无法生成标题。';
@@ -167,15 +153,13 @@ final class SemanticProcessor {
         nonce: 'manual-${DateTime.now().microsecondsSinceEpoch}',
         userInitiated: true,
       );
-      final bool stored = await store.enqueue(batch);
-      if (!stored) return '标题任务队列已满，请稍后再试。';
+      if (!await store.enqueue(batch)) return '标题任务队列已满，请稍后再试。';
       final SemanticBatch? claimed = await store.claimByKey(batch.idempotencyKey);
       if (claimed == null) return '标题任务未能启动，请稍后再试。';
       return _execute(claimed);
     });
   }
 
-  /// ASR 过载时暂停后台任务；恢复后重新扫描。冲刷与显式重试不受影响。
   void setAsrOverloaded(bool value) {
     if (_overloaded == value) return;
     _overloaded = value;
@@ -186,7 +170,6 @@ final class SemanticProcessor {
     }
   }
 
-  /// 停止调度；在途结果在提交前因 [_disposed] 被丢弃，任务留给下次启动恢复。
   Future<void> dispose() async {
     if (_disposed) return;
     _disposed = true;
@@ -197,7 +180,6 @@ final class SemanticProcessor {
     settings.revision.removeListener(_onSettingsChanged);
   }
 
-  /// 等待当前串行链上的调度轮次结束；供测试与有序关闭使用。
   Future<void> settle() async {
     await Future<void>.delayed(Duration.zero);
     Future<void> observed;
@@ -208,11 +190,7 @@ final class SemanticProcessor {
     } while (!identical(observed, _chain));
   }
 
-  // ---- 调度 ----
-
-  void _onSettingsChanged() {
-    _requestDrain();
-  }
+  void _onSettingsChanged() => _requestDrain();
 
   void _requestDrain({bool userForced = false}) {
     if (_disposed || !_running) return;
@@ -268,16 +246,16 @@ final class SemanticProcessor {
     await _scheduleWake();
   }
 
-  /// 按会话与层顺序规划；标题优先于阅读层，用户重试由排序时间自然前置。
   Future<void> _plan({String? flushSession, int? flushThroughMs}) async {
     if (flushSession != null) {
-      final SemanticPlanSnapshot plan = await store.planSnapshot(flushSession);
-      await _planSession(plan, flushThroughMs: flushThroughMs);
+      await _planSession(
+        await store.planSnapshot(flushSession),
+        flushThroughMs: flushThroughMs,
+      );
       return;
     }
-    await store.forEachSchedulablePlan((SemanticPlanSnapshot plan) async {
-      await _planSession(plan);
-    });
+    await store.forEachSchedulablePlan((SemanticPlanSnapshot plan) =>
+        _planSession(plan));
   }
 
   Future<void> _planSession(
@@ -286,12 +264,7 @@ final class SemanticProcessor {
   }) async {
     final bool flush = flushThroughMs != null;
     final String sessionId = plan.sessionId;
-    for (final ProcessingStage stage in const <ProcessingStage>[
-      ProcessingStage.title,
-      ProcessingStage.l1,
-      ProcessingStage.l2,
-      ProcessingStage.l3,
-    ]) {
+    for (final ProcessingStage stage in _planStages) {
       if (_disposed) return;
       final String? model = settings.modelFor(stage);
       if (model == null) continue;
@@ -299,8 +272,7 @@ final class SemanticProcessor {
       if (all.isEmpty) continue;
       final List<SemanticInput> inputs = flush
           ? all
-              .where((SemanticInput input) =>
-                  input.capturedEndMs <= flushThroughMs)
+              .where((SemanticInput input) => input.capturedEndMs <= flushThroughMs)
               .toList(growable: false)
           : all;
       if (inputs.isEmpty) continue;
@@ -320,63 +292,54 @@ final class SemanticProcessor {
           model: model,
           identity: identity,
         );
-        final bool stored = await store.enqueue(batch);
-        if (!stored) {
-          // 有界队列已满；尾部来源保留，完成当前任务后再扫描。
-          return;
-        }
+        if (!await store.enqueue(batch)) return;
       }
     }
   }
 
-  /// 字数与时间都严格大于阈值才触发；GAP 无有效来源，根本不在输入里。
   bool _triggerMet(ProcessingStage stage, List<SemanticInput> inputs) {
+    final (int chars, int seconds) = _thresholdsFor(stage);
+    final int total = _totalChars(inputs);
+    if (total > chars) return true;
+    if (seconds <= 0) return false;
+    final int now = clock.nowUtcMs();
+    final int earliest =
+        inputs.map((SemanticInput input) => input.readyAtUtcMs).reduce(min);
+    return max(0, now - earliest) > seconds * 1000;
+  }
+
+  (int chars, int seconds) _thresholdsFor(ProcessingStage stage) {
     final BatchThresholds thresholds = settings.thresholds;
-    final (int chars, int seconds) = switch (stage) {
+    return switch (stage) {
       ProcessingStage.l1 => (thresholds.l1Chars, thresholds.l1Seconds),
       ProcessingStage.l2 => (thresholds.l2Chars, thresholds.l2Seconds),
       ProcessingStage.l3 => (thresholds.l3Chars, thresholds.l3Seconds),
       ProcessingStage.title => (titleStableChars, 0),
     };
-    final int total = inputs.fold<int>(
-      0,
-      (int sum, SemanticInput input) => sum + input.text.length,
-    );
-    if (total > chars) return true;
-    if (seconds <= 0) return false;
-    final int now = clock.nowUtcMs();
-    final int earliest = inputs
-        .map((SemanticInput input) => input.readyAtUtcMs)
-        .reduce(min);
-    final int waited = max(0, now - earliest);
-    return waited > seconds * 1000;
   }
 
-  /// 标题：首版需要稳定 L1 超过 300 字；更新按“距上一代标题新增字数”判定。
-  /// 冲刷时只要存在非空 L1 就触发。使用本轮规划快照，不额外重读投影。
+  static int _totalChars(List<SemanticInput> inputs) =>
+      inputs.fold<int>(0, (int sum, SemanticInput input) => sum + input.text.length);
+
   bool _titleEligible(
     SemanticSnapshot snapshot,
     List<SemanticInput> inputs, {
     required bool flush,
   }) {
-    final int total = inputs.fold<int>(
-      0,
-      (int sum, SemanticInput input) => sum + input.text.length,
-    );
+    final int total = _totalChars(inputs);
     if (total <= 0) return false;
     if (flush) return true;
     if (total <= titleStableChars) return false;
-    return _titleDeltaChars(snapshot, inputs) > titleStableChars;
+    return _titleDeltaChars(snapshot, inputs, total) > titleStableChars;
   }
 
-  int _titleDeltaChars(SemanticSnapshot snapshot, List<SemanticInput> inputs) {
-    final int total = inputs.fold<int>(
-      0,
-      (int sum, SemanticInput input) => sum + input.text.length,
-    );
+  int _titleDeltaChars(
+    SemanticSnapshot snapshot,
+    List<SemanticInput> inputs,
+    int total,
+  ) {
     SemanticArtifactRecord? latest;
     for (final SemanticArtifactRecord artifact in snapshot.artifacts) {
-      // 来源增长会把上一代标题标为 STALE，但它仍是计算“新增字数”的基线。
       if (artifact.layer != ProcessingStage.title.persistedLayer) continue;
       if (latest == null || artifact.createdAtUtcMs >= latest.createdAtUtcMs) {
         latest = artifact;
@@ -386,7 +349,6 @@ final class SemanticProcessor {
     final List<SourceVersionRef> covered = latest.sourceVersions;
     if (covered.length > inputs.length) return total;
     for (int index = 0; index < covered.length; index++) {
-      // 编辑或重排使旧前缀不再成立：整份重算。
       if (covered[index] != inputs[index].source) return total;
     }
     int delta = 0;
@@ -396,44 +358,56 @@ final class SemanticProcessor {
     return delta;
   }
 
-  /// 有界连续源：标题必须整批（来源集逐项校验），其余按 GAP 与请求上限切组。
   List<List<SemanticInput>> _groupInputs(
     ProcessingStage stage,
     List<SemanticInput> inputs,
     SemanticSnapshot snapshot,
   ) {
-    if (stage == ProcessingStage.title) {
-      return <List<SemanticInput>>[inputs];
+    if (stage == ProcessingStage.title) return <List<SemanticInput>>[inputs];
+    final _SegmentOrder order = _segmentOrder(snapshot);
+    return _groupByLimits<SemanticInput>(
+      inputs,
+      lengthOf: (SemanticInput input) => input.text.length,
+      crossesGap: (SemanticInput previous, SemanticInput current) => _crossesGap(
+        order.ordinals[previous.segmentId],
+        order.ordinals[current.segmentId],
+        order.gapOrdinals,
+      ),
+    );
+  }
+
+  static _SegmentOrder _segmentOrder(SemanticSnapshot snapshot) {
+    final Map<String, int> ordinals = <String, int>{};
+    final List<int> gapOrdinals = <int>[];
+    for (final SemanticChain chain in snapshot.chains) {
+      ordinals[chain.segment.id] = chain.segment.ordinal;
+      if (chain.isGap) gapOrdinals.add(chain.segment.ordinal);
     }
-    final Map<String, int> ordinals = <String, int>{
-      for (final SemanticChain chain in snapshot.chains)
-        chain.segment.id: chain.segment.ordinal,
-    };
-    final List<int> gapOrdinals = <int>[
-      for (final SemanticChain chain in snapshot.chains)
-        if (chain.isGap) chain.segment.ordinal,
-    ]..sort();
-    final List<List<SemanticInput>> groups = <List<SemanticInput>>[];
-    List<SemanticInput> current = <SemanticInput>[];
+    gapOrdinals.sort();
+    return (ordinals: ordinals, gapOrdinals: gapOrdinals);
+  }
+
+  static List<List<T>> _groupByLimits<T>(
+    List<T> items, {
+    required int Function(T item) lengthOf,
+    required bool Function(T previous, T current) crossesGap,
+  }) {
+    final List<List<T>> groups = <List<T>>[];
+    List<T> current = <T>[];
     int chars = 0;
-    for (final SemanticInput input in inputs) {
+    for (final T item in items) {
       if (current.isNotEmpty) {
-        final SemanticInput previous = current.last;
+        final T previous = current.last;
         final bool tooMany = current.length >= maxSourcesPerRequest;
-        final bool tooLong = chars + input.text.length > maxUnitsPerRequest;
-        final bool crossesGap = _crossesGap(
-          ordinals[previous.segmentId],
-          ordinals[input.segmentId],
-          gapOrdinals,
-        );
-        if (tooMany || tooLong || crossesGap) {
+        final bool tooLong = chars + lengthOf(item) > maxUnitsPerRequest;
+        if (tooMany || tooLong || crossesGap(previous, item)) {
           groups.add(current);
-          current = <SemanticInput>[];
+          current = <T>[];
           chars = 0;
         }
       }
-      current.add(input);
-      chars += input.text.length;
+      current.add(item);
+      chars += lengthOf(item);
     }
     if (current.isNotEmpty) groups.add(current);
     return groups;
@@ -457,6 +431,7 @@ final class SemanticProcessor {
     bool userInitiated = false,
   }) {
     final String endpointIdentity = settings.endpointIdentity!;
+    final String promptVersion = promptVersionFor(stage);
     final List<SourceVersionRef> ordered = <SourceVersionRef>[
       ...inputs.map((SemanticInput input) => input.source),
       ...identity,
@@ -468,7 +443,7 @@ final class SemanticProcessor {
       'sourceSetHash': SourceSet(ordered).hash,
       'model': model,
       'endpoint': endpointIdentity,
-      'prompt': promptVersionFor(stage),
+      'prompt': promptVersion,
       'maxSources': maxSourcesPerRequest,
       'maxUnits': maxUnitsPerRequest,
       'l2UnitChars': l2UnitChars,
@@ -479,7 +454,7 @@ final class SemanticProcessor {
       layer: stage,
       inputs: inputs,
       model: model,
-      promptVersion: promptVersionFor(stage),
+      promptVersion: promptVersion,
       idempotencyKey:
           'job:${stage.name}:${sha256.convert(utf8.encode(material)).toString()}',
       userInitiated: userInitiated,
@@ -500,45 +475,47 @@ final class SemanticProcessor {
     ];
   }
 
-  /// 领取到的任务在当前配置下执行；成功返回 null，失败返回可脱敏展示的原因。
+  Future<String?> _fail(SemanticBatch batch, String code, String message) async {
+    await store.fail(batch, code);
+    return message;
+  }
+
   Future<String?> _execute(SemanticBatch batch) async {
     if (_disposed) return '应用已关闭，任务未执行。';
     final String? model = settings.modelFor(batch.layer);
     if (model == null) {
-      await store.fail(batch, 'MODEL_UNCONFIGURED');
-      return '未配置该层可用的模型。';
+      return _fail(batch, 'MODEL_UNCONFIGURED', '未配置该层可用的模型。');
     }
     if (model != batch.model ||
         settings.endpointIdentity != batch.endpointIdentity) {
-      await store.fail(batch, 'CONFIG_CHANGED');
-      return 'AI 配置已改变，请重试。';
+      return _fail(batch, 'CONFIG_CHANGED', 'AI 配置已改变，请重试。');
     }
     final int generation = settings.generation;
     final String? key = await settings.apiKey();
     if (key == null || key.isEmpty) {
-      await store.fail(batch, 'NO_KEY');
-      return '缺少 API Key，无法请求模型。';
+      return _fail(batch, 'NO_KEY', '缺少 API Key，无法请求模型。');
     }
     final ApiRoot root;
     try {
       root = ApiRoot.parse(batch.endpointIdentity);
     } on LlmFailure {
-      await store.fail(batch, 'CONFIG_CHANGED');
-      return 'AI 端点已改变，请重试。';
+      return _fail(batch, 'CONFIG_CHANGED', 'AI 端点已改变，请重试。');
     }
     List<SemanticOutput> outputs;
     try {
       outputs = await _runBatch(batch, root, key);
     } on LlmFailure catch (failure) {
       if (_disposed) return '应用已关闭，任务未执行。';
-      await store.fail(batch, failure.code.name);
-      return failure.message.trim().isEmpty
-          ? 'AI 请求失败（${failure.code.name}）。'
-          : failure.message;
+      return _fail(
+        batch,
+        failure.code.name,
+        failure.message.trim().isEmpty
+            ? 'AI 请求失败（${failure.code.name}）。'
+            : failure.message,
+      );
     } on PromptContractFailure catch (failure) {
       if (_disposed) return '应用已关闭，任务未执行。';
-      await store.fail(batch, failure.code);
-      return '模型返回格式无法使用：${failure.code}。';
+      return _fail(batch, failure.code, '模型返回格式无法使用：${failure.code}。');
     }
     if (_disposed) return '应用已关闭，任务未执行。';
     if (!settings.isCurrent(
@@ -547,12 +524,11 @@ final class SemanticProcessor {
       model: batch.model,
       endpointIdentity: batch.endpointIdentity,
     )) {
-      // 关闭、改端点或改角色：丢弃在途结果，不自动重试。
-      await store.fail(batch, 'CONFIG_CHANGED');
-      return 'AI 配置已改变，请重试。';
+      return _fail(batch, 'CONFIG_CHANGED', 'AI 配置已改变，请重试。');
     }
-    final bool accepted = await store.commit(batch, outputs);
-    if (!accepted) return '结果未通过来源或格式校验，请重试。';
+    if (!await store.commit(batch, outputs)) {
+      return '结果未通过来源或格式校验，请重试。';
+    }
     return null;
   }
 
@@ -568,8 +544,7 @@ final class SemanticProcessor {
     }
     final List<PromptUnit> delivered =
         batch.layer == ProcessingStage.title ? _titlePrefix(units) : units;
-    final List<List<PromptUnit>> groups =
-        _groupUnits(batch, delivered, snapshot);
+    final List<List<PromptUnit>> groups = _groupUnits(batch, delivered, snapshot);
     final List<ParsedUnit> parsed = <ParsedUnit>[];
     for (final List<PromptUnit> group in groups) {
       final PromptRequest request = PromptRequest(
@@ -583,13 +558,13 @@ final class SemanticProcessor {
     return assembleBatchOutputs(batch: batch, units: delivered, parsed: parsed);
   }
 
-  /// 每段先拆成投递单元：L2 按 ≤500 字自然单元；越 6000 的单元再按连续区间分片。
   List<PromptUnit> _buildUnits(SemanticBatch batch) {
     final List<PromptUnit> units = <PromptUnit>[];
     for (int index = 0; index < batch.inputs.length; index++) {
       final SemanticInput input = batch.inputs[index];
-      final int unitLimit =
-          batch.layer == ProcessingStage.l2 ? l2UnitChars : maxUnitsPerRequest;
+      final int unitLimit = batch.layer == ProcessingStage.l2
+          ? l2UnitChars
+          : maxUnitsPerRequest;
       units.addAll(_splitInput(index, input, unitLimit));
     }
     return units;
@@ -630,7 +605,6 @@ final class SemanticProcessor {
     return units;
   }
 
-  /// 标题只投递预算内的前缀来源，正文不截断到一半句子以外。
   static List<PromptUnit> _titlePrefix(List<PromptUnit> units) {
     final List<PromptUnit> prefix = <PromptUnit>[];
     int chars = 0;
@@ -652,46 +626,21 @@ final class SemanticProcessor {
     List<PromptUnit> units,
     SemanticSnapshot snapshot,
   ) {
-    if (batch.layer == ProcessingStage.title) {
-      return <List<PromptUnit>>[units];
-    }
-    final Map<String, int> ordinals = <String, int>{
-      for (final SemanticChain chain in snapshot.chains)
-        chain.segment.id: chain.segment.ordinal,
-    };
-    final List<int> gapOrdinals = <int>[
-      for (final SemanticChain chain in snapshot.chains)
-        if (chain.isGap) chain.segment.ordinal,
-    ]..sort();
-    final List<List<PromptUnit>> groups = <List<PromptUnit>>[];
-    List<PromptUnit> current = <PromptUnit>[];
-    int chars = 0;
-    PromptUnit? previous;
-    for (final PromptUnit unit in units) {
-      if (current.isNotEmpty && previous != null) {
-        final bool tooMany = current.length >= maxSourcesPerRequest;
-        final bool tooLong = chars + unit.text.length > maxUnitsPerRequest;
-        final bool crossesGap = unit.inputIndex != previous.inputIndex &&
-            _crossesGap(
-              ordinals[previous.segmentId],
-              ordinals[unit.segmentId],
-              gapOrdinals,
-            );
-        if (tooMany || tooLong || crossesGap) {
-          groups.add(current);
-          current = <PromptUnit>[];
-          chars = 0;
-        }
-      }
-      current.add(unit);
-      chars += unit.text.length;
-      previous = unit;
-    }
-    if (current.isNotEmpty) groups.add(current);
-    return groups;
+    if (batch.layer == ProcessingStage.title) return <List<PromptUnit>>[units];
+    final _SegmentOrder order = _segmentOrder(snapshot);
+    return _groupByLimits<PromptUnit>(
+      units,
+      lengthOf: (PromptUnit unit) => unit.text.length,
+      crossesGap: (PromptUnit previous, PromptUnit current) =>
+          current.inputIndex != previous.inputIndex &&
+          _crossesGap(
+            order.ordinals[previous.segmentId],
+            order.ordinals[current.segmentId],
+            order.gapOrdinals,
+          ),
+    );
   }
 
-  /// 一次请求 + 唯一一次格式修复；响应结构不合法时不提交部分结果。
   Future<List<ParsedUnit>> _requestUnits(
     SemanticBatch batch,
     PromptRequest request,
@@ -718,8 +667,6 @@ final class SemanticProcessor {
     }
   }
 
-  // ---- 最早到期定时 ----
-
   Future<void> _scheduleWake() async {
     if (_disposed || !settings.state.value.configured || _overloaded) {
       clock.cancelSchedule();
@@ -738,35 +685,22 @@ final class SemanticProcessor {
     final int now = clock.nowUtcMs();
     Duration? earliest;
     await store.forEachSchedulablePlan((SemanticPlanSnapshot plan) async {
-      for (final ProcessingStage stage in const <ProcessingStage>[
-        ProcessingStage.l1,
-        ProcessingStage.l2,
-        ProcessingStage.l3,
-      ]) {
+      for (final ProcessingStage stage in _delayStages) {
         if (settings.modelFor(stage) == null) continue;
         final List<SemanticInput> inputs = plan.pending(stage);
         if (inputs.isEmpty) continue;
-        final BatchThresholds thresholds = settings.thresholds;
-        final int seconds = switch (stage) {
-          ProcessingStage.l1 => thresholds.l1Seconds,
-          ProcessingStage.l2 => thresholds.l2Seconds,
-          ProcessingStage.l3 => thresholds.l3Seconds,
-          ProcessingStage.title => 0,
-        };
-        final int earliestReady = inputs
-            .map((SemanticInput input) => input.readyAtUtcMs)
-            .reduce(min);
+        final (_, int seconds) = _thresholdsFor(stage);
+        final int earliestReady =
+            inputs.map((SemanticInput input) => input.readyAtUtcMs).reduce(min);
         // 严格大于：阈值整点不触发，多等 1ms 才进入下一轮判断。
         final int remaining = earliestReady + seconds * 1000 + 1 - now;
-        final Duration delay =
-            Duration(milliseconds: remaining < 1 ? 1 : remaining);
-        if (earliest case final Duration current) {
-          if (delay < current) earliest = delay;
-        } else {
-          earliest = delay;
-        }
+        final Duration delay = Duration(milliseconds: remaining < 1 ? 1 : remaining);
+        final Duration? current = earliest;
+        if (current == null || delay < current) earliest = delay;
       }
     });
     return earliest;
   }
 }
+
+typedef _SegmentOrder = ({Map<String, int> ordinals, List<int> gapOrdinals});
