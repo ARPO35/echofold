@@ -1,6 +1,5 @@
 package com.echofold.app.playback
 
-import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import com.echofold.capture.service.SessionAccess
@@ -14,24 +13,11 @@ import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 
 /**
- * 搓碟与波形解码方法通道。
- *
- * 通道名 `com.echofold.app/playback_scratch`，与 Dart `MethodChannelScratchAudio` 对齐。
- * 所有解码/停止操作在单线程串行执行，避免拖动事件堆积成并发 seek；位置/速率更新
- * 只写 volatile，音频线程自取最新值。会话读租约与删除/同会话录音互斥。
- *
- * 注册（由 SessionResume 写入 MainActivity）：
- * ```
- * private lateinit var playbackScratch: PlaybackScratchBridge
- * ...
- * playbackScratch = PlaybackScratchBridge(applicationContext)
- * playbackScratch.attach(messenger)
- * ...
- * // onDestroy
- * if (::playbackScratch.isInitialized) playbackScratch.close()
- * ```
+ * 搓碟与波形解码方法通道 `com.echofold.app/playback_scratch`。
+ * start/stop/dispose 与波形解码在各自单线程串行执行；drag/transition/position 只读写易失状态。
+ * 会话读租约从 start 持续到 stop/dispose。
  */
-class PlaybackScratchBridge(private val context: Context) : MethodChannel.MethodCallHandler, AutoCloseable {
+class PlaybackScratchBridge : MethodChannel.MethodCallHandler, AutoCloseable {
     companion object {
         const val CHANNEL = "com.echofold.app/playback_scratch"
     }
@@ -40,13 +26,17 @@ class PlaybackScratchBridge(private val context: Context) : MethodChannel.Method
     private val worker: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "echofold-playback-scratch").apply { isDaemon = true }
     }
-    // 长块波形解码单独串行，避免把 PlaybackController.exit 的 scratch.stop 排在解码后面。
     private val waveformWorker: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "echofold-playback-waveform").apply { isDaemon = true }
     }
     private val player = ScratchPlayer()
 
     @Volatile private var lease: AutoCloseable? = null
+    @Volatile private var leaseToken: Int = 0
+
+    init {
+        player.onTerminated = { token -> mainHandler.post { if (leaseToken == token) releaseLease() } }
+    }
 
     fun attach(messenger: BinaryMessenger) {
         MethodChannel(messenger, CHANNEL).setMethodCallHandler(this)
@@ -55,31 +45,15 @@ class PlaybackScratchBridge(private val context: Context) : MethodChannel.Method
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
             "scratch.start" -> handleStart(call, result)
-            "scratch.rate" -> {
-                player.setRate(
-                    call.argument<Int>("gestureId") ?: 0,
-                    call.argument<Double>("rate") ?: 0.0,
-                    call.argument<Boolean>("smoothing") ?: true,
-                )
-                result.success(emptyMap<String, Any?>())
-            }
-            "scratch.seek" -> {
-                player.seekTo(
+            "scratch.drag" -> {
+                player.drag(
                     call.argument<Int>("gestureId") ?: 0,
                     call.argument<Int>("positionMs") ?: 0,
+                    call.argument<Int>("inertiaMs") ?: 100,
                 )
                 result.success(emptyMap<String, Any?>())
             }
-            "scratch.release" -> submit(result) {
-                val gestureId = call.argument<Int>("gestureId") ?: 0
-                val position = player.release(
-                    gestureId = gestureId,
-                    tapeStopMs = call.argument<Int>("tapeStopMs") ?: 0,
-                    easing = TapeStopEasing.fromWire(call.argument<String>("easing")),
-                )
-                if (player.activeGestureId() == gestureId) releaseLease()
-                mapOf("positionMs" to position)
-            }
+            "scratch.transition" -> handleTransition(call, result)
             "scratch.stop", "scratch.dispose" -> submit(result) {
                 val gestureId = call.argument<Int>("gestureId")
                 val current = player.activeGestureId()
@@ -107,7 +81,6 @@ class PlaybackScratchBridge(private val context: Context) : MethodChannel.Method
         val sessionId = call.argument<String>("sessionId").orEmpty()
         val positionMs = call.argument<Int>("positionMs") ?: 0
         val rate = call.argument<Double>("rate") ?: 0.0
-        val smoothing = call.argument<Boolean>("smoothing") ?: true
         val segments = parseSegments(call)
         if (segments.isEmpty()) {
             result.error("INVALID_ARGUMENT", "缺少可播放音频片段", null)
@@ -115,29 +88,42 @@ class PlaybackScratchBridge(private val context: Context) : MethodChannel.Method
         }
         submit(result) {
             acquireLease(sessionId)
+            leaseToken = gestureId
             try {
-                val window = PcmWindowDecoder().decodeSegments(segments, positionMs.toLong())
-                if (window.samples.isEmpty() || window.durationMs <= 0) {
-                    throw ScratchUnavailable("DECODE_EMPTY", "该位置没有可解码的音频")
-                }
-                val windowStart = window.startMs.toInt()
-                val windowEnd = (window.startMs + window.durationMs).toInt()
-                val clamped = positionMs.coerceIn(windowStart, windowEnd)
-                val started = player.start(gestureId, window, clamped, rate, smoothing)
-                if (!started) {
-                    throw ScratchUnavailable("PLAYBACK_UNAVAILABLE", "设备音频输出无法启动")
-                }
+                val started = player.start(gestureId, segments, positionMs, rate)
+                    ?: throw ScratchUnavailable("PLAYBACK_UNAVAILABLE", "设备音频输出无法启动或该位置无音频")
                 mapOf(
-                    "positionMs" to clamped,
-                    "windowStartMs" to windowStart,
-                    "windowEndMs" to windowEnd,
+                    "positionMs" to started.positionMs,
+                    "windowStartMs" to started.windowStartMs,
+                    "windowEndMs" to started.windowEndMs,
                 )
             } catch (error: Throwable) {
-                // 启动/解码失败必须立即归还读租约，不能让会话被旧手势占住。
                 releaseLease()
                 throw error
             }
         }
+    }
+
+    private fun handleTransition(call: MethodCall, result: MethodChannel.Result) {
+        val gestureId = call.argument<Int>("gestureId") ?: 0
+        val targetRate = call.argument<Double>("targetRate") ?: 0.0
+        val durationMs = call.argument<Int>("durationMs") ?: 0
+        if (!player.transition(gestureId, targetRate, durationMs) || durationMs <= 0) {
+            result.success(mapOf("positionMs" to player.positionMs(gestureId)))
+            return
+        }
+        val deadlineNanos = System.nanoTime() + (durationMs.toLong() + 2_000L) * 1_000_000L
+        pollTransition(gestureId, deadlineNanos, result)
+    }
+
+    private fun pollTransition(gestureId: Int, deadlineNanos: Long, result: MethodChannel.Result) {
+        mainHandler.postDelayed({
+            if (!player.transitionRunning(gestureId) || System.nanoTime() > deadlineNanos) {
+                safeSuccess(result, mapOf("positionMs" to player.positionMs(gestureId)))
+            } else {
+                pollTransition(gestureId, deadlineNanos, result)
+            }
+        }, 8L)
     }
 
     private fun parseSegments(call: MethodCall): List<ScratchSegment> {
@@ -162,11 +148,7 @@ class PlaybackScratchBridge(private val context: Context) : MethodChannel.Method
             return
         }
         submit(result, waveformWorker) {
-            val ownLease = if (sessionId.isNotBlank()) {
-                SessionAccess.beginPlaybackRead(sessionId)
-            } else {
-                null
-            }
+            val ownLease = if (sessionId.isNotBlank()) SessionAccess.beginPlaybackRead(sessionId) else null
             try {
                 if (!File(path).isFile) throw ScratchUnavailable("FILE_MISSING", "音频文件不存在")
                 val points = ChunkWaveformDecoder().decode(path, intervalMs)
@@ -227,13 +209,13 @@ class PlaybackScratchBridge(private val context: Context) : MethodChannel.Method
         } catch (_: Exception) {
         }
         lease = null
+        leaseToken = 0
     }
 
     private fun safeSuccess(result: MethodChannel.Result, value: Map<String, Any?>) {
         try {
             result.success(value)
         } catch (_: Exception) {
-            // Activity 已销毁。
         }
     }
 

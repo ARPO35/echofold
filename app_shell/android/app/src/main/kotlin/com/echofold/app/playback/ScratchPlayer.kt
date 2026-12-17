@@ -8,336 +8,303 @@ import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 
 /**
- * AudioTrack 流式搓碟：按带符号速度从有界 PCM 窗口采样。
- *
- * 普通播放的保音高倍速与这里互斥；本类只做原始采样率播放，速度=采样步长，所以拖动
- * 越快音高越高、反向自然倒放。松手 TapeStop 在音频线程内按缓动衰减到 0，避免把
- * 高频速率更新或 seek 塞进 Flutter 事件队列。
+ * AudioTrack 流式搓碟：同一 [RateController] 逐块积分速率，[ScratchWindowBuffer]
+ * 双向预取，[PlayedPositionMapper] 从已播放帧映射位置。只做原始采样率带符号步长播放。
  */
 internal class ScratchPlayer {
     companion object {
-        private const val OUTPUT_FRAMES = 1024
-        private const val RATE_SMOOTHING = 0.28
+        private const val OUTPUT_FRAMES = 256
+        private const val PREFETCH_IDLE_MS = 12L
+        private const val DRAIN_TIMEOUT_MS = 300L
     }
+
+    data class StartResult(val positionMs: Int, val windowStartMs: Int, val windowEndMs: Int)
 
     private val lock = Any()
     private var thread: Thread? = null
+    private var prefetchThread: Thread? = null
     private var track: AudioTrack? = null
-
     @Volatile private var running = false
-    @Volatile private var targetRate = 0.0
-    @Volatile private var currentRate = 0.0
-    @Volatile private var smoothingEnabled = true
-    @Volatile private var windowStartMs = 0L
-    @Volatile private var lastPositionMs = 0
-    @Volatile private var tapeStop: TapeStop? = null
-    private var completedLatch: CountDownLatch? = null
-
-    @Volatile private var sampler: ScratchPcmSampler? = null
-
-    /** 当前手势 token；旧手势的迟到命令一律忽略，防止污染新手势。 */
+    @Volatile private var stopRequested = false
     @Volatile private var activeToken = 0
-
-    /** 本次 start 是否已真正建立并开始输出；由音频线程写入。 */
     @Volatile private var startedOk = false
-
-    /** 音频线程消费的换手 seek 帧；只由当前 token 写入。 */
-    @Volatile private var pendingSeekFrame: Double? = null
+    @Volatile private var controller: RateController? = null
+    @Volatile private var mapper: PlayedPositionMapper? = null
+    @Volatile private var cursorAbsFrame: Double = 0.0
+    @Volatile private var sampleRate: Int = 0
+    @Volatile private var playedOutputFrames: Long = 0
+    @Volatile private var lastPositionMs: Int = 0
+    @Volatile var onTerminated: ((Int) -> Unit)? = null
 
     fun activeGestureId(): Int = activeToken
 
-    fun start(
-        gestureId: Int,
-        window: PcmWindowDecoder.Window,
-        positionMs: Int,
-        rate: Double,
-        smoothing: Boolean = true,
-    ): Boolean {
+    fun start(gestureId: Int, segments: List<ScratchSegment>, positionMs: Int, rate: Double): StartResult? {
         stop()
-        val localSampler = ScratchPcmSampler(
-            samples = window.samples,
-            channels = window.channels,
-            sampleRate = window.sampleRate,
-            startFrame = ((positionMs - window.startMs).coerceAtLeast(0).toDouble() * window.sampleRate / 1000.0)
-                .coerceIn(0.0, ((window.samples.size / window.channels) - 1).coerceAtLeast(0).toDouble()),
-        )
-        sampler = localSampler
-        windowStartMs = window.startMs
-        targetRate = rate
-        currentRate = rate
-        smoothingEnabled = smoothing
-        tapeStop = null
-        pendingSeekFrame = null
-        lastPositionMs = positionMs.coerceAtLeast(0)
-        activeToken = gestureId
-        running = true
-        val startSignal = CountDownLatch(1)
-        startedOk = false
-        val latch = CountDownLatch(1)
-        completedLatch = latch
-        val worker = Thread({
-            try {
-                runAudioLoop(localSampler, window, startSignal)
-            } finally {
-                latch.countDown()
-            }
-        }, "echofold-scratch")
+        val localBuffer = ScratchWindowBuffer(segments)
+        if (!localBuffer.prime(positionMs.toLong())) return null
+        val windowStartMs = localBuffer.coverageStartMs().toInt()
+        val windowEndMs = localBuffer.coverageEndMs().toInt()
+        val clamped = positionMs.coerceIn(windowStartMs, windowEndMs)
+        val view = localBuffer.view()
+        val sr = view.sampleRate
+        val ch = view.channels
+        if (sr <= 0 || ch <= 0) return null
+        val localController = RateController(rate)
+        val localMapper = PlayedPositionMapper()
+        synchronized(lock) {
+            controller = localController
+            mapper = localMapper
+            sampleRate = sr
+            cursorAbsFrame = clamped.toDouble() * sr / 1000.0
+            playedOutputFrames = 0L
+            lastPositionMs = clamped
+            activeToken = gestureId
+            running = true
+            stopRequested = false
+            startedOk = false
+        }
+        val startLatch = CountDownLatch(1)
+        val worker = Thread({ runAudioLoop(localBuffer, localController, localMapper, startLatch) }, "echofold-scratch")
         worker.priority = Thread.MAX_PRIORITY
         thread = worker
         worker.start()
+        val prefetch = Thread({ runPrefetchLoop(localBuffer) }, "echofold-scratch-prefetch").apply { isDaemon = true }
+        prefetchThread = prefetch
+        prefetch.start()
         val signaled = try {
-            startSignal.await(500, TimeUnit.MILLISECONDS)
+            startLatch.await(800, TimeUnit.MILLISECONDS)
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
             false
         }
         if (!signaled || !startedOk) {
-            // 音轨没能真正建立就明确报失败，避免 Dart 以为有声音却轮询死游标。
             stop()
-            return false
+            return null
         }
+        return StartResult(clamped, windowStartMs, windowEndMs)
+    }
+
+    fun drag(gestureId: Int, positionMs: Int, inertiaMs: Int) {
+        if (gestureId != activeToken) return
+        controller?.drag(positionMs, inertiaMs)
+    }
+
+    fun transition(gestureId: Int, targetRate: Double, durationMs: Int): Boolean {
+        if (gestureId != activeToken) return false
+        val current = controller ?: return false
+        current.transition(targetRate, durationMs)
         return true
     }
 
-    fun setRate(gestureId: Int, rate: Double, smoothing: Boolean = true) {
-        if (gestureId != activeToken) return
-        smoothingEnabled = smoothing
-        targetRate = rate
-        if (!smoothing) currentRate = rate
+    fun transitionRunning(gestureId: Int): Boolean {
+        if (gestureId != activeToken) return false
+        val current = controller ?: return false
+        return current.mode == RateController.Mode.ACCEL && !current.isTransitionDone
     }
 
-    /** 手势内换手：把挂起阶段累计的绝对毫秒交给采样游标，音频线程下一帧生效。 */
-    fun seekTo(gestureId: Int, positionMs: Int) {
-        if (gestureId != activeToken) return
-        val localSampler = sampler ?: return
-        val frame = (positionMs - windowStartMs).coerceAtLeast(0).toDouble() *
-            localSampler.sampleRate / 1000.0
-        pendingSeekFrame = frame.coerceIn(0.0, (localSampler.frameCountValue - 1).coerceAtLeast(0).toDouble())
-        lastPositionMs = positionMs
-    }
-
-    /**
-     * 松手执行 TapeStop；阻塞到音频真正停止（默认 ≤ 数秒），返回停止时块内毫秒。
-     */
-    fun release(gestureId: Int, tapeStopMs: Int, easing: TapeStopEasing): Int {
-        if (gestureId != activeToken) return lastPositionMs
-        val current = tapeStop
-        if (current != null) {
-            // 重复松手：等待上一次结束即可。
-            completedLatch?.await(2, TimeUnit.SECONDS)
-            return lastPositionMs
-        }
-        synchronized(lock) {
-            if (!running) return lastPositionMs
-            val stop = TapeStop(
-                releaseRate = currentRate,
-                durationMs = tapeStopMs.coerceIn(0, 2_000),
-                easing = easing,
-                startedNanos = System.nanoTime(),
-            )
-            tapeStop = stop
-        }
-        completedLatch?.await((tapeStopMs.coerceIn(0, 2_000) + 2_000).toLong(), TimeUnit.MILLISECONDS)
-        return lastPositionMs
-    }
-
-    /** [gestureId] 为空强制停止；非空只停止该手势（旧手势迟到 stop 不伤新手势）。 */
     fun stop(gestureId: Int? = null): Int {
         if (gestureId != null && gestureId != activeToken) return lastPositionMs
         return stopInternal()
     }
 
-    private fun stopInternal(): Int {
-        val wasRunning = running
-        running = false
-        tapeStop = null
-        pendingSeekFrame = null
-        synchronized(lock) {
-            try {
-                track?.pause()
-                track?.flush()
-            } catch (_: IllegalStateException) {
-                // track 可能已进入停止态。
-            }
-        }
-        val worker = thread
-        if (wasRunning && worker != null && worker !== Thread.currentThread()) {
-            worker.join(1_000)
-            if (worker.isAlive) worker.interrupt()
-        }
-        thread = null
-        synchronized(lock) {
-            try {
-                track?.stop()
-            } catch (_: IllegalStateException) {
-            }
-            track?.release()
-            track = null
-        }
-        sampler?.let { s -> lastPositionMs = (windowStartMs + s.positionMs()).toInt().coerceAtLeast(0) }
-        sampler = null
-        activeToken = 0
-        return lastPositionMs
-    }
-
     fun positionMs(gestureId: Int? = null): Int {
         if (gestureId != null && gestureId != activeToken) return -1
-        sampler?.let { s -> lastPositionMs = (windowStartMs + s.positionMs()).toInt().coerceAtLeast(0) }
-        return if (running) lastPositionMs else -1
+        if (!running) return -1
+        val sr = sampleRate
+        if (sr <= 0) return lastPositionMs
+        val mapped = mapper?.sourceFrameFor(playedOutputFrames) ?: cursorAbsFrame
+        return frameToMs(mapped, sr)
     }
 
-    fun close() {
-        stop()
+    fun close() { stop() }
+
+    private fun stopInternal(): Int {
+        stopRequested = true
+        running = false
+        val prefetch = prefetchThread
+        prefetchThread = null
+        prefetch?.interrupt()
+        val worker = thread
+        if (worker != null && worker !== Thread.currentThread()) {
+            try { worker.join(1_500) } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
+            if (worker.isAlive) {
+                worker.interrupt()
+                try { worker.join(300) } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
+            }
+        }
+        prefetch?.let {
+            try { it.join(1_000) } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
+        }
+        thread = null
+        val localTrack = synchronized(lock) { track }
+        var finalPlayedHead = -1L
+        if (localTrack != null) {
+            val written = mapper?.writtenFrames() ?: 0L
+            val deadline = System.nanoTime() + DRAIN_TIMEOUT_MS * 1_000_000L
+            while (System.nanoTime() < deadline) {
+                val head = runCatching { localTrack.playbackHeadPosition.toLong() and 0xFFFFFFFFL }.getOrDefault(0L)
+                finalPlayedHead = head
+                if (head >= written) break
+                try { Thread.sleep(2) } catch (_: InterruptedException) { Thread.currentThread().interrupt(); break }
+            }
+            // stop() 会先播完已排队数据；绝不 flush 仍在发声的帧。
+            runCatching { localTrack.stop() }
+            runCatching { localTrack.release() }
+            synchronized(lock) { if (track === localTrack) track = null }
+        }
+        val sr = sampleRate
+        val mapped = if (finalPlayedHead >= 0L) mapper?.sourceFrameFor(finalPlayedHead)
+        else mapper?.sourceFrameFor(playedOutputFrames)
+        val finalFrame = mapped ?: cursorAbsFrame
+        val finalMs = if (sr > 0) frameToMs(finalFrame, sr) else lastPositionMs
+        lastPositionMs = finalMs
+        activeToken = 0
+        controller = null
+        return finalMs
+    }
+
+    private fun runPrefetchLoop(buffer: ScratchWindowBuffer) {
+        while (running) {
+            try {
+                val sr = sampleRate
+                if (sr > 0) buffer.ensure((cursorAbsFrame * 1000.0 / sr).toLong())
+            } catch (_: InterruptedException) {
+                break
+            } catch (_: Throwable) {
+            }
+            try { Thread.sleep(PREFETCH_IDLE_MS) } catch (_: InterruptedException) { break }
+        }
     }
 
     private fun runAudioLoop(
-        localSampler: ScratchPcmSampler,
-        window: PcmWindowDecoder.Window,
-        startSignal: CountDownLatch,
+        buffer: ScratchWindowBuffer,
+        controller: RateController,
+        mapper: PlayedPositionMapper,
+        startLatch: CountDownLatch,
     ) {
         try {
-            if (window.channels > 2) {
-                // 录音链路只产生单/双声道；多声道不静默降混，直接不播放避免错位。
-                running = false
-                return
-            }
-            val channelMask = when (window.channels) {
-                1 -> AudioFormat.CHANNEL_OUT_MONO
-                else -> AudioFormat.CHANNEL_OUT_STEREO
-            }
-            val channels = window.channels
-            val minBuffer = AudioTrack.getMinBufferSize(
-                window.sampleRate,
-                channelMask,
-                AudioFormat.ENCODING_PCM_16BIT,
-            )
-            if (minBuffer <= 0) {
-                running = false
-                return
-            }
-            val bufferBytes = maxOf(minBuffer, OUTPUT_FRAMES * channels * 2 * 4)
-            val localTrack = AudioTrack.Builder()
-                .setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .build(),
-                )
-                .setAudioFormat(
-                    AudioFormat.Builder()
-                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                        .setSampleRate(window.sampleRate)
-                        .setChannelMask(channelMask)
-                        .build(),
-                )
+            val first = buffer.view()
+            val sr = first.sampleRate
+            val ch = first.channels
+            if (sr <= 0 || ch !in 1..2) { running = false; return }
+            val channelMask = if (ch == 1) AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
+            val minBuffer = AudioTrack.getMinBufferSize(sr, channelMask, AudioFormat.ENCODING_PCM_16BIT)
+            if (minBuffer <= 0) { running = false; return }
+            val bufferBytes = maxOf(minBuffer, OUTPUT_FRAMES * ch * 2 * 3)
+            val local = AudioTrack.Builder()
+                .setAudioAttributes(AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+                .setAudioFormat(AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(sr)
+                    .setChannelMask(channelMask).build())
                 .setTransferMode(AudioTrack.MODE_STREAM)
                 .setBufferSizeInBytes(bufferBytes)
                 .build()
             synchronized(lock) {
-                if (!running) {
-                    localTrack.release()
-                    return
-                }
-                track = localTrack
+                if (!running) { local.release(); return }
+                track = local
             }
             try {
-                localTrack.play()
-                // 只有音轨真正开始输出才向 start 报告成功；否则由 finally 报失败。
+                local.play()
+                // 只有音轨真正开始输出才向 start 报告成功。
                 startedOk = true
-                startSignal.countDown()
-                val output = ShortArray(OUTPUT_FRAMES * channels)
-                var silenceRounds = 0
+                startLatch.countDown()
+                val out = ShortArray(OUTPUT_FRAMES * ch)
+                val sampler = ScratchPcmSampler(ShortArray(0), ch, sr, 0.0)
+                var boundSamples: ShortArray? = null
+                var headBase = 0L
+                var lastRawHead = 0L
                 while (running) {
-                    val seek = pendingSeekFrame
-                    if (seek != null) {
-                        pendingSeekFrame = null
-                        localSampler.seekToFrame(seek)
-                        lastPositionMs = (windowStartMs + localSampler.positionMs())
-                            .toInt().coerceAtLeast(0)
+                    val view = buffer.view()
+                    if (view.sampleRate <= 0 || view.samples.isEmpty()) { Thread.sleep(2); continue }
+                    if (view.sampleRate != sr || view.channels != ch) { running = false; break }
+                    if (view.samples !== boundSamples) {
+                        sampler.rebind(view.samples, cursorAbsFrame - view.startFrame)
+                        cursorAbsFrame = view.startFrame + sampler.positionFrames()
+                        boundSamples = view.samples
                     }
-                    val stop = tapeStop
-                    val step: Double = if (stop != null) {
-                        val elapsedMs = (System.nanoTime() - stop.startedNanos) / 1_000_000.0
-                        val progress = if (stop.durationMs <= 0) 1.0 else (elapsedMs / stop.durationMs).coerceIn(0.0, 1.0)
-                        if (progress >= 1.0) {
-                            running = false
-                            break
-                        }
-                        stop.releaseRate * stop.easing.factor(progress)
+                    val blockStart = cursorAbsFrame
+                    val positionMs = blockStart * 1000.0 / sr
+                    val step = controller.advance(OUTPUT_FRAMES.toDouble() / sr, positionMs)
+                    val effectiveStep = clampStepForCoverage(step, blockStart, view)
+                    sampler.read(out, 0, OUTPUT_FRAMES, effectiveStep)
+                    val nextCursor = view.startFrame + sampler.positionFrames()
+                    val terminateAfterBlock = ScratchBoundaryPolicy.shouldTerminate(
+                        step = effectiveStep, canForward = view.canForward, canBackward = view.canBackward,
+                        atBoundary = sampler.atBoundary, dragging = controller.mode == RateController.Mode.VELOCITY,
+                    )
+                    // 先写完，再按真正写出的帧登记/推进；绝不把未写出的帧当成已播。
+                    var writtenSamples = 0
+                    while (writtenSamples < out.size && running) {
+                        val written = local.write(out, writtenSamples, out.size - writtenSamples, AudioTrack.WRITE_BLOCKING)
+                        if (written < 0) { running = false; break }
+                        if (written == 0) break
+                        writtenSamples += written
+                    }
+                    val framesWritten = writtenSamples / ch
+                    if (framesWritten >= OUTPUT_FRAMES) {
+                        cursorAbsFrame = nextCursor
+                        val averageStep = (nextCursor - blockStart) / OUTPUT_FRAMES
+                        mapper.onBlock(blockStart, averageStep, OUTPUT_FRAMES)
                     } else {
-                        val target = targetRate
-                        if (!smoothingEnabled) {
-                            currentRate = target
-                        } else {
-                            val delta = target - currentRate
-                            currentRate = if (abs(delta) < 0.01) target else currentRate + delta * RATE_SMOOTHING
+                        val fraction = framesWritten.toDouble() / OUTPUT_FRAMES
+                        val commitFrame = blockStart + (nextCursor - blockStart) * fraction
+                        sampler.rebind(view.samples, commitFrame - view.startFrame)
+                        cursorAbsFrame = commitFrame
+                        if (framesWritten > 0) {
+                            val stepWritten = (commitFrame - blockStart) / framesWritten
+                            mapper.onBlock(blockStart, stepWritten, framesWritten)
                         }
-                        currentRate
                     }
-                    localSampler.read(output, 0, OUTPUT_FRAMES, step)
-                    val boundary = localSampler.atBoundary
-                    val written = localTrack.write(output, 0, output.size, AudioTrack.WRITE_BLOCKING)
-                    if (written < 0) break
-                    lastPositionMs = (windowStartMs + localSampler.positionMs()).toInt().coerceAtLeast(0)
-                    if (boundary && abs(step) < 0.001) {
-                        silenceRounds += 1
-                        if (silenceRounds > 200) {
-                            // 长时间停在同一位置且无新速率：保持静音但降低唤醒频率。
-                            Thread.sleep(5)
-                            silenceRounds = 0
-                        }
-                    } else {
-                        silenceRounds = 0
-                    }
+                    if (!running) break
+                    if (terminateAfterBlock) { running = false; break }
+                    val rawHead = local.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+                    if (rawHead < lastRawHead) headBase += lastRawHead + 1
+                    lastRawHead = rawHead
+                    playedOutputFrames = headBase + rawHead
+                    val sourceFrame = mapper.sourceFrameFor(playedOutputFrames) ?: cursorAbsFrame
+                    lastPositionMs = frameToMs(sourceFrame, sr)
+                    if (abs(effectiveStep) < 1e-4) Thread.sleep(2)
                 }
-            } catch (_: IllegalStateException) {
-                // AudioTrack 被 stop() 关闭。
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
             } finally {
+                // 主动 stop 由 stopInternal 在 drain 后释放；循环自行终止时自行释放并上报。
                 running = false
-                synchronized(lock) {
-                    if (track === localTrack) track = null
+                if (!stopRequested) {
+                    runCatching { local.stop() }
+                    runCatching { local.release() }
+                    val token = activeToken
+                    synchronized(lock) {
+                        if (track === local) track = null
+                        if (activeToken == token) activeToken = 0
+                    }
+                    controller?.hold()
+                    onTerminated?.invoke(token)
                 }
-                runCatching { localTrack.pause() }
-                runCatching { localTrack.flush() }
-                runCatching { localTrack.release() }
-                lastPositionMs = (windowStartMs + localSampler.positionMs()).toInt().coerceAtLeast(0)
             }
+        } catch (_: IllegalStateException) {
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
         } finally {
-            // 初始化失败或已结束都必须放行 start 等待，避免 Dart 侧永久挂起。
-            startSignal.countDown()
+            startLatch.countDown()
         }
     }
 
-    private data class TapeStop(
-        val releaseRate: Double,
-        val durationMs: Int,
-        val easing: TapeStopEasing,
-        val startedNanos: Long,
-    )
-}
+    private fun frameToMs(frame: Double, sampleRate: Int): Int =
+        (frame * 1000.0 / sampleRate).toInt().coerceAtLeast(0)
 
-/** TapeStop 缓动；设置页只切开关/时长，缓动默认三次方。 */
-internal enum class TapeStopEasing {
-    LINEAR,
-    EASE_OUT_QUAD,
-    EASE_OUT_CUBIC;
-
-    fun factor(progress: Double): Double {
-        val p = progress.coerceIn(0.0, 1.0)
-        return when (this) {
-            LINEAR -> 1.0 - p
-            EASE_OUT_QUAD -> (1.0 - p) * (1.0 - p)
-            EASE_OUT_CUBIC -> (1.0 - p) * (1.0 - p) * (1.0 - p)
+    /** 靠近“仍可继续预取”的边缘时压低步长；只有真实边界才允许采样器钳边静音。 */
+    private fun clampStepForCoverage(step: Double, cursor: Double, view: ScratchWindowBuffer.View): Double {
+        if (step > 0.0 && view.canForward) {
+            val maxAdvance = (view.endFrame - 2) - cursor
+            val maxStep = (maxAdvance / OUTPUT_FRAMES).coerceAtLeast(0.0)
+            if (step > maxStep) return maxStep
+        } else if (step < 0.0 && view.canBackward) {
+            val maxAdvance = cursor - (view.startFrame + 2)
+            val maxStep = (maxAdvance / OUTPUT_FRAMES).coerceAtLeast(0.0)
+            if (-step > maxStep) return -maxStep
         }
-    }
-
-    companion object {
-        fun fromWire(value: String?): TapeStopEasing = when (value) {
-            "linear" -> LINEAR
-            "easeOutQuad" -> EASE_OUT_QUAD
-            else -> EASE_OUT_CUBIC
-        }
+        return step
     }
 }

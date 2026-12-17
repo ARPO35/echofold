@@ -6,18 +6,11 @@ import android.media.MediaFormat
 import java.io.File
 import java.nio.ByteOrder
 
-/**
- * 流式 AAC/M4A 解码：逐输出缓冲回调，绝不把整段 PCM 留在内存。
- *
- * 调用方用 [startMs]/[endMs] 限定有界窗口；`endMs=null` 表示到文件末尾（波形整块
- * 下采样）。解码格式（采样率/声道/PCM 编码）以 MediaCodec 实际输出为准。
- */
+/** 流式 AAC/M4A 解码：逐输出缓冲回调，不把整段 PCM 留在内存。 */
 internal class PcmStreamDecoder {
     data class Format(val sampleRate: Int, val channels: Int)
 
-    /**
-     * @param onFrames 接收 PCM16 interleaved 帧与首帧 PTS；返回 false 立即停止。
-     */
+    /** [onFrames] 返回 false 立即停止；PTS 为首帧容器时间戳（微秒）。 */
     fun decode(
         path: String,
         startMs: Long,
@@ -31,19 +24,16 @@ internal class PcmStreamDecoder {
         try {
             extractor.setDataSource(path)
             val trackIndex = (0 until extractor.trackCount).firstOrNull { index ->
-                extractor.getTrackFormat(index).getString(MediaFormat.KEY_MIME)
-                    ?.startsWith("audio/") == true
+                extractor.getTrackFormat(index).getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true
             } ?: throw IllegalStateException("音频文件没有音轨：$path")
             extractor.selectTrack(trackIndex)
             val inputFormat = extractor.getTrackFormat(trackIndex)
             extractor.seekTo((startMs.coerceAtLeast(0) * 1000), MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
-            val mime = inputFormat.getString(MediaFormat.KEY_MIME)
-                ?: throw IllegalStateException("音轨缺少 MIME")
+            val mime = inputFormat.getString(MediaFormat.KEY_MIME) ?: throw IllegalStateException("音轨缺少 MIME")
             val decoder = MediaCodec.createDecoderByType(mime)
             codec = decoder
             decoder.configure(inputFormat, null, null, 0)
             decoder.start()
-
             val info = MediaCodec.BufferInfo()
             var format = Format(
                 inputFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE),
@@ -53,7 +43,6 @@ internal class PcmStreamDecoder {
             val endUs = endMs?.let { it * 1000 }
             var inputDone = false
             var idleAfterEos = 0
-
             while (true) {
                 if (Thread.currentThread().isInterrupted) return
                 if (!inputDone) {
@@ -63,21 +52,14 @@ internal class PcmStreamDecoder {
                             ?: throw IllegalStateException("解码器输入缓冲不可用")
                         val size = extractor.readSampleData(input, 0)
                         if (size < 0) {
-                            decoder.queueInputBuffer(
-                                inputIndex, 0, 0, 0,
-                                MediaCodec.BUFFER_FLAG_END_OF_STREAM,
-                            )
+                            decoder.queueInputBuffer(inputIndex, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                             inputDone = true
                         } else {
-                            decoder.queueInputBuffer(
-                                inputIndex, 0, size, extractor.sampleTime,
-                                extractor.sampleFlags,
-                            )
+                            decoder.queueInputBuffer(inputIndex, 0, size, extractor.sampleTime, extractor.sampleFlags)
                             extractor.advance()
                         }
                     }
                 }
-
                 val outputIndex = decoder.dequeueOutputBuffer(info, 10_000)
                 if (outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                     val output = decoder.outputFormat
@@ -104,7 +86,7 @@ internal class PcmStreamDecoder {
                     val samples = readPcm(buffer, info.offset, info.size, format.channels, encoding)
                     val frames = samples.size / format.channels
                     if (frames > 0) {
-                        val firstPtsUs = (info.presentationTimeUs).coerceAtLeast(0)
+                        val firstPtsUs = info.presentationTimeUs.coerceAtLeast(0)
                         if (endUs != null && firstPtsUs > endUs) {
                             decoder.releaseOutputBuffer(outputIndex, false)
                             return
@@ -156,20 +138,12 @@ internal data class ScratchSegment(
     val path: String,
     val sessionStartMs: Long,
     val sessionEndMs: Long,
-    /** 块内文件偏移：`sessionStartMs` 对应的文件毫秒。 */
     val startMs: Long = 0L,
 )
 
 /** 解码有界 PCM 窗口；可跨首尾相接的真实相邻块。 */
 internal class PcmWindowDecoder {
-    data class Window(
-        val samples: ShortArray,
-        val sampleRate: Int,
-        val channels: Int,
-        /** 绝对采音毫秒。 */
-        val startMs: Long,
-        val durationMs: Int,
-    )
+    data class Window(val samples: ShortArray, val sampleRate: Int, val channels: Int, val startMs: Long)
 
     private data class DecodedRange(
         val samples: ShortArray,
@@ -179,40 +153,23 @@ internal class PcmWindowDecoder {
         val frameCount: Int,
     )
 
-    /**
-     * 以 [positionMs] 为中心解码有界窗口；[segments] 必须按时间升序且首尾相接。
-     *
-     * 相邻块之间连续拼接（例如 60 秒分块的边界），只有真实时间缺口才截断；
-     * 总解码长度被 back+ahead 限制，绝不解码整场会话。
-     */
-    fun decodeSegments(
-        segments: List<ScratchSegment>,
-        positionMs: Long,
-        backMs: Long = 3_000,
-        aheadMs: Long = 6_000,
-    ): Window {
-        if (segments.isEmpty()) {
-            return Window(ShortArray(0), 44_100, 1, positionMs, 0)
-        }
+    /** 跨真实相邻块连续拼接，遇到真实时间缺口即停；返回真实首样本绝对毫秒。 */
+    fun decodeSpan(segments: List<ScratchSegment>, fromMs: Long, toMs: Long): Window {
+        if (segments.isEmpty() || toMs <= fromMs) return Window(ShortArray(0), 44_100, 1, fromMs)
         val sorted = segments.sortedBy { it.sessionStartMs }
-        val windowStart = (positionMs - backMs).coerceAtLeast(sorted.first().sessionStartMs)
-        val windowEnd = positionMs + aheadMs
         val parts = ArrayList<ShortArray>()
         var totalFrames = 0L
         var rate = 0
         var channels = 0
         var includedStartMs: Long? = null
         var lastEndMs: Long? = null
-
         for (segment in sorted) {
-            if (segment.sessionEndMs <= windowStart || segment.sessionStartMs >= windowEnd) continue
-            // 真实缺口：不把不连续的时间硬拼成一段。
+            if (segment.sessionEndMs <= fromMs || segment.sessionStartMs >= toMs) continue
             val previousEnd = lastEndMs
             if (previousEnd != null && segment.sessionStartMs > previousEnd) break
-            val trimStart = maxOf(windowStart, segment.sessionStartMs)
-            val trimEnd = minOf(windowEnd, segment.sessionEndMs)
+            val trimStart = maxOf(fromMs, segment.sessionStartMs)
+            val trimEnd = minOf(toMs, segment.sessionEndMs)
             if (trimEnd <= trimStart) continue
-            // 片段可能只是块的一部分：块内偏移 = 片段起点偏移 + 片段内偏移。
             val chunkStartMs = segment.startMs + (trimStart - segment.sessionStartMs)
             val chunkEndMs = segment.startMs + (trimEnd - segment.sessionStartMs)
             val range = decodeRange(segment.path, chunkStartMs, chunkEndMs)
@@ -234,9 +191,8 @@ internal class PcmWindowDecoder {
             totalFrames += (endFrame - startFrame)
             lastEndMs = segment.sessionEndMs
         }
-
         if (parts.isEmpty()) {
-            return Window(ShortArray(0), rate.coerceAtLeast(44_100), channels.coerceAtLeast(1), positionMs, 0)
+            return Window(ShortArray(0), rate.coerceAtLeast(44_100), channels.coerceAtLeast(1), fromMs)
         }
         val merged = ShortArray((totalFrames * channels).toInt())
         var cursor = 0
@@ -244,16 +200,9 @@ internal class PcmWindowDecoder {
             System.arraycopy(part, 0, merged, cursor, part.size)
             cursor += part.size
         }
-        return Window(
-            samples = merged,
-            sampleRate = rate,
-            channels = channels,
-            startMs = includedStartMs ?: positionMs,
-            durationMs = if (rate > 0) (totalFrames * 1000L / rate).toInt() else 0,
-        )
+        return Window(merged, rate, channels, includedStartMs ?: fromMs)
     }
 
-    /** 解码块内 [startMsInChunk, endMsInChunk]；保留 seek 前导，由调用方按 PTS 裁剪。 */
     private fun decodeRange(path: String, startMsInChunk: Long, endMsInChunk: Long): DecodedRange {
         val output = ArrayList<ShortArray>()
         var total = 0
@@ -264,10 +213,7 @@ internal class PcmWindowDecoder {
             path = path,
             startMs = startMsInChunk,
             endMs = endMsInChunk,
-            onFormat = { format ->
-                rate = format.sampleRate
-                channels = format.channels
-            },
+            onFormat = { format -> rate = format.sampleRate; channels = format.channels },
         ) { samples, frames, ptsUs, format ->
             rate = format.sampleRate
             channels = format.channels
@@ -294,13 +240,7 @@ internal class PcmWindowDecoder {
 
 /** 整块流式解码并下采样为 RMS/峰值包络，内存只保留包络点。 */
 internal class ChunkWaveformDecoder {
-    data class Point(
-        val offsetMs: Int,
-        /** 桶实际音频结束偏移；最后一个不满桶不会被画成整个 interval。 */
-        val endOffsetMs: Int,
-        val rms: Double,
-        val peak: Double,
-    )
+    data class Point(val offsetMs: Int, val endOffsetMs: Int, val rms: Double, val peak: Double)
 
     fun decode(path: String, intervalMs: Int = 40): List<Point> {
         val step = intervalMs.coerceIn(10, 1000)
@@ -316,10 +256,7 @@ internal class ChunkWaveformDecoder {
             path = path,
             startMs = 0,
             endMs = null,
-            onFormat = { format ->
-                rate = format.sampleRate
-                channels = format.channels
-            },
+            onFormat = { format -> rate = format.sampleRate; channels = format.channels },
         ) { samples, frames, _, format ->
             if (Thread.currentThread().isInterrupted) return@decode false
             rate = format.sampleRate
@@ -337,14 +274,12 @@ internal class ChunkWaveformDecoder {
                 bucketFrames += 1
                 totalFrames += 1
                 if (bucketFrames >= windowFrames) {
-                    points.add(
-                        Point(
-                            (bucketStartFrame * 1000 / rate).toInt(),
-                            (totalFrames * 1000 / rate).toInt(),
-                            rms(sumSquares, bucketFrames * channelsHere),
-                            maxAbs.coerceIn(0.0, 1.0),
-                        ),
-                    )
+                    points.add(Point(
+                        (bucketStartFrame * 1000 / rate).toInt(),
+                        (totalFrames * 1000 / rate).toInt(),
+                        rms(sumSquares, bucketFrames * channelsHere),
+                        maxAbs.coerceIn(0.0, 1.0),
+                    ))
                     bucketStartFrame = totalFrames
                     bucketFrames = 0
                     sumSquares = 0.0
@@ -354,14 +289,12 @@ internal class ChunkWaveformDecoder {
             true
         }
         if (bucketFrames > 0) {
-            points.add(
-                Point(
-                    (bucketStartFrame * 1000 / rate).toInt(),
-                    (totalFrames * 1000 / rate).toInt(),
-                    rms(sumSquares, bucketFrames * channels),
-                    maxAbs.coerceIn(0.0, 1.0),
-                ),
-            )
+            points.add(Point(
+                (bucketStartFrame * 1000 / rate).toInt(),
+                (totalFrames * 1000 / rate).toInt(),
+                rms(sumSquares, bucketFrames * channels),
+                maxAbs.coerceIn(0.0, 1.0),
+            ))
         }
         return points
     }
